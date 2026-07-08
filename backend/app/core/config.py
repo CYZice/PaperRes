@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     embedding_model: str = "fake-embedding-1024"
     embedding_dimension: int = 1024
     llm_model: str = "fake-llm"
+    llm_timeout_seconds: int = 180
+    llm_stream: bool = True
     rerank_model: str = "fake-reranker"
     vision_model: str = "fake-vision"
     model_api_key: str | None = None

@@ -122,3 +122,86 @@ def test_dashscope_embedding_requires_config() -> None:
 
     with pytest.raises(ModelGatewayConfigError, match="MODEL_API_KEY"):
         gateway.embed_texts(["alpha"])
+
+
+def test_dashscope_complete_json_stream_request_shape() -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_lines(self, decode_unicode):
+            return iter(
+                [
+                    'data: {"choices":[{"delta":{"content":"{\\"support_type\\":"}}]}',
+                    'data: {"choices":[{"delta":{"content":"\\"direct\\"}"}}]}',
+                    "data: [DONE]",
+                ]
+            )
+
+    class Http:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def post(self, url, headers, json, timeout, stream=False):
+            self.calls.append((url, headers, json, timeout, stream))
+            return Response()
+
+    http = Http()
+    gateway = DashScopeModelGateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1/",
+            llm_model="qwen3.7-plus",
+            llm_timeout_seconds=240,
+        ),
+        http_client=http,
+    )
+
+    parsed = gateway.complete_json("system", "user")
+
+    assert parsed == {"support_type": "direct"}
+    assert http.calls[0][0] == "https://example.test/v1/chat/completions"
+    assert http.calls[0][2]["model"] == "qwen3.7-plus"
+    assert http.calls[0][2]["stream"] is True
+    assert http.calls[0][2]["messages"] == [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "user"},
+    ]
+    assert http.calls[0][3] == (30, 240)
+    assert http.calls[0][4] is True
+
+
+def test_dashscope_complete_json_non_stream_request_shape() -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"support_type":"direct"}'}}]}
+
+    class Http:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def post(self, url, headers, json, timeout, stream=False):
+            self.calls.append((url, headers, json, timeout, stream))
+            return Response()
+
+    http = Http()
+    gateway = DashScopeModelGateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1/",
+            llm_model="qwen3.7-plus",
+            llm_stream=False,
+        ),
+        http_client=http,
+    )
+
+    parsed = gateway.complete_json("system", "user")
+
+    assert parsed == {"support_type": "direct"}
+    assert "stream" not in http.calls[0][2]
+    assert http.calls[0][4] is False

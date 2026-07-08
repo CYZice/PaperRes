@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -15,9 +17,16 @@ class EvidenceEmbeddingBuildResponse(BaseModel):
     skipped_count: int
 
 
+class EvidenceFilters(BaseModel):
+    paper_ids: list[str] | None = None
+    modality: list[str] | None = None
+    section: list[str] | None = None
+
+
 class EvidenceSearchRequest(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=10, ge=1, le=50)
+    filters: EvidenceFilters | None = None
 
 
 class EvidenceSearchItem(BaseModel):
@@ -36,6 +45,48 @@ class EvidenceSearchResponse(BaseModel):
     query: str
     embedding_model: str
     evidence: list[EvidenceSearchItem]
+
+
+class ContextPackRequest(BaseModel):
+    query: str = Field(min_length=1)
+    top_k: int = Field(default=10, ge=1, le=50)
+    filters: EvidenceFilters | None = None
+    need_summary: bool = True
+    need_references: bool = True
+    reference_mode: Literal["evidence", "paper"] = "evidence"
+
+
+class ContextPackItem(BaseModel):
+    evidence_id: str
+    citation_key: str
+    paper_id: str
+    paper_title: str | None
+    page: int | None
+    section: str | None
+    modality: str
+    quote: str
+    usable_summary: str
+    support_type: str
+    score: float
+
+
+class ContextPackReference(BaseModel):
+    citation_key: str | None = None
+    evidence_id: str | None = None
+    citation_keys: list[str] | None = None
+    evidence_ids: list[str] | None = None
+    paper_id: str
+    title: str | None
+    authors: list[dict] | None
+    year: int | None
+    doi: str | None
+
+
+class ContextPackResponse(BaseModel):
+    query: str
+    embedding_model: str
+    context_pack: list[ContextPackItem]
+    references: list[ContextPackReference]
 
 
 class EvidenceUnitResponse(BaseModel):

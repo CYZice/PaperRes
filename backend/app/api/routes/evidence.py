@@ -6,8 +6,14 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.evidence_unit import EvidenceUnit
-from app.schemas.common import NotImplementedResponse
-from app.schemas.evidence import EvidenceSearchRequest, EvidenceSearchResponse, EvidenceUnitResponse
+from app.schemas.evidence import (
+    ContextPackRequest,
+    ContextPackResponse,
+    EvidenceSearchRequest,
+    EvidenceSearchResponse,
+    EvidenceUnitResponse,
+)
+from app.services.context_pack_service import ContextPackService
 from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequestError
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
@@ -31,9 +37,21 @@ def search_evidence(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@router.post("/context_pack", status_code=status.HTTP_501_NOT_IMPLEMENTED)
-def build_context_pack() -> NotImplementedResponse:
-    return NotImplementedResponse(detail="Context packs will be implemented after evidence search.")
+@router.post("/context_pack", response_model=ContextPackResponse)
+def build_context_pack(
+    request: ContextPackRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> ContextPackResponse:
+    try:
+        return ContextPackService(db, get_settings()).build(request)
+    except ModelGatewayConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ModelGatewayRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    except RetrievalError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/{evidence_id}", response_model=EvidenceUnitResponse)

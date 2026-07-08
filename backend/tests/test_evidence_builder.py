@@ -110,6 +110,10 @@ def test_build_from_content_list_v2(tmp_path) -> None:
         "equation",
     ]
     assert db.evidence[0].page == 1
+    assert db.evidence[0].evidence_metadata["bbox_format"] == "mineru_0_1000"
+    assert db.evidence[0].evidence_metadata["bbox_normalized"] == [0.001, 0.002, 0.003, 0.004]
+    assert db.evidence[0].evidence_metadata["bbox_source"] == "content_list_v2"
+    assert "bbox_normalized" not in db.evidence[1].evidence_metadata
     assert db.evidence[2].page == 2
     assert db.evidence[2].asset_path == "images/table.jpg"
     assert task.status == "evidence_built"

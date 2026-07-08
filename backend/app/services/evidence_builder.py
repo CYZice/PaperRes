@@ -133,6 +133,11 @@ class EvidenceBuilderService:
         if not text_proxy:
             return None
 
+        metadata = {"mineru_type": raw_type}
+        bbox_metadata = self._bbox_metadata(block.get("bbox"))
+        if bbox_metadata:
+            metadata.update(bbox_metadata)
+
         return EvidenceUnit(
             evidence_id=f"{paper_id}_p{page or 0}_b{index}",
             paper_id=paper_id,
@@ -146,8 +151,30 @@ class EvidenceBuilderService:
             asset_path=block.get("img_path") or block.get("image_path"),
             parser="mineru",
             confidence=None,
-            evidence_metadata={"mineru_type": raw_type},
+            evidence_metadata=metadata,
         )
+
+    def _bbox_metadata(self, bbox: Any) -> dict[str, Any] | None:
+        normalized = self._mineru_normalized_bbox(bbox)
+        if normalized is None:
+            return None
+        return {
+            "bbox_format": "mineru_0_1000",
+            "bbox_normalized": normalized,
+            "bbox_source": "content_list_v2",
+        }
+
+    def _mineru_normalized_bbox(self, bbox: Any) -> list[float] | None:
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            return None
+        try:
+            values = [float(value) for value in bbox]
+        except (TypeError, ValueError):
+            return None
+        x0, y0, x1, y1 = values
+        if not (0 <= x0 < x1 <= 1000 and 0 <= y0 < y1 <= 1000):
+            return None
+        return [value / 1000 for value in values]
 
     def _page(self, block: dict[str, Any]) -> int | None:
         page = block.get("page")

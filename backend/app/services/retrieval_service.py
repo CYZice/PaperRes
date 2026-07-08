@@ -41,13 +41,22 @@ class RetrievalService:
                 )
 
             distance = EvidenceEmbedding.embedding.l2_distance(query_embedding).label("distance")
-            rows = self.db.execute(
+            statement = (
                 select(EvidenceUnit, distance)
                 .join(EvidenceEmbedding, EvidenceEmbedding.evidence_id == EvidenceUnit.evidence_id)
                 .where(EvidenceEmbedding.embedding_model == self.settings.embedding_model)
-                .order_by(distance)
-                .limit(request.top_k)
-            ).all()
+            )
+            if request.filters:
+                if request.filters.paper_ids:
+                    statement = statement.where(
+                        EvidenceUnit.paper_id.in_(request.filters.paper_ids)
+                    )
+                if request.filters.modality:
+                    statement = statement.where(EvidenceUnit.modality.in_(request.filters.modality))
+                if request.filters.section:
+                    statement = statement.where(EvidenceUnit.section.in_(request.filters.section))
+
+            rows = self.db.execute(statement.order_by(distance).limit(request.top_k)).all()
         except Exception as exc:
             if isinstance(exc, (RetrievalError, ModelGatewayError)):
                 raise

@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -135,7 +136,82 @@ class DashScopeModelGateway(ModelGateway):
         raise NotImplementedError("DashScope text completion will be implemented in Phase 6.")
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        raise NotImplementedError("DashScope JSON completion will be implemented in Phase 6.")
+        if not self.settings.model_api_key:
+            raise ModelGatewayConfigError("MODEL_API_KEY is required for MODEL_PROVIDER=dashscope.")
+        if not self.settings.model_base_url:
+            raise ModelGatewayConfigError(
+                "MODEL_BASE_URL is required for MODEL_PROVIDER=dashscope."
+            )
+
+        payload = {
+            "model": self.settings.llm_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        if self.settings.llm_stream:
+            payload["stream"] = True
+
+        response = self.http.post(
+            f"{self.settings.model_base_url.rstrip('/')}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.settings.model_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=(30, self.settings.llm_timeout_seconds),
+            stream=self.settings.llm_stream,
+        )
+        try:
+            response.raise_for_status()
+            if self.settings.llm_stream:
+                content = self._stream_content(response)
+            else:
+                body = response.json()
+                content = body["choices"][0]["message"]["content"]
+            parsed = self._parse_json_content(content)
+        except Exception as exc:
+            raise ModelGatewayRequestError(f"DashScope JSON completion failed: {exc}") from exc
+
+        if not isinstance(parsed, dict):
+            raise ModelGatewayRequestError("DashScope JSON completion did not return an object.")
+        return parsed
+
+    def _stream_content(self, response) -> str:
+        parts = []
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if line.startswith("data:"):
+                line = line.removeprefix("data:").strip()
+            if line == "[DONE]":
+                break
+            chunk = json.loads(line)
+            choice = chunk.get("choices", [{}])[0]
+            delta = choice.get("delta") or {}
+            content = delta.get("content")
+            if content:
+                parts.append(content)
+            message = choice.get("message") or {}
+            message_content = message.get("content")
+            if message_content:
+                parts.append(message_content)
+        if not parts:
+            raise ModelGatewayRequestError("DashScope stream returned no content.")
+        return "".join(parts)
+
+    def _parse_json_content(self, content) -> dict[str, Any]:
+        if isinstance(content, dict):
+            return content
+        if not isinstance(content, str):
+            raise TypeError("message content is not JSON text")
+        content = content.strip()
+        if content.startswith("```"):
+            content = content.strip("`").removeprefix("json").strip()
+        return json.loads(content)
 
     def describe_image(self, image_path: str, context: str | None = None) -> str:
         raise NotImplementedError("DashScope vision description will be implemented in Phase 11.")

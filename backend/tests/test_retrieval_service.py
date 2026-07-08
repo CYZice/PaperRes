@@ -5,7 +5,7 @@ from app.core.config import Settings
 from app.db.session import get_db
 from app.main import app
 from app.models.evidence_unit import EvidenceUnit
-from app.schemas.evidence import EvidenceSearchRequest
+from app.schemas.evidence import EvidenceFilters, EvidenceSearchRequest
 from app.services.model_gateway import FakeModelGateway
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
@@ -63,6 +63,27 @@ def test_search_returns_evidence_with_score() -> None:
     assert response.evidence[0].score == 1.0
     assert response.evidence[1].score == 0.5
     assert "fake-embedding-1024" in db.statements[0].compile().params.values()
+
+
+def test_search_applies_filters_to_statement() -> None:
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)])
+
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(
+            query="alpha",
+            top_k=2,
+            filters=EvidenceFilters(
+                paper_ids=["paper_1"],
+                modality=["text"],
+                section=["Methods"],
+            ),
+        )
+    )
+
+    compiled = str(db.statements[0])
+    assert "evidence_units.paper_id" in compiled
+    assert "evidence_units.modality" in compiled
+    assert "evidence_units.section" in compiled
 
 
 def test_search_returns_empty_list_when_no_embeddings() -> None:

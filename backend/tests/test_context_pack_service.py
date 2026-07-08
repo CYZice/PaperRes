@@ -1,0 +1,195 @@
+from fastapi.testclient import TestClient
+
+from app.api.routes import evidence as evidence_routes
+from app.core.config import Settings
+from app.db.session import get_db
+from app.main import app
+from app.models.evidence_unit import EvidenceUnit
+from app.models.paper import Paper
+from app.schemas.evidence import ContextPackRequest, EvidenceFilters
+from app.services.context_pack_service import ContextPackService, evidence_quote
+from app.services.model_gateway import FakeModelGateway
+
+
+def make_settings(**values) -> Settings:
+    return Settings(_env_file=None, **values)
+
+
+class FakeResult:
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+    def all(self):
+        return self.rows
+
+
+class FakeSession:
+    def __init__(self, rows=None, papers=None) -> None:
+        self.rows = rows or []
+        self.papers = {paper.paper_id: paper for paper in papers or []}
+        self.statements = []
+
+    def execute(self, statement):
+        self.statements.append(statement)
+        return FakeResult(self.rows)
+
+    def get(self, model, item_id):
+        if model is Paper:
+            return self.papers.get(item_id)
+        return None
+
+
+class BadJsonGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {"usable_summary": "", "support_type": "maybe"}
+
+
+class BatchJsonGateway(FakeModelGateway):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.calls = []
+
+    def complete_json(self, system: str, user: str):
+        self.calls.append((system, user))
+        return {
+            "items": [
+                {
+                    "evidence_id": "e1",
+                    "usable_summary": "summary one",
+                    "support_type": "background",
+                },
+                {
+                    "evidence_id": "e2",
+                    "usable_summary": "summary two",
+                    "support_type": "contradictory",
+                },
+            ]
+        }
+
+
+def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
+    return EvidenceUnit(
+        evidence_id=evidence_id,
+        paper_id="paper_1",
+        page=1,
+        section="Methods",
+        modality="text",
+        block_type="paragraph",
+        content=content,
+        text_proxy=content,
+    )
+
+
+def test_context_pack_assigns_citation_keys_and_references() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title", authors=[{"name": "A"}], year=2024)
+    db = FakeSession(
+        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        papers=[paper],
+    )
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=BadJsonGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=2))
+
+    assert [item.citation_key for item in response.context_pack] == ["[1]", "[2]"]
+    assert response.context_pack[0].paper_title == "Paper Title"
+    assert response.context_pack[0].usable_summary == "alpha"
+    assert response.context_pack[0].support_type == "direct"
+    assert [item.evidence_id for item in response.references] == ["e1", "e2"]
+    assert response.references[0].citation_key == "[1]"
+    assert response.references[0].citation_keys == ["[1]"]
+
+
+def test_context_pack_uses_single_batch_enrichment_call() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    gateway = BatchJsonGateway(make_settings())
+    db = FakeSession(
+        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        papers=[paper],
+    )
+
+    response = ContextPackService(db, make_settings(), model_gateway=gateway).build(
+        ContextPackRequest(query="alpha", top_k=2)
+    )
+
+    assert len(gateway.calls) == 1
+    assert response.context_pack[0].usable_summary == "summary one"
+    assert response.context_pack[0].support_type == "background"
+    assert response.context_pack[1].usable_summary == "summary two"
+    assert response.context_pack[1].support_type == "contradictory"
+
+
+def test_context_pack_paper_reference_mode_deduplicates_paper() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    db = FakeSession(
+        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        papers=[paper],
+    )
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=BadJsonGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=2, reference_mode="paper"))
+
+    assert len(response.references) == 1
+    assert response.references[0].paper_id == "paper_1"
+    assert response.references[0].citation_key is None
+    assert response.references[0].citation_keys == ["[1]", "[2]"]
+    assert response.references[0].evidence_ids == ["e1", "e2"]
+
+
+def test_context_pack_passes_filters_to_retrieval() -> None:
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[Paper(paper_id="paper_1")])
+
+    ContextPackService(db, make_settings(), model_gateway=BadJsonGateway(make_settings())).build(
+        ContextPackRequest(
+            query="alpha",
+            top_k=1,
+            filters=EvidenceFilters(paper_ids=["paper_1"], modality=["text"]),
+        )
+    )
+
+    compiled = str(db.statements[0])
+    assert "evidence_units.paper_id" in compiled
+    assert "evidence_units.modality" in compiled
+
+
+def test_evidence_quote_cleans_whitespace_and_truncates() -> None:
+    quote = evidence_quote(" alpha\n\n beta\t" + ("x" * 700), None)
+
+    assert "\n" not in quote
+    assert "\t" not in quote
+    assert quote.startswith("alpha beta")
+    assert len(quote) == 600
+    assert quote.endswith("...")
+
+
+def test_context_pack_endpoint_returns_response(monkeypatch) -> None:
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[Paper(paper_id="paper_1")])
+    monkeypatch.setattr(evidence_routes, "get_settings", make_settings)
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        response = TestClient(app).post(
+            "/evidence/context_pack", json={"query": "alpha", "top_k": 1}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["query"] == "alpha"
+    assert body["context_pack"][0]["citation_key"] == "[1]"
+    assert body["references"][0]["evidence_id"] == "e1"
+
+
+def test_context_pack_endpoint_rejects_empty_query() -> None:
+    response = TestClient(app).post("/evidence/context_pack", json={"query": "", "top_k": 1})
+
+    assert response.status_code == 422

@@ -227,6 +227,49 @@ Authorization: Bearer <token>
 }
 ```
 
+### POST /papers/{paper_id}/structure/enrich
+
+调用本地 GROBID `/api/processFulltextDocument`，保存 `grobid.tei.xml`，回填论文元数据，并幂等写入 `paper_references`、`citation_contexts`。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "tei_path": "D:\\...\\storage\\parsed\\paper_xxx\\grobid.tei.xml",
+  "references_count": 32,
+  "citation_contexts_count": 80
+}
+```
+
+GROBID 未启用或 PDF 缺失返回 `503`；GROBID 请求失败返回 `502`。
+
+### GET /papers/{paper_id}/references
+
+返回 GROBID 结构化参考文献列表。
+
+### GET /papers/{paper_id}/citation_contexts
+
+返回正文引用上下文列表。`evidence_id` 会尽量匹配到 MinerU 正文 evidence，匹配不到时为 `null`。
+
+### POST /papers/{paper_id}/enrich_multimodal
+
+增强该论文 `table`、`formula`、`figure` evidence 的 `text_proxy`，并删除对应旧 embedding。
+
+查询参数：
+
+- `reembed`: 默认 `false`。为 `true` 时增强后自动重建 embedding。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "enriched_count": 5,
+  "reembedded": false
+}
+```
+
 ### POST /evidence/context_pack
 
 基于 dense search 返回可直接给科研智能体使用的 evidence pack。
@@ -272,6 +315,8 @@ Authorization: Bearer <token>
 
 模型配置缺失返回 `503 Service Unavailable`；模型上游请求、HTTP 状态或返回解析失败返回 `502 Bad Gateway`。Context Pack 的摘要增强失败时会降级为 quote 摘要和 `support_type_unverified`。
 
+Context Pack 的 references 会优先使用 `citation_contexts -> paper_references` 能追溯到的结构化参考文献；没有匹配时降级使用 `papers` 基础元数据。
+
 ### GET /citations/{evidence_id}
 
 将 evidence 解析回 PDF 来源位置。
@@ -294,9 +339,33 @@ Authorization: Bearer <token>
 }
 ```
 
+### POST /references/format
+
+按 evidence 所属 paper 去重输出格式化参考文献。
+
+请求：
+
+```json
+{
+  "evidence_ids": ["paper_xxx_p1_b1"],
+  "style": "gbt7714"
+}
+```
+
+`style` 支持 `gbt7714`、`apa`、`ieee`。
+
+返回：
+
+```json
+{
+  "references": [
+    "[1] Alice Zhang. Sample Paper. Journal X, 2024. DOI: 10.1000/example."
+  ]
+}
+```
+
 ## Phase 0 预留
 
 以下接口已预留路由结构，业务逻辑将在后续阶段实现：
 
 - `POST /papers/batch_ingest`
-- `POST /references/format`

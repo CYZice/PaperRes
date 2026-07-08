@@ -1,6 +1,6 @@
 # Literature KB
 
-面向 AI Scientist 的多模态文献证据库。当前已完成 Phase 0-7 的最小闭环：PDF 入库、MinerU 解析、Evidence 构建、Embedding、Dense Search、Context Pack 和 Citation Resolve。References 格式化、Hybrid Search、Rerank、GROBID 和多模态增强仍在后续阶段。
+面向 AI Scientist 的多模态文献证据库。当前闭环包括：PDF 入库、MinerU 解析、Evidence 构建、GROBID 结构增强、规则/模型多模态增强、Embedding、Dense Search、Context Pack、Citation Resolve 和 References 格式化。
 
 ## 当前能力
 
@@ -15,12 +15,16 @@
 - `POST /evidence/search` 基于 dense vector search 返回相关 evidence。
 - `POST /evidence/context_pack` 输出带 citation_key 的证据包。
 - `GET /citations/{evidence_id}` 解析 evidence 到 PDF 页码和 bbox。
-- 预留 batch ingest 和 references 格式化路由。
+- `POST /papers/{paper_id}/structure/enrich` 调用本地 GROBID 补元数据、references 和 citation contexts。
+- `GET /papers/{paper_id}/references` / `GET /papers/{paper_id}/citation_contexts` 查看结构化引用数据。
+- `POST /papers/{paper_id}/enrich_multimodal` 增强 table/formula/figure evidence 的 `text_proxy`。
+- `POST /references/format` 按 evidence 所属 paper 去重输出 `gbt7714`、`apa` 或 `ieee` 参考文献。
+- 预留 batch ingest。
 
 ## 启动依赖服务
 
 ```powershell
-docker compose up -d postgres redis
+docker compose up -d postgres redis grobid
 ```
 
 ## 安装后端依赖
@@ -139,6 +143,53 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/evidence?limit=5
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/evidence/{evidence_id}"
 ```
 
+## GROBID 学术结构增强
+
+启动本地 GROBID：
+
+```powershell
+docker compose up -d grobid
+```
+
+默认配置：
+
+```text
+ENABLE_GROBID=true
+GROBID_BASE_URL=http://localhost:8070
+GROBID_TIMEOUT_SECONDS=120
+```
+
+执行结构增强：
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/structure/enrich" -Method Post
+```
+
+增强会保存 TEI 到 `storage/parsed/{paper_id}/grobid.tei.xml`，并幂等重写该论文的 `paper_references` 与 `citation_contexts`。
+
+查看结果：
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/references"
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/citation_contexts"
+```
+
+## 多模态 Evidence 增强
+
+对 `table`、`formula`、`figure` evidence 生成更适合检索的 `text_proxy`：
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/enrich_multimodal" -Method Post
+```
+
+增强会删除被更新 evidence 的旧 embedding。需要随后重新执行 embedding 构建，或用 `reembed=true` 自动重建：
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/enrich_multimodal?reembed=true" -Method Post
+```
+
+第一版表格使用规则 flatten，公式走 `ModelGateway.complete_json` 并失败降级为 `Equation: ...`，图表先融合 caption/同页上下文；配置视觉模型后通过 `ModelGateway.describe_image` 生成图表描述，失败不会覆盖已有 caption proxy。
+
 ## 构建 Embeddings
 
 默认 fake provider 可直接构建本地测试 embedding：
@@ -188,6 +239,20 @@ Invoke-RestMethod `
 `support_type` 可能为 `direct`、`inferred`、`background`、`contradictory`、`unsupported` 或 `support_type_unverified`。当模型增强失败或返回格式不可用时，系统会保留 quote，并用 `support_type_unverified` 标记该证据尚未被模型可靠分类。
 
 模型配置缺失会返回 503，例如缺少 `MODEL_API_KEY` 或 `MODEL_BASE_URL`；上游模型请求、HTTP 或返回解析失败会返回 502。错误信息会说明 provider 和失败阶段，但不会包含密钥。
+
+## References 格式化
+
+按 evidence 所属 paper 去重格式化参考文献：
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/references/format" `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"evidence_ids":["paper_xxx_p1_b1"],"style":"gbt7714"}'
+```
+
+`style` 支持 `gbt7714`、`apa`、`ieee`。缺 DOI、年份、作者时使用降级字段，不编造。
 
 ## 模型接入配置
 
@@ -269,4 +334,4 @@ $env:MINERU_API_TOKEN="你的 MinerU API Token"
 .\scripts\smoke_real_paper.ps1 -StartServer
 ```
 
-脚本会自动执行：上传 PDF -> MinerU 解析轮询 -> 构建 evidence -> 构建 embedding -> `/evidence/search` 检索。
+脚本会自动执行：上传 PDF -> MinerU 解析轮询 -> 构建 evidence -> 构建 embedding -> `/evidence/search` 检索。完整人工冒烟可继续执行：GROBID enrich -> multimodal enrich -> 重新构建 embedding -> search/context_pack/references。

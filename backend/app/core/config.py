@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     mineru_enable_table: bool = True
     mineru_enable_formula: bool = True
     mineru_is_ocr: bool = False
+    enable_grobid: bool = True
+    grobid_base_url: str = "http://localhost:8070"
+    grobid_timeout_seconds: int = 120
     model_provider: str = "fake"
     embedding_model: str = "fake-embedding-1024"
     embedding_dimension: int = 1024

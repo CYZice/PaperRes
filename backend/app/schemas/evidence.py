@@ -80,6 +80,9 @@ class ContextPackReference(BaseModel):
     authors: list[dict] | None
     year: int | None
     doi: str | None
+    venue: str | None = None
+    raw_text: str | None = None
+    url: str | None = None
 
 
 class ContextPackResponse(BaseModel):

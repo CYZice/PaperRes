@@ -8,4 +8,3 @@ class ReferenceFormatRequest(BaseModel):
 
 class ReferenceFormatResponse(BaseModel):
     references: list[str]
-

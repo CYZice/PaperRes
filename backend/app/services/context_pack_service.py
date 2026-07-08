@@ -2,10 +2,13 @@ import json
 import logging
 import re
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.models.citation_context import CitationContext
 from app.models.paper import Paper
+from app.models.paper_reference import PaperReference
 from app.schemas.evidence import (
     ContextPackItem,
     ContextPackReference,
@@ -70,6 +73,7 @@ class ContextPackService:
         paper_references = {}
         for evidence, citation_key, paper, quote in rows:
             enrichment = enrichments[evidence.evidence_id]
+            structured_reference = self._structured_reference(evidence.evidence_id)
             context_pack.append(
                 ContextPackItem(
                     evidence_id=evidence.evidence_id,
@@ -93,10 +97,37 @@ class ContextPackService:
                         citation_keys=[citation_key],
                         evidence_ids=[evidence.evidence_id],
                         paper_id=evidence.paper_id,
-                        title=paper.title if paper else None,
-                        authors=paper.authors if paper else None,
-                        year=paper.year if paper else None,
-                        doi=paper.doi if paper else None,
+                        title=(
+                            structured_reference.title
+                            if structured_reference is not None
+                            else paper.title if paper else None
+                        ),
+                        authors=(
+                            structured_reference.authors
+                            if structured_reference is not None
+                            else paper.authors if paper else None
+                        ),
+                        year=(
+                            structured_reference.year
+                            if structured_reference is not None
+                            else paper.year if paper else None
+                        ),
+                        doi=(
+                            structured_reference.doi
+                            if structured_reference is not None
+                            else paper.doi if paper else None
+                        ),
+                        venue=(
+                            structured_reference.venue
+                            if structured_reference is not None
+                            else None
+                        ),
+                        raw_text=(
+                            structured_reference.raw_text
+                            if structured_reference is not None
+                            else None
+                        ),
+                        url=structured_reference.url if structured_reference is not None else None,
                     )
                 )
             elif request.need_references:
@@ -110,6 +141,7 @@ class ContextPackService:
                         authors=paper.authors if paper else None,
                         year=paper.year if paper else None,
                         doi=paper.doi if paper else None,
+                        venue=paper.venue if paper else None,
                     )
                     paper_references[evidence.paper_id] = reference
                 reference.citation_keys.append(citation_key)
@@ -124,6 +156,19 @@ class ContextPackService:
             context_pack=context_pack,
             references=references,
         )
+
+    def _structured_reference(self, evidence_id: str) -> PaperReference | None:
+        try:
+            context = self.db.scalar(
+                select(CitationContext)
+                .where(CitationContext.evidence_id == evidence_id)
+                .limit(1)
+            )
+            if context is None or context.reference_id is None:
+                return None
+            return self.db.get(PaperReference, context.reference_id)
+        except Exception:
+            return None
 
     def _enrich_batch(
         self,

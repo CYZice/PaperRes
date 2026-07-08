@@ -1,0 +1,1208 @@
+# 多模态文献知识库总计划
+
+## 1. 项目定位
+
+本项目从零实现一个面向 AI Scientist 的强大文献知识库系统。它不是普通文献管理器，也不是简单 RAG 问答系统，而是科研智能体的证据底座。
+
+核心目标：
+
+从论文、报告、数据说明文档等科研材料中抽取可追溯、可检索、可引用的 evidence_unit，并为上层科研智能体提供可靠的 evidence_pack，使系统能够基于真实文献生成科学假设、研究计划、实验设计和引用列表。
+
+一句话定义：
+
+构建一个支持 PDF 入库、学术解析、多模态证据单元构建、混合检索、引用回源、证据包输出和智能体调用的 Literature Evidence Base。
+
+## 2. 设计原则
+
+1. 证据优先，不以摘要代替原文。
+2. 所有回答必须能回到 paper_id、page、bbox、quote。
+3. 文献不是普通 chunk，而是结构化 evidence_unit。
+4. 先实现稳定闭环，再增强多模态和智能体能力。
+5. 后端能力优先，前端演示服务于可验证性。
+6. 核心流程可复现，避免黑箱式 Agent。
+7. 外部工具可替换，内部数据结构保持稳定。
+
+## 3. 总体架构
+
+系统分为 10 个核心模块：
+
+1. Ingestion Service
+   - 接收 PDF 文件、PDF URL、DOI、arXiv ID。
+   - 创建 paper_id、task_id。
+   - 保存原始文件。
+   - 管理入库任务状态。
+
+2. Metadata Service
+   - 提取标题、作者、年份、摘要、DOI、arXiv ID、期刊/会议。
+   - 后期接入 GROBID、Crossref、OpenAlex。
+
+3. Parsing Service
+   - 第一阶段使用 PyMuPDF 跑通文本、页码、bbox 抽取。
+   - 第二阶段接入 MinerU 作为主解析器。
+   - 第三阶段接入 GROBID 补全学术结构和 references。
+
+4. Evidence Builder
+   - 将解析结果转为统一 evidence_unit。
+   - 支持 paragraph、heading、table、formula、figure、caption、reference、table_cell。
+   - 维护 section、page、bbox、modality、text_proxy。
+
+5. Enrichment Service
+   - 为表格、公式、图片生成可检索 text_proxy。
+   - 后续接 Qwen-VL 生成图像/图表解释。
+   - 抽取 limitation、future_work、method、result、dataset 等科研语义标签。
+
+6. Index Service
+   - 写入 PostgreSQL。
+   - 使用 pgvector 建立向量索引。
+   - 使用 PostgreSQL Full Text Search 建立关键词索引。
+   - 后续可扩展 Elasticsearch / OpenSearch。
+
+7. Retrieval Service
+   - 支持 dense vector search。
+   - 支持 keyword search。
+   - 支持 hybrid search。
+   - 支持 rerank。
+   - 支持 paper、year、section、modality、field 等过滤。
+
+8. Context Pack Service
+   - 面向科研智能体输出 evidence_pack。
+   - 每条证据带 citation_key、evidence_id、quote、usable_summary、support_type。
+   - 区分 direct、inferred、background、contradictory、unsupported。
+
+9. Citation Service
+   - 根据 evidence_id 回源到 PDF。
+   - 返回 paper_id、pdf_url、page、bbox、quote。
+   - 支持前端 PDF.js 页码跳转和高亮。
+
+10. Agent Tool Layer
+    - 将知识库能力包装为智能体工具。
+    - 提供 search_literature_evidence、ingest_paper、resolve_citation、format_references。
+    - 后续接入 Qwen-Agent、LangGraph 或自研多智能体编排。
+
+## 4. 推荐技术栈
+
+### 4.1 后端
+
+- Python 3.11+
+- FastAPI
+- Pydantic v2
+- SQLAlchemy 2.x
+- Alembic
+- PostgreSQL
+- pgvector
+- Redis
+- RQ 或 Celery
+
+MVP 推荐先使用 RQ + Redis，原因是任务模型简单、调试方便。后期任务复杂后再切 Celery。
+
+### 4.2 文档解析
+
+- PyMuPDF：第一阶段基础 PDF 文本、页码、bbox。
+- MinerU：主解析器，用于复杂版面、表格、公式、图片、OCR。
+- GROBID：学术元数据、参考文献、引用上下文、TEI XML。
+
+### 4.3 检索与模型
+
+- Embedding：bge-m3、Qwen text embedding、DashScope embedding。
+- Reranker：bge-reranker、Qwen rerank、DashScope rerank。
+- LLM：Qwen / 阿里云百炼。
+- 多模态：Qwen-VL。
+
+### 4.4 前端
+
+- React + TypeScript + Vite。
+- PDF.js。
+- 基础页面包括：上传、任务状态、文献详情、证据检索、PDF 引用回源高亮。
+
+### 4.5 部署
+
+- docker-compose 管理 PostgreSQL、pgvector、Redis、后端服务。
+- 本地 storage 目录存储 PDF、解析结果、图片资产。
+- 后期可替换为 MinIO / OSS。
+
+## 5. 目录结构
+
+建议仓库结构：
+
+```text
+literature-kb/
+  backend/
+    app/
+      main.py
+      core/
+        config.py
+        logging.py
+        ids.py
+      api/
+        routes/
+          health.py
+          papers.py
+          tasks.py
+          evidence.py
+          citations.py
+          references.py
+      schemas/
+        papers.py
+        tasks.py
+        evidence.py
+        citations.py
+      models/
+        paper.py
+        ingestion_task.py
+        evidence_unit.py
+        evidence_embedding.py
+        qa_log.py
+      db/
+        session.py
+        base.py
+        migrations/
+      services/
+        ingestion_service.py
+        metadata_service.py
+        parsing_service.py
+        evidence_builder.py
+        embedding_service.py
+        retrieval_service.py
+        context_pack_service.py
+        citation_service.py
+        reference_service.py
+      parsers/
+        pymupdf_parser.py
+        mineru_parser.py
+        grobid_parser.py
+      tasks/
+        worker.py
+        ingestion_tasks.py
+      tests/
+    pyproject.toml
+    alembic.ini
+  frontend/
+    src/
+      pages/
+      components/
+      api/
+      styles/
+    package.json
+  storage/
+    pdfs/
+    parsed/
+    assets/
+  docs/
+    api.md
+    data_model.md
+    agent_tools.md
+  docker-compose.yml
+  README.md
+```
+
+第一阶段可以只创建 backend、storage、docs 和 docker-compose，前端在引用回源阶段再开始。
+
+## 6. 数据模型
+
+### 6.1 papers
+
+保存论文级元数据。
+
+字段：
+
+- paper_id: 主键。
+- title: 标题。
+- authors: 作者 JSON。
+- year: 年份。
+- doi: DOI。
+- arxiv_id: arXiv ID。
+- venue: 期刊/会议。
+- abstract: 摘要。
+- source_type: upload / pdf_url / doi / arxiv。
+- source_url: 来源链接。
+- pdf_path: 本地 PDF 路径。
+- metadata: 扩展元数据 JSON。
+- created_at。
+- updated_at。
+
+### 6.2 ingestion_tasks
+
+保存入库任务状态。
+
+状态：
+
+- pending
+- downloading
+- saved
+- parsing
+- building_evidence
+- embedding
+- indexing
+- completed
+- failed
+
+字段：
+
+- task_id: 主键。
+- paper_id。
+- status。
+- stage。
+- progress。
+- error_message。
+- created_at。
+- updated_at。
+
+### 6.3 evidence_units
+
+系统最核心的表。
+
+字段：
+
+- evidence_id: 主键。
+- paper_id。
+- page。
+- section。
+- modality: text / table / table_cell / formula / figure / caption / reference。
+- block_type: paragraph / heading / abstract / method / result / limitation / future_work / table / equation / chart。
+- content: 原始内容。
+- text_proxy: 可检索文本代理。
+- bbox: 页面坐标 JSON。
+- asset_path: 图片、表格截图等资源路径。
+- parser: pymupdf / mineru / grobid。
+- confidence。
+- metadata。
+- created_at。
+
+### 6.4 evidence_embeddings
+
+保存 evidence_unit 的向量。
+
+字段：
+
+- id。
+- evidence_id。
+- embedding_model。
+- embedding vector。
+- created_at。
+
+向量维度根据模型确定。MVP 可先用 1024 维，后续迁移时通过 embedding_model 区分版本。
+
+### 6.5 qa_logs
+
+保存问答与证据调用记录，便于答辩展示和调参。
+
+字段：
+
+- qa_id。
+- query。
+- filters。
+- retrieved_evidence_ids。
+- context_pack。
+- answer。
+- citations。
+- created_at。
+
+## 7. Evidence Unit 设计
+
+### 7.1 文本段落
+
+```json
+{
+  "evidence_id": "paper001_p3_b12",
+  "paper_id": "paper001",
+  "page": 3,
+  "section": "Methods",
+  "modality": "text",
+  "block_type": "paragraph",
+  "content": "The proposed system uses ...",
+  "text_proxy": "The proposed system uses ...",
+  "bbox": [72, 180, 520, 236]
+}
+```
+
+### 7.2 表格
+
+表格不能只存 HTML，还需要面向检索的 text_proxy。
+
+```json
+{
+  "evidence_id": "paper001_p6_table2",
+  "paper_id": "paper001",
+  "page": 6,
+  "section": "Experiments",
+  "modality": "table",
+  "block_type": "table",
+  "content": "<table>...</table>",
+  "text_proxy": "Table 2 compares baseline methods and the proposed method on accuracy, latency, and robustness.",
+  "bbox": [50, 230, 540, 620]
+}
+```
+
+### 7.3 表格单元格
+
+第二阶段支持，用于实现精确来源追溯。
+
+```json
+{
+  "evidence_id": "paper001_p6_table2_r3_c4",
+  "paper_id": "paper001",
+  "page": 6,
+  "section": "Experiments",
+  "modality": "table_cell",
+  "block_type": "cell",
+  "content": "92.3%",
+  "text_proxy": "In Table 2, method Ours achieves accuracy 92.3%.",
+  "bbox": [310, 421, 360, 438],
+  "metadata": {
+    "table_id": "table2",
+    "row_header": "Ours",
+    "col_header": "Accuracy"
+  }
+}
+```
+
+### 7.4 公式
+
+```json
+{
+  "evidence_id": "paper001_p4_eq2",
+  "paper_id": "paper001",
+  "page": 4,
+  "section": "Model",
+  "modality": "formula",
+  "block_type": "equation",
+  "content": "SNR = \\frac{P_s}{P_n}",
+  "text_proxy": "Equation 2 defines signal-to-noise ratio as signal power divided by noise power.",
+  "bbox": [120, 330, 480, 370]
+}
+```
+
+### 7.5 图像/图表
+
+```json
+{
+  "evidence_id": "paper001_p5_fig3",
+  "paper_id": "paper001",
+  "page": 5,
+  "section": "Results",
+  "modality": "figure",
+  "block_type": "chart",
+  "content": "Figure 3",
+  "text_proxy": "Figure 3 shows the error trend under different ambient light levels.",
+  "asset_path": "storage/assets/paper001/fig3.png",
+  "bbox": [80, 120, 520, 460]
+}
+```
+
+## 8. API 设计
+
+### 8.1 健康检查
+
+GET /health
+
+返回：
+
+```json
+{
+  "status": "ok"
+}
+```
+
+### 8.2 PDF 入库
+
+POST /papers/ingest
+
+支持 multipart 上传和 JSON 输入。
+
+请求字段：
+
+- source_type: upload / pdf_url / doi / arxiv。
+- file: PDF 文件。
+- url: PDF URL。
+- doi。
+- arxiv_id。
+- metadata。
+- options。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_001",
+  "task_id": "task_001",
+  "status": "processing"
+}
+```
+
+### 8.3 批量入库
+
+POST /papers/batch_ingest
+
+给后续文献检索 Agent 使用。
+
+返回：
+
+```json
+{
+  "tasks": [
+    {
+      "paper_id": "paper_001",
+      "task_id": "task_001"
+    }
+  ]
+}
+```
+
+### 8.4 任务状态
+
+GET /tasks/{task_id}
+
+返回：
+
+```json
+{
+  "task_id": "task_001",
+  "paper_id": "paper_001",
+  "status": "parsing",
+  "stage": "pymupdf_parsing",
+  "progress": 0.45
+}
+```
+
+### 8.5 文献详情
+
+GET /papers/{paper_id}
+
+返回：
+
+```json
+{
+  "paper_id": "paper_001",
+  "title": "...",
+  "authors": ["..."],
+  "year": 2025,
+  "doi": "...",
+  "abstract": "...",
+  "pdf_url": "/files/paper_001.pdf",
+  "evidence_count": 248
+}
+```
+
+### 8.6 证据检索
+
+POST /evidence/search
+
+请求：
+
+```json
+{
+  "query": "某技术路线的主要限制是什么？",
+  "top_k": 10,
+  "filters": {
+    "paper_ids": ["paper_001"],
+    "modality": ["text", "table", "figure", "formula"],
+    "section": ["Methods", "Results"]
+  }
+}
+```
+
+返回：
+
+```json
+{
+  "evidence": [
+    {
+      "evidence_id": "paper001_p4_b08",
+      "paper_id": "paper_001",
+      "title": "...",
+      "page": 4,
+      "section": "Results",
+      "modality": "text",
+      "content": "...",
+      "score": 0.86
+    }
+  ]
+}
+```
+
+### 8.7 智能体证据包
+
+POST /evidence/context_pack
+
+这是主智能体最重要的调用接口。
+
+请求：
+
+```json
+{
+  "query": "这个方向有哪些可验证的研究假设？",
+  "top_k": 12,
+  "need_summary": true,
+  "need_references": true,
+  "filters": {
+    "field": "AI for Science",
+    "year_from": 2020
+  }
+}
+```
+
+返回：
+
+```json
+{
+  "query": "这个方向有哪些可验证的研究假设？",
+  "context_pack": [
+    {
+      "evidence_id": "paper001_p4_b08",
+      "citation_key": "[1]",
+      "paper_id": "paper_001",
+      "paper_title": "...",
+      "page": 4,
+      "section": "Results",
+      "modality": "text",
+      "quote": "...",
+      "usable_summary": "该证据说明某方法在特定条件下存在性能瓶颈。",
+      "support_type": "direct"
+    }
+  ],
+  "references": [
+    {
+      "citation_key": "[1]",
+      "paper_id": "paper_001",
+      "title": "...",
+      "authors": ["..."],
+      "year": 2024,
+      "doi": "..."
+    }
+  ]
+}
+```
+
+### 8.8 引用回源
+
+GET /citations/{evidence_id}
+
+返回：
+
+```json
+{
+  "evidence_id": "paper001_p4_b08",
+  "paper_id": "paper_001",
+  "title": "...",
+  "page": 4,
+  "bbox": [80, 210, 520, 260],
+  "quote": "...",
+  "pdf_url": "/files/paper_001.pdf",
+  "page_image_url": "/files/paper_001/pages/4.png"
+}
+```
+
+### 8.9 References 格式化
+
+POST /references/format
+
+请求：
+
+```json
+{
+  "evidence_ids": [
+    "paper001_p4_b08",
+    "paper002_p7_table1"
+  ],
+  "style": "gbt7714"
+}
+```
+
+返回：
+
+```json
+{
+  "references": [
+    "[1] Author. Paper Title[J]. Journal, 2024. DOI: ...",
+    "[2] Author. Paper Title[J]. Journal, 2023. DOI: ..."
+  ]
+}
+```
+
+## 9. 检索策略
+
+### 9.1 第一阶段
+
+只做向量检索。
+
+流程：
+
+query -> query embedding -> pgvector top_k -> metadata filter -> evidence list
+
+### 9.2 第二阶段
+
+增加关键词检索。
+
+流程：
+
+query -> dense search top 30
+query -> PostgreSQL FTS top 30
+merge -> deduplicate -> score fusion -> top_k
+
+### 9.3 第三阶段
+
+增加 rerank 和证据压缩。
+
+流程：
+
+query -> hybrid search top 50 -> reranker top 12 -> evidence summarization -> context_pack
+
+### 9.4 第四阶段
+
+增加科研语义检索。
+
+支持查询：
+
+- 只查 limitation。
+- 只查 future_work。
+- 查 datasets。
+- 查 baselines。
+- 查 methods。
+- 查 negative results。
+- 查 contradictory evidence。
+- 查支持某假设的 direct evidence。
+
+## 10. 主智能体接入方式
+
+主智能体不直接读数据库，只调用工具。
+
+工具 1：
+
+search_literature_evidence(query, filters)
+
+底层调用：
+
+POST /evidence/context_pack
+
+工具 2：
+
+ingest_paper(source)
+
+底层调用：
+
+POST /papers/ingest
+
+工具 3：
+
+resolve_citation(evidence_id)
+
+底层调用：
+
+GET /citations/{evidence_id}
+
+工具 4：
+
+format_references(evidence_ids, style)
+
+底层调用：
+
+POST /references/format
+
+主智能体提示词硬约束：
+
+```text
+你必须只根据 context_pack 回答。
+每个关键结论必须引用 evidence_id。
+如果证据不足，必须明确说“当前文献库未找到直接证据”。
+不要编造参考文献。
+区分 direct evidence 和 inferred evidence。
+```
+
+## 11. 前端演示目标
+
+前端不追求大而全，优先服务答辩展示和系统验证。
+
+页面 1：文献上传
+
+- 上传 PDF。
+- 展示 task_id。
+- 展示任务状态和进度。
+
+页面 2：文献详情
+
+- 展示标题、作者、摘要、年份、DOI。
+- 展示 evidence_count。
+- 展示解析状态。
+
+页面 3：证据检索
+
+- 输入问题。
+- 展示 evidence list。
+- 展示 page、section、quote、score。
+- 点击 evidence_id 跳转 PDF。
+
+页面 4：PDF 引用回源
+
+- 使用 PDF.js 加载 PDF。
+- 跳转到指定 page。
+- 根据 bbox 高亮原文区域。
+
+页面 5：Context Pack 调试
+
+- 输入科研问题。
+- 查看 context_pack。
+- 查看 references。
+- 查看 support_type。
+
+## 12. 迭代路线
+
+### Phase 0：工程骨架
+
+目标：
+
+项目能启动，后端服务、数据库、Redis、目录结构完整。
+
+任务：
+
+1. 创建 backend FastAPI 项目。
+2. 创建 docker-compose。
+3. 创建 PostgreSQL + pgvector。
+4. 创建 Redis。
+5. 创建配置系统。
+6. 创建健康检查接口。
+7. 创建基础测试。
+
+验收：
+
+- docker-compose up 可启动依赖。
+- FastAPI /health 返回 ok。
+- 测试可运行。
+
+### Phase 1：PDF 入库
+
+目标：
+
+上传一篇 PDF，系统能保存文件并生成 paper_id / task_id。
+
+任务：
+
+1. 实现 /papers/ingest。
+2. 保存 PDF 到 storage/pdfs/{paper_id}.pdf。
+3. 写入 papers。
+4. 写入 ingestion_tasks。
+5. 实现 /tasks/{task_id}。
+
+验收：
+
+- 可以上传 PDF。
+- 可以查询任务状态。
+- 文件路径正确保存。
+
+### Phase 2：基础解析
+
+目标：
+
+用 PyMuPDF 抽取文本、页码、bbox，跑通最小解析链路。
+
+任务：
+
+1. 实现 pymupdf_parser。
+2. 按页抽取 text blocks。
+3. 保存 parsed JSON。
+4. 更新任务状态。
+
+验收：
+
+- 一篇论文能产生 parsed_result.json。
+- 每个 block 有 page、text、bbox。
+
+### Phase 3：Evidence Builder
+
+目标：
+
+将 parsed blocks 转成 evidence_units。
+
+任务：
+
+1. 设计 EvidenceUnit schema。
+2. 生成 evidence_id。
+3. 初步识别 heading / paragraph。
+4. 写入 evidence_units。
+5. 实现 GET /papers/{paper_id} 返回 evidence_count。
+
+验收：
+
+- 每篇论文产生 evidence_units。
+- 每个 evidence_unit 可回源页码。
+
+### Phase 4：Embedding 与向量索引
+
+目标：
+
+evidence_units 可以被语义检索。
+
+任务：
+
+1. 接入 embedding provider 抽象。
+2. 首先实现 fake/local embedding 方便测试。
+3. 再实现 DashScope/Qwen embedding。
+4. 写入 evidence_embeddings。
+5. 建 pgvector 索引。
+
+验收：
+
+- 每个 text_proxy 有 embedding。
+- 数据库里能执行向量近邻查询。
+
+### Phase 5：基础证据检索
+
+目标：
+
+实现 /evidence/search。
+
+任务：
+
+1. 查询文本生成 embedding。
+2. pgvector top_k。
+3. 支持 paper_ids / modality / section 过滤。
+4. 返回 evidence list。
+
+验收：
+
+- 输入问题能返回相关 evidence。
+- 返回值包含 evidence_id、page、section、content、score。
+
+### Phase 6：Context Pack
+
+目标：
+
+主智能体可以直接使用证据包。
+
+任务：
+
+1. 实现 /evidence/context_pack。
+2. 为证据分配 citation_key。
+3. 生成 quote。
+4. 生成 usable_summary。
+5. 生成 references。
+6. 区分 support_type。
+
+验收：
+
+- 返回结构稳定。
+- 可以直接喂给主智能体。
+- 不返回无来源结论。
+
+### Phase 7：引用回源
+
+目标：
+
+实现 evidence_id 到 PDF 原文位置的跳转能力。
+
+任务：
+
+1. 实现 /citations/{evidence_id}。
+2. 返回 pdf_url、page、bbox、quote。
+3. 生成或提供 page_image_url。
+4. 前端用 PDF.js 高亮。
+
+验收：
+
+- 点击 evidence_id 能定位原文页。
+- bbox 高亮位置基本准确。
+
+### Phase 8：MinerU 接入
+
+目标：
+
+提高解析能力，支持复杂版面、表格、公式、图片。
+
+任务：
+
+1. 封装 mineru_parser。
+2. 支持 CLI / REST / SDK 中至少一种集成方式。
+3. 保存 MinerU 输出 Markdown / JSON / assets。
+4. 将 MinerU blocks 适配成 evidence_units。
+
+验收：
+
+- 复杂 PDF 解析质量明显高于 PyMuPDF。
+- 表格、公式、图片能生成 evidence_unit。
+
+### Phase 9：GROBID 接入
+
+目标：
+
+补全学术元数据和 references。
+
+任务：
+
+1. 封装 grobid_parser。
+2. 解析 title、authors、abstract。
+3. 解析 references。
+4. 解析 citation context。
+5. 合并到 papers.metadata。
+
+验收：
+
+- papers 元数据更准确。
+- references 可格式化输出。
+
+### Phase 10：混合检索与 Rerank
+
+目标：
+
+提升查准率和证据质量。
+
+任务：
+
+1. PostgreSQL FTS。
+2. dense + keyword 分数融合。
+3. 接入 reranker。
+4. 增加 query rewrite。
+5. 增加 evidence dedup。
+
+验收：
+
+- 搜索结果更稳定。
+- 复杂问题 top_k 证据更准确。
+
+### Phase 11：多模态增强
+
+目标：
+
+表格、公式、图像真正进入统一检索空间。
+
+任务：
+
+1. 表格生成结构化 text_proxy。
+2. 表格单元格级 evidence_unit。
+3. 公式 LaTeX + 自然语言解释。
+4. 图片 caption + 附近段落融合。
+5. Qwen-VL 生成图表描述。
+
+验收：
+
+- 表格内容可被检索。
+- 公式可被检索。
+- 图表趋势可被检索。
+- 引用仍能回源。
+
+### Phase 12：科研语义层
+
+目标：
+
+支持 AI Scientist 假设生成。
+
+任务：
+
+1. 抽取 research gap。
+2. 抽取 limitation。
+3. 抽取 future work。
+4. 抽取 method / dataset / metric / baseline。
+5. 生成多论文对比矩阵。
+6. 生成 evidence-backed hypothesis candidates。
+
+验收：
+
+- 系统能输出有证据支撑的研究缺口。
+- 系统能为假设生成提供 evidence_pack。
+
+## 13. MVP 范围
+
+第一版必须完成：
+
+1. FastAPI 工程骨架。
+2. PostgreSQL + pgvector。
+3. PDF 上传入库。
+4. PyMuPDF 基础解析。
+5. evidence_units 构建。
+6. embedding 写入。
+7. /evidence/search。
+8. /evidence/context_pack。
+9. /citations/{evidence_id}。
+
+第一版暂不强制：
+
+- 完整 MinerU。
+- 完整 GROBID。
+- 完整前端。
+- 自动文献检索 Agent。
+- 表格单元格级追溯。
+- Qwen-VL 图像理解。
+
+## 14. 第二版增强
+
+1. MinerU 替换/增强 PyMuPDF。
+2. GROBID 元数据和 references。
+3. 表格 text_proxy。
+4. 公式 text_proxy。
+5. PDF.js 高亮前端。
+6. BM25 / FTS + 向量混合检索。
+7. Reranker。
+8. References 格式化。
+
+## 15. 第三版亮点
+
+1. 表格单元格级引用。
+2. 句子级 citation。
+3. direct / inference / unsupported 证据分类。
+4. limitation / future_work 自动提取。
+5. research gap cards。
+6. 多论文方法对比矩阵。
+7. 自动生成 Evidence Pack 支撑科学假设。
+8. 接入文献检索 Agent。
+9. 接入主科研智能体。
+
+## 16. 质量标准
+
+### 16.1 数据质量
+
+- 每个 evidence_unit 必须有 paper_id。
+- 文本类 evidence_unit 必须有 content 和 text_proxy。
+- PDF 来源 evidence_unit 必须有 page。
+- bbox 可为空，但如果存在必须能用于前端高亮。
+- parser 和 confidence 必须记录。
+
+### 16.2 检索质量
+
+- 查询结果应返回可读 quote。
+- top_k 不应大量重复。
+- 结果应支持按 paper 和 modality 过滤。
+- context_pack 不应返回无来源总结。
+
+### 16.3 引用质量
+
+- References 禁止虚构。
+- DOI、arXiv ID、title、authors 尽量保留原始来源。
+- citation_key 必须能映射到 evidence_id。
+- citation resolve 必须能回到 PDF。
+
+### 16.4 系统质量
+
+- 入库任务失败必须记录 error_message。
+- 长任务必须可查询状态。
+- 解析结果必须落盘，便于 debug。
+- API schema 必须稳定。
+- 每个阶段有最小测试。
+
+## 17. 测试计划
+
+### 17.1 单元测试
+
+- ID 生成。
+- 文件保存。
+- PyMuPDF parser。
+- Evidence Builder。
+- Embedding provider mock。
+- Retrieval filter。
+- Citation resolve。
+
+### 17.2 集成测试
+
+- 上传 PDF -> 解析 -> evidence_units -> embedding -> search。
+- search -> context_pack -> references。
+- evidence_id -> citation resolve。
+
+### 17.3 样例数据
+
+准备 3 类 PDF：
+
+1. 普通英文论文。
+2. 中文论文/报告。
+3. 含表格、公式、图片的复杂论文。
+
+### 17.4 答辩演示测试
+
+演示脚本：
+
+1. 上传论文。
+2. 查看入库状态。
+3. 提问。
+4. 返回证据包。
+5. 点击引用跳转原文。
+6. 展示 references。
+
+## 18. 风险与应对
+
+风险 1：MinerU 部署复杂。
+
+应对：
+
+第一阶段用 PyMuPDF 跑通架构，MinerU 作为可插拔 parser 接入。
+
+风险 2：embedding API 不稳定或费用高。
+
+应对：
+
+实现 EmbeddingProvider 抽象，提供 fake provider 和本地模型 provider。
+
+风险 3：bbox 不准。
+
+应对：
+
+MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
+
+风险 4：复杂表格解析质量不稳定。
+
+应对：
+
+先做 table-level evidence，再做 cell-level evidence。
+
+风险 5：Agent 幻觉引用。
+
+应对：
+
+上层智能体必须只使用 context_pack，引用必须绑定 evidence_id。
+
+风险 6：项目过早膨胀。
+
+应对：
+
+严格先完成 MVP 的闭环，再接入自动检索、多智能体和多模态增强。
+
+## 19. 近期执行计划
+
+下一步从 Phase 0 开始：
+
+1. 创建后端项目结构。
+2. 创建 pyproject.toml。
+3. 创建 FastAPI app。
+4. 创建配置系统。
+5. 创建 /health。
+6. 创建 docker-compose。
+7. 创建 PostgreSQL + Redis 服务。
+8. 创建 Alembic 初始配置。
+9. 创建 README。
+10. 运行基础测试。
+
+完成 Phase 0 后进入 Phase 1：
+
+1. 实现 PDF 上传。
+2. 保存 PDF。
+3. 创建 paper/task 记录。
+4. 查询任务状态。
+
+## 20. 最终交付形态
+
+比赛/项目最终应交付：
+
+1. 可运行源码。
+2. docker-compose 一键启动。
+3. 技术方案文档。
+4. API 文档。
+5. 示例 PDF 数据。
+6. 演示前端。
+7. 演示视频脚本。
+8. 一组真实案例：
+   - 入库论文。
+   - 提问。
+   - context_pack。
+   - 带引用回答。
+   - PDF 原文回源。
+   - References。
+
+## 21. 项目成功标准
+
+最低成功：
+
+上传 PDF 后，可以检索相关原文证据，并通过 evidence_id 回到 PDF 页码。
+
+可展示成功：
+
+用户提问后，系统返回 context_pack，主智能体基于这些证据生成带真实引用的回答，点击引用可以打开 PDF 原文位置。
+
+高质量成功：
+
+系统能跨多篇论文发现 limitation、future_work 和 research_gap，并为科学假设生成提供可验证 evidence_pack。
+

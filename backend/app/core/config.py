@@ -1,0 +1,28 @@
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_name: str = "Literature KB"
+    app_version: str = "0.1.0"
+    database_url: str = Field(
+        default="postgresql+psycopg://literature:literature@localhost:5432/literature_kb"
+    )
+    redis_url: str = "redis://localhost:6379/0"
+    storage_root: str = "../storage"
+    mineru_api_token: str | None = None
+    mineru_base_url: str = "https://mineru.net"
+    mineru_model_version: str = "vlm"
+    mineru_language: str = "ch"
+    mineru_enable_table: bool = True
+    mineru_enable_formula: bool = True
+    mineru_is_ocr: bool = False
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

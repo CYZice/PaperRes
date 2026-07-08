@@ -1,0 +1,162 @@
+# API 草案
+
+## 已实现
+
+### GET /health
+
+返回：
+
+```json
+{
+  "status": "ok"
+}
+```
+
+### POST /papers/ingest
+
+上传 PDF 文件，保存到 `storage/pdfs/{paper_id}.pdf`，并创建 paper/task 记录。
+
+请求类型：`multipart/form-data`
+
+字段：
+
+- `file`: 必填，PDF 文件。
+- `title`: 可选，论文标题。
+
+返回状态：`201 Created`
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "task_id": "task_xxxxxxxxxxxxxxxx",
+  "status": "saved"
+}
+```
+
+### GET /tasks/{task_id}
+
+查询入库任务状态。
+
+返回：
+
+```json
+{
+  "task_id": "task_xxxxxxxxxxxxxxxx",
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "status": "saved",
+  "stage": "file_saved",
+  "progress": 1.0,
+  "error_message": null
+}
+```
+
+### GET /papers/{paper_id}
+
+查询论文基础信息。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "title": "Sample Paper",
+  "authors": null,
+  "year": null,
+  "doi": null,
+  "arxiv_id": null,
+  "abstract": null,
+  "pdf_path": "D:\\...",
+  "evidence_count": 0
+}
+```
+
+### POST /papers/{paper_id}/parse
+
+将已入库 PDF 提交到 MinerU 精准解析 API。需要配置 `MINERU_API_TOKEN`。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "task_id": "task_xxxxxxxxxxxxxxxx",
+  "status": "parsing",
+  "stage": "mineru_submitted",
+  "mineru_batch_id": "batch_xxx",
+  "mineru_state": "pending",
+  "parsed_dir": null,
+  "error_message": null
+}
+```
+
+### POST /papers/{paper_id}/parse/poll
+
+轮询 MinerU 批量解析结果。解析完成时会下载并解压 `full_zip_url`。
+
+完成返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "task_id": "task_xxxxxxxxxxxxxxxx",
+  "status": "parsed",
+  "stage": "mineru_done",
+  "mineru_batch_id": "batch_xxx",
+  "mineru_state": "done",
+  "parsed_dir": "D:\\Microsoft VS Code\\paper_res\\storage\\parsed\\paper_xxxxxxxxxxxxxxxx",
+  "error_message": null
+}
+```
+
+### POST /papers/{paper_id}/evidence/build
+
+从 MinerU `content_list_v2.json` 或 `content_list.json` 构建 `evidence_units`。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "evidence_count": 42,
+  "source_file": "D:\\...\\content_list.json"
+}
+```
+
+### GET /papers/{paper_id}/evidence
+
+分页查看某篇论文的 evidence。
+
+查询参数：
+
+- `limit`: 默认 50，范围 1-200。
+- `offset`: 默认 0。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "total": 42,
+  "limit": 50,
+  "offset": 0,
+  "evidence": []
+}
+```
+
+### GET /evidence/{evidence_id}
+
+查看单条 evidence。
+
+返回字段包括 `paper_id`、`page`、`bbox`、`modality`、`content`、`text_proxy` 和 `metadata`。
+
+## Phase 0 预留
+
+以下接口已预留路由结构，业务逻辑将在后续阶段实现：
+
+- `POST /papers/batch_ingest`
+- `POST /evidence/search`
+- `POST /evidence/context_pack`
+- `GET /citations/{evidence_id}`
+- `POST /references/format`

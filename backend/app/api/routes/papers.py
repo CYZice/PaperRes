@@ -1,0 +1,167 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.models.evidence_unit import EvidenceUnit
+from app.models.paper import Paper
+from app.schemas.common import NotImplementedResponse
+from app.schemas.evidence import EvidenceBuildResponse, PaperEvidenceListResponse
+from app.schemas.papers import PaperDetailResponse, PaperIngestResponse, PaperParseResponse
+from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
+from app.services.ingestion_service import IngestionService
+from app.services.mineru_service import MinerUConfigError, MinerURequestError, MinerUService
+
+router = APIRouter(prefix="/papers", tags=["papers"])
+
+
+@router.post("/ingest", response_model=PaperIngestResponse, status_code=status.HTTP_201_CREATED)
+def ingest_paper(
+    file: Annotated[UploadFile, File()],
+    db: Annotated[Session, Depends(get_db)],
+    title: Annotated[str | None, Form()] = None,
+) -> PaperIngestResponse:
+    service = IngestionService(db, get_settings().storage_root)
+    try:
+        return service.ingest_uploaded_pdf(file, title=title)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/batch_ingest", status_code=status.HTTP_501_NOT_IMPLEMENTED)
+def batch_ingest_papers() -> NotImplementedResponse:
+    return NotImplementedResponse(
+        detail="Batch ingestion will be implemented after single PDF ingestion."
+    )
+
+
+@router.post("/{paper_id}/parse", response_model=PaperParseResponse)
+def parse_paper(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> PaperParseResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    service = MinerUService(db, get_settings())
+    try:
+        return service.submit_parse(paper)
+    except MinerUConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except MinerURequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/{paper_id}/parse/poll", response_model=PaperParseResponse)
+def poll_paper_parse(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> PaperParseResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    service = MinerUService(db, get_settings())
+    try:
+        return service.poll_parse(paper)
+    except MinerUConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except MinerURequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/{paper_id}/evidence/build", response_model=EvidenceBuildResponse)
+def build_paper_evidence(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> EvidenceBuildResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    try:
+        return EvidenceBuilderService(db, get_settings()).build_for_paper(paper)
+    except EvidenceBuildError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/{paper_id}/evidence", response_model=PaperEvidenceListResponse)
+def list_paper_evidence(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    limit: int = 50,
+    offset: int = 0,
+) -> PaperEvidenceListResponse:
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="limit must be 1-200.")
+    if offset < 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="offset must be >= 0.")
+    if db.get(Paper, paper_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    total = EvidenceBuilderService(db, get_settings()).count_for_paper(paper_id)
+    evidence = db.scalars(
+        select(EvidenceUnit)
+        .where(EvidenceUnit.paper_id == paper_id)
+        .order_by(EvidenceUnit.evidence_id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return PaperEvidenceListResponse(
+        paper_id=paper_id,
+        total=total,
+        limit=limit,
+        offset=offset,
+        evidence=[_evidence_response(item) for item in evidence],
+    )
+
+
+@router.get("/{paper_id}", response_model=PaperDetailResponse)
+def get_paper(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> PaperDetailResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    evidence_count = db.scalar(
+        select(func.count(EvidenceUnit.evidence_id)).where(EvidenceUnit.paper_id == paper_id)
+    )
+    return PaperDetailResponse(
+        paper_id=paper.paper_id,
+        title=paper.title,
+        authors=paper.authors,
+        year=paper.year,
+        doi=paper.doi,
+        arxiv_id=paper.arxiv_id,
+        abstract=paper.abstract,
+        pdf_path=paper.pdf_path,
+        evidence_count=evidence_count or 0,
+    )
+
+
+def _evidence_response(item: EvidenceUnit):
+    return {
+        "evidence_id": item.evidence_id,
+        "paper_id": item.paper_id,
+        "page": item.page,
+        "section": item.section,
+        "modality": item.modality,
+        "block_type": item.block_type,
+        "content": item.content,
+        "text_proxy": item.text_proxy,
+        "bbox": item.bbox,
+        "asset_path": item.asset_path,
+        "parser": item.parser,
+        "confidence": item.confidence,
+        "metadata": item.evidence_metadata,
+    }

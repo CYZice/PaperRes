@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+
+storage/pdfs/*
+storage/parsed/*
+storage/assets/*
+!storage/pdfs/.gitkeep
+!storage/parsed/.gitkeep
+!storage/assets/.gitkeep
+

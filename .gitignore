@@ -5,6 +5,11 @@ __pycache__/
 .venv/
 venv/
 .env
+node_modules/
+dist/
+*.tsbuildinfo
+frontend/node_modules/
+frontend/dist/
 
 storage/pdfs/*
 storage/parsed/*
@@ -12,4 +17,3 @@ storage/assets/*
 !storage/pdfs/.gitkeep
 !storage/parsed/.gitkeep
 !storage/assets/.gitkeep
-

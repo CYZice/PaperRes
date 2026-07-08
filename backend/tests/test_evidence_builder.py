@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.db.session import get_db
 from app.main import app
+from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
@@ -25,6 +26,7 @@ class FakeSession:
         self.evidence = evidence or []
         self.commits = 0
         self.deletes = 0
+        self.executed_tables = []
 
     def get(self, model, item_id):
         if model is Paper and self.paper and self.paper.paper_id == item_id:
@@ -44,7 +46,12 @@ class FakeSession:
 
     def execute(self, statement) -> None:
         self.deletes += 1
-        self.evidence = []
+        text = str(statement).lower().strip()
+        if text.startswith(f"delete from {EvidenceEmbedding.__tablename__}"):
+            self.executed_tables.append(EvidenceEmbedding.__tablename__)
+        if text.startswith(f"delete from {EvidenceUnit.__tablename__}"):
+            self.executed_tables.append(EvidenceUnit.__tablename__)
+            self.evidence = []
 
     def add(self, obj) -> None:
         if isinstance(obj, EvidenceUnit):
@@ -201,7 +208,13 @@ def test_rebuild_is_idempotent(tmp_path) -> None:
     assert first.evidence_count == 1
     assert second.evidence_count == 1
     assert len(db.evidence) == 1
-    assert db.deletes == 2
+    assert db.deletes == 4
+    assert db.executed_tables == [
+        "evidence_embeddings",
+        "evidence_units",
+        "evidence_embeddings",
+        "evidence_units",
+    ]
 
 
 def test_list_paper_evidence_endpoint_supports_limit_offset() -> None:

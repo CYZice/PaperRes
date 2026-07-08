@@ -44,6 +44,16 @@ class BadJsonGateway(FakeModelGateway):
         return {"usable_summary": "", "support_type": "maybe"}
 
 
+class MissingItemsGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {"items": "not-a-list"}
+
+
+class FailingGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        raise ValueError("boom")
+
+
 class BatchJsonGateway(FakeModelGateway):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
@@ -96,10 +106,37 @@ def test_context_pack_assigns_citation_keys_and_references() -> None:
     assert [item.citation_key for item in response.context_pack] == ["[1]", "[2]"]
     assert response.context_pack[0].paper_title == "Paper Title"
     assert response.context_pack[0].usable_summary == "alpha"
-    assert response.context_pack[0].support_type == "direct"
+    assert response.context_pack[0].support_type == "support_type_unverified"
     assert [item.evidence_id for item in response.references] == ["e1", "e2"]
     assert response.references[0].citation_key == "[1]"
     assert response.references[0].citation_keys == ["[1]"]
+
+
+def test_context_pack_fallbacks_to_unverified_when_model_fails() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[paper])
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=FailingGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=1))
+
+    assert response.context_pack[0].usable_summary == "alpha"
+    assert response.context_pack[0].support_type == "support_type_unverified"
+
+
+def test_context_pack_fallbacks_to_unverified_when_items_missing() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[paper])
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=MissingItemsGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=1))
+
+    assert response.context_pack[0].support_type == "support_type_unverified"
 
 
 def test_context_pack_uses_single_batch_enrichment_call() -> None:

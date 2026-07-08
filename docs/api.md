@@ -114,6 +114,8 @@
 
 从 MinerU `content_list_v2.json` 或 `content_list.json` 构建 `evidence_units`。
 
+该接口会先清空该论文已有的旧 embeddings，再替换旧 evidence。重建 evidence 后需要重新调用 `POST /papers/{paper_id}/embeddings/build`。
+
 返回：
 
 ```json
@@ -202,11 +204,74 @@
 }
 ```
 
+### POST /evidence/context_pack
+
+基于 dense search 返回可直接给科研智能体使用的 evidence pack。
+
+请求：
+
+```json
+{
+  "query": "What evidence supports the main claim?",
+  "top_k": 5,
+  "need_summary": true,
+  "need_references": true,
+  "reference_mode": "evidence"
+}
+```
+
+返回：
+
+```json
+{
+  "query": "What evidence supports the main claim?",
+  "embedding_model": "fake-embedding-1024",
+  "context_pack": [
+    {
+      "evidence_id": "paper_xxx_p1_b1",
+      "citation_key": "[1]",
+      "paper_id": "paper_xxx",
+      "paper_title": "Paper Title",
+      "page": 1,
+      "section": null,
+      "modality": "text",
+      "quote": "...",
+      "usable_summary": "...",
+      "support_type": "support_type_unverified",
+      "score": 0.86
+    }
+  ],
+  "references": []
+}
+```
+
+`support_type` 可能为 `direct`、`inferred`、`background`、`contradictory`、`unsupported` 或 `support_type_unverified`。模型增强失败或返回格式不可用时，系统使用 `support_type_unverified`，不默认标记为 `direct`。
+
+### GET /citations/{evidence_id}
+
+将 evidence 解析回 PDF 来源位置。
+
+返回：
+
+```json
+{
+  "evidence_id": "paper_xxx_p1_b1",
+  "paper_id": "paper_xxx",
+  "pdf_path": "D:\\...",
+  "pdf_url": "/files/pdfs/paper_xxx.pdf",
+  "page": 1,
+  "page_index": 0,
+  "bbox": [63, 903, 494, 945],
+  "bbox_format": "mineru_0_1000",
+  "bbox_normalized": [0.063, 0.903, 0.494, 0.945],
+  "page_size": null,
+  "quote": "..."
+}
+```
+
 ## Phase 0 预留
 
 以下接口已预留路由结构，业务逻辑将在后续阶段实现：
 
 - `POST /papers/batch_ingest`
-- `POST /evidence/context_pack`
-- `GET /citations/{evidence_id}`
 - `POST /references/format`

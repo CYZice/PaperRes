@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
@@ -27,6 +28,14 @@ class EvidenceBuilderService:
         data = json.loads(source_file.read_text(encoding="utf-8"))
         units = self._build_units(paper.paper_id, data, source_file.name)
 
+        paper_evidence_ids = select(EvidenceUnit.evidence_id).where(
+            EvidenceUnit.paper_id == paper.paper_id
+        )
+        self.db.execute(
+            delete(EvidenceEmbedding).where(
+                EvidenceEmbedding.evidence_id.in_(paper_evidence_ids)
+            )
+        )
         self.db.execute(delete(EvidenceUnit).where(EvidenceUnit.paper_id == paper.paper_id))
         for unit in units:
             self.db.add(unit)

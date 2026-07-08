@@ -16,7 +16,15 @@ from app.schemas.evidence import (
 from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
 from app.services.retrieval_service import RetrievalService
 
-SUPPORT_TYPES = {"direct", "inferred", "background", "contradictory", "unsupported"}
+FALLBACK_SUPPORT_TYPE = "support_type_unverified"
+SUPPORT_TYPES = {
+    "direct",
+    "inferred",
+    "background",
+    "contradictory",
+    "unsupported",
+    FALLBACK_SUPPORT_TYPE,
+}
 logger = logging.getLogger(__name__)
 
 
@@ -126,7 +134,7 @@ class ContextPackService:
         fallback = {
             evidence.evidence_id: {
                 "usable_summary": fallback_summary(quote),
-                "support_type": "direct",
+                "support_type": FALLBACK_SUPPORT_TYPE,
             }
             for evidence, _citation_key, _paper, quote in rows
         }
@@ -137,7 +145,8 @@ class ContextPackService:
             "You label literature evidence for a research agent. "
             "Return only JSON with items. "
             "Each item must include evidence_id, usable_summary, and support_type. "
-            "support_type must be one of direct, inferred, background, contradictory, unsupported."
+            "support_type must be one of direct, inferred, background, contradictory, "
+            "unsupported, support_type_unverified."
         )
         user = json.dumps(
             {
@@ -180,7 +189,7 @@ class ContextPackService:
                 logger.warning(
                     "Context pack enrichment fell back for %s support_type.", evidence_id
                 )
-                support_type = "direct"
+                support_type = FALLBACK_SUPPORT_TYPE
             enriched[evidence_id] = {
                 "usable_summary": summary.strip(),
                 "support_type": support_type,

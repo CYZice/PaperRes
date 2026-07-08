@@ -1196,13 +1196,16 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 3. Phase 2 基础解析未按 PyMuPDF 路线实现，实际已提前接入 MinerU 提交、轮询、下载和解压。
 4. Phase 3 Evidence Builder 已实现 MinerU `content_list` 到 `evidence_units` 的转换。
 5. Phase 4 已实现最小闭环：fake/DashScope embedding provider、按 paper 构建 embedding API、写入 `evidence_embeddings`。
+6. Phase 5 已实现最小 dense vector search：query embedding、pgvector 距离排序、基础 filters 和 evidence 返回。
+7. Phase 6 已实现最小 `/evidence/context_pack`：citation_key、quote、usable_summary、references 和 support_type。
+8. Phase 7 已实现最小 citation resolve：evidence_id 可回到 PDF 路径、页码、bbox 和 quote，前端已有 Citation Debugger。
 
 下一步：
 
-1. 用真实论文跑通 MinerU -> evidence build -> DashScope embedding build。
-2. 调用 `/evidence/search` 验证自然语言检索。
-3. 手动执行 pgvector 最近邻 SQL，确认向量数据可查。
-4. 进入 Phase 6：实现 `/evidence/context_pack`，所有摘要和证据分类都通过 `ModelGateway`。
+1. 补齐真实 PostgreSQL/pgvector 集成验证，覆盖 Alembic 迁移、外键、重建 evidence、embedding 和 dense search。
+2. 同步 README/API 文档和真实实现，避免阶段状态误导后续开发。
+3. 治理鉴权、密钥和上传资源限制，避免本地演示能力暴露后产生费用或数据风险。
+4. 进入 Phase 10 小迭代：hybrid search、rerank、检索去重和更稳定的证据排序。
 
 ## 20. 最终交付形态
 

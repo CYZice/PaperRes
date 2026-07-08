@@ -1,6 +1,6 @@
 # Literature KB
 
-面向 AI Scientist 的多模态文献证据库。当前已完成 Phase 0-4 的主体闭环，并提前接入了部分 MinerU 解析能力；Phase 5 证据检索尚未完成。
+面向 AI Scientist 的多模态文献证据库。当前已完成 Phase 0-7 的最小闭环：PDF 入库、MinerU 解析、Evidence 构建、Embedding、Dense Search、Context Pack 和 Citation Resolve。References 格式化、Hybrid Search、Rerank、GROBID 和多模态增强仍在后续阶段。
 
 ## 当前能力
 
@@ -13,7 +13,9 @@
 - 统一模型接入层 `ModelGateway`，默认 fake provider，不产生真实模型调用。
 - `POST /papers/{paper_id}/embeddings/build` 为 evidence 写入 1024 维 embedding。
 - `POST /evidence/search` 基于 dense vector search 返回相关 evidence。
-- 预留 evidence、citations、references 路由。
+- `POST /evidence/context_pack` 输出带 citation_key 的证据包。
+- `GET /citations/{evidence_id}` 解析 evidence 到 PDF 页码和 bbox。
+- 预留 batch ingest 和 references 格式化路由。
 
 ## 启动依赖服务
 
@@ -105,6 +107,8 @@ MinerU 解析完成并解压后，执行：
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/papers/{paper_id}/evidence/build" -Method Post
 ```
 
+重新构建 evidence 会清空该论文已有的旧 embeddings，避免旧向量指向被替换的 evidence。重建后需要再次执行 `POST /papers/{paper_id}/embeddings/build`。
+
 查看某篇论文的 evidence：
 
 ```powershell
@@ -149,7 +153,21 @@ Invoke-RestMethod `
   -Body '{"query":"What is the main limitation?","top_k":5}'
 ```
 
-返回结果包含 `evidence_id`、`page`、`section`、`content`、`text_proxy` 和 `score`。当前只实现 dense vector search，hybrid search、rerank 和 context pack 在后续阶段实现。
+返回结果包含 `evidence_id`、`page`、`section`、`content`、`text_proxy` 和 `score`。当前只实现 dense vector search，hybrid search 和 rerank 在后续阶段实现。
+
+## Context Pack
+
+构建 embedding 后，可以为科研智能体生成证据包：
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/evidence/context_pack" `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"query":"What evidence supports the main claim?","top_k":5}'
+```
+
+`support_type` 可能为 `direct`、`inferred`、`background`、`contradictory`、`unsupported` 或 `support_type_unverified`。当模型增强失败或返回格式不可用时，系统会保留 quote，并用 `support_type_unverified` 标记该证据尚未被模型可靠分类。
 
 ## 模型接入配置
 
@@ -196,6 +214,15 @@ EMBEDDING_DIMENSION=1024
 cd backend
 pytest
 ```
+
+真实 PostgreSQL/pgvector 集成测试默认跳过。要启用它，请准备一个库名包含 `test` 的专用测试库，并设置：
+
+```powershell
+$env:TEST_DATABASE_URL="postgresql+psycopg://literature:literature@localhost:5432/literature_kb_test"
+pytest
+```
+
+集成测试会对该测试库执行 Alembic `downgrade base` / `upgrade head`，不要指向开发库或生产库。
 
 ## 真实论文冒烟测试
 

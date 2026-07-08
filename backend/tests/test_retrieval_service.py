@@ -12,6 +12,7 @@ from app.services.retrieval_service import RetrievalError, RetrievalService
 
 
 def make_settings(**values) -> Settings:
+    values.setdefault("model_provider", "fake")
     return Settings(_env_file=None, **values)
 
 
@@ -38,17 +39,23 @@ class BadDimensionGateway(FakeModelGateway):
         return [[0.1, 0.2]]
 
 
-def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
+def make_evidence(
+    evidence_id: str,
+    content: str,
+    section: str = "method",
+    metadata: dict | None = None,
+) -> EvidenceUnit:
     return EvidenceUnit(
         evidence_id=evidence_id,
         paper_id="paper_1",
         page=1,
-        section="Methods",
+        section=section,
         modality="text",
         block_type="paragraph",
         content=content,
         exclude_from_retrieval=False,
         render_policy="visible",
+        evidence_metadata=metadata,
     )
 
 
@@ -112,6 +119,39 @@ def test_search_applies_filters_to_statement() -> None:
     assert "evidence_units.paper_id" in compiled
     assert "evidence_units.modality" in compiled
     assert "evidence_units.section" in compiled
+
+
+def test_search_defaults_to_scientific_retrieval_policy() -> None:
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
+
+    RetrievalService(db, make_settings()).search(EvidenceSearchRequest(query="main result"))
+
+    params = db.statements[0].compile().params.values()
+    assert "retrieval_policy" in params
+    assert "default_include" in params
+
+
+def test_search_reference_intent_opens_references_scope() -> None:
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
+
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What references does the paper cite?")
+    )
+
+    compiled = str(db.statements[0])
+    assert "evidence_units.section" in compiled
+    assert "evidence_units.modality" in compiled
+
+
+def test_search_all_scope_keeps_conditional_index_available() -> None:
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
+
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="debug", scope="all")
+    )
+
+    params = db.statements[0].compile().params.values()
+    assert "never_include" in params
 
 
 def test_search_returns_empty_list_when_no_embeddings() -> None:

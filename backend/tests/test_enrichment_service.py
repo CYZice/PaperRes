@@ -268,7 +268,9 @@ def test_enrich_paper_reuses_existing_candidate_for_reembedding() -> None:
     old_active = make_representation("e1", "weak")
     settings = Settings(_env_file=None)
     service = EnrichmentService(db=None, settings=settings)
-    text, metadata, repr_type = service._proxy(evidence[0], evidence, [old_active], Paper(paper_id="p1"))
+    text, metadata, repr_type = service._proxy(
+        evidence[0], evidence, [old_active], Paper(paper_id="p1")
+    )
     candidate = service._new_representation(
         evidence[0],
         repr_type,
@@ -283,7 +285,16 @@ def test_enrich_paper_reuses_existing_candidate_for_reembedding() -> None:
 
     assert response.failed_count == 0
     assert response.changed_representation_ids == [candidate.representation_id]
-    assert len([item for item in db.representations if item.representation_id == candidate.representation_id]) == 1
+    assert (
+        len(
+            [
+                item
+                for item in db.representations
+                if item.representation_id == candidate.representation_id
+            ]
+        )
+        == 1
+    )
     assert old_active.is_active is False
     assert candidate.is_active is True
 

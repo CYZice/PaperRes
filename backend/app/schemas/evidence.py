@@ -23,10 +23,31 @@ class EvidenceFilters(BaseModel):
     section: list[str] | None = None
 
 
+SearchScope = Literal[
+    "scientific",
+    "references",
+    "author_contributions",
+    "funding",
+    "metadata",
+    "all",
+]
+SearchIntent = Literal[
+    "auto",
+    "general",
+    "main_result",
+    "method",
+    "reference_query",
+    "author_contribution_query",
+    "funding_query",
+]
+
+
 class EvidenceSearchRequest(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=10, ge=1, le=50)
     filters: EvidenceFilters | None = None
+    scope: SearchScope | None = None
+    intent: SearchIntent = "auto"
 
 
 class EvidenceSearchItem(BaseModel):
@@ -42,6 +63,9 @@ class EvidenceSearchItem(BaseModel):
     repr_type: str
     score: float
     representation_metadata: dict | None = None
+    retrieval_policy: str | None = None
+    retrieval_scope: str | None = None
+    semantic_role: str | None = None
 
 
 class EvidenceSearchResponse(BaseModel):
@@ -54,6 +78,8 @@ class ContextPackRequest(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=10, ge=1, le=50)
     filters: EvidenceFilters | None = None
+    scope: SearchScope | None = None
+    intent: SearchIntent = "auto"
     need_summary: bool = True
     need_references: bool = True
     reference_mode: Literal["evidence", "paper"] = "evidence"

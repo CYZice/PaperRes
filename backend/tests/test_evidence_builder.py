@@ -199,14 +199,139 @@ def test_build_maps_lightread_block_types(tmp_path) -> None:
 
     assert [item.block_type for item in db.evidence] == [
         "list",
-        "reference_list",
+        "reference_item",
         "code",
         "header_footer",
     ]
+    reference = db.evidence[1]
+    assert reference.section == "references"
+    assert reference.modality == "reference"
+    assert reference.exclude_from_retrieval is False
+    assert reference.evidence_metadata["retrieval_policy"] == "conditional_include"
     header = db.evidence[-1]
     assert header.exclude_from_retrieval is True
+    assert header.evidence_metadata["retrieval_policy"] == "never_include"
     assert header.render_policy == "hidden"
     assert all(item.evidence_id != header.evidence_id for item in db.representations)
+
+
+def test_section_propagation_marks_back_matter_without_disabling_index(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "content_list.json",
+        [
+            {"type": "section", "text": "Results", "page_idx": 0},
+            {"type": "text", "text": "The main result is strong.", "page_idx": 0},
+            {"type": "image", "image_caption": ["Figure 1. Result plot."], "page_idx": 0},
+            {"type": "section", "text": "References", "page_idx": 1},
+            {"type": "text", "text": "1. Someone. A cited paper. 2020.", "page_idx": 1},
+            {"type": "section", "text": "Author contributions", "page_idx": 1},
+            {
+                "type": "text",
+                "text": "A.B. designed the experiments and C.D. performed analysis.",
+                "page_idx": 1,
+            },
+        ],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    body = db.evidence[1]
+    figure = db.evidence[2]
+    reference = db.evidence[4]
+    contribution = db.evidence[6]
+    assert body.section == "results"
+    assert body.evidence_metadata["retrieval_policy"] == "default_include"
+    assert figure.section == "results"
+    assert figure.evidence_metadata["caption"] == "Figure 1. Result plot."
+    assert reference.section == "references"
+    assert reference.block_type == "reference_item"
+    assert reference.evidence_metadata["retrieval_policy"] == "conditional_include"
+    assert reference.exclude_from_retrieval is False
+    assert contribution.section == "author_contributions"
+    assert contribution.block_type == "author_statement"
+    assert contribution.evidence_metadata["retrieval_policy"] == "conditional_include"
+    assert contribution.exclude_from_retrieval is False
+    assert {item.evidence_id for item in db.representations} >= {
+        reference.evidence_id,
+        contribution.evidence_id,
+    }
+
+
+def test_figure_panels_inherit_caption_and_image_source_path(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "content_list_v2.json",
+        [
+            [
+                {
+                    "type": "chart",
+                    "content": {
+                        "image_source": {"path": "images/panel-a.jpg"},
+                        "content": "a",
+                        "chart_caption": [],
+                    },
+                    "bbox": [100, 100, 300, 300],
+                },
+                {
+                    "type": "chart",
+                    "content": {
+                        "image_source": {"path": "images/panel-b.jpg"},
+                        "content": "b",
+                        "chart_caption": [],
+                    },
+                    "bbox": [310, 100, 500, 300],
+                },
+                {
+                    "type": "chart",
+                    "content": "Fig. 1 | Electrochemical properties for different electrolytes.",
+                    "bbox": [100, 310, 500, 400],
+                },
+            ]
+        ],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    panel_a, panel_b, caption = db.evidence
+    assert panel_a.asset_path == "images/panel-a.jpg"
+    assert panel_a.evidence_metadata["image_source"] == "images/panel-a.jpg"
+    assert panel_a.evidence_metadata["panel_label"] == "a"
+    assert panel_a.evidence_metadata["figure_label"] == "Fig. 1"
+    assert panel_a.evidence_metadata["caption"].startswith("Fig. 1 |")
+    assert panel_a.evidence_metadata["caption_source"] == "same_page_figure_caption"
+    assert panel_a.bbox == [100, 100, 300, 300]
+    assert panel_b.asset_path == "images/panel-b.jpg"
+    assert panel_b.evidence_metadata["panel_label"] == "b"
+    assert panel_b.evidence_metadata["figure_label"] == "Fig. 1"
+    assert caption.evidence_metadata["figure_label"] == "Fig. 1"
+    assert any(item.evidence_id == panel_a.evidence_id for item in db.representations)
+
+
+def test_section_heading_does_not_create_weak_representation(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "content_list.json",
+        [
+            {"type": "section", "text": "Conclusions", "page_idx": 0},
+            {"type": "text", "text": "The actual conclusion text.", "page_idx": 0},
+        ],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    heading = db.evidence[0]
+    body = db.evidence[1]
+    assert heading.block_type == "section_heading"
+    assert heading.exclude_from_retrieval is False
+    assert all(item.evidence_id != heading.evidence_id for item in db.representations)
+    assert any(item.evidence_id == body.evidence_id for item in db.representations)
 
 
 def test_build_requires_parsed_dir(tmp_path) -> None:

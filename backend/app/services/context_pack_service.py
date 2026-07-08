@@ -56,7 +56,11 @@ class ContextPackService:
     def build(self, request: ContextPackRequest) -> ContextPackResponse:
         search = RetrievalService(self.db, self.settings, self.model_gateway).search(
             EvidenceSearchRequest(
-                query=request.query, top_k=request.top_k, filters=request.filters
+                query=request.query,
+                top_k=request.top_k,
+                filters=request.filters,
+                scope=request.scope,
+                intent=request.intent,
             )
         )
 

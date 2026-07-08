@@ -1,4 +1,5 @@
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,74 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.evidence import EvidenceBuildResponse
+
+SECTION_ALIASES = {
+    "abstract": ("abstract", "摘要"),
+    "introduction": ("introduction", "intro", "引言"),
+    "method": (
+        "method",
+        "methods",
+        "methodology",
+        "materials and methods",
+        "experimental",
+        "experiment",
+        "experiments",
+        "experimental setup",
+        "方法",
+        "实验",
+    ),
+    "results": ("result", "results", "结果"),
+    "discussion": ("discussion", "讨论"),
+    "conclusion": ("conclusion", "conclusions", "结论"),
+    "references": ("references", "bibliography", "reference", "参考文献"),
+    "author_contributions": (
+        "author contributions",
+        "authors contributions",
+        "authors' contributions",
+        "contributions",
+        "作者贡献",
+    ),
+    "acknowledgements": (
+        "acknowledgements",
+        "acknowledgments",
+        "acknowledgement",
+        "acknowledgment",
+        "致谢",
+    ),
+    "competing_interests": (
+        "competing interests",
+        "conflict of interest",
+        "conflicts of interest",
+        "利益冲突",
+    ),
+    "funding": ("funding", "funding information", "基金资助"),
+    "additional_information": (
+        "additional information",
+        "supplementary information",
+        "data availability",
+        "code availability",
+        "附加信息",
+        "补充信息",
+        "数据可用性",
+        "代码可用性",
+    ),
+}
+MAIN_BODY_SECTIONS = {
+    "abstract",
+    "introduction",
+    "method",
+    "results",
+    "discussion",
+    "conclusion",
+    "unknown",
+}
+CONDITIONAL_SECTIONS = {"references", "author_contributions"}
+DEFAULT_EXCLUDE_SECTIONS = {
+    "acknowledgements",
+    "competing_interests",
+    "funding",
+    "additional_information",
+}
 
 
 class EvidenceBuildError(Exception):
@@ -103,12 +172,22 @@ class EvidenceBuilderService:
         else:
             blocks = self._iter_v1(data)
 
-        units = []
-        representations = []
+        unit_rows = []
+        section_state = {"section_type": "unknown", "section_title": None}
         for index, block in enumerate(blocks, start=1):
-            unit, representation = self._unit_from_block(paper_id, block, index)
+            unit, weak_text = self._unit_from_block(
+                paper_id, block, index, section_state
+            )
             if unit is not None:
-                units.append(unit)
+                unit_rows.append((unit, weak_text))
+        units = [unit for unit, _ in unit_rows]
+        self._propagate_figure_metadata(units)
+
+        representations = []
+        for unit, weak_text in unit_rows:
+            representation = self._weak_representation(
+                unit, self._representation_text(unit, weak_text)
+            )
             if representation is not None:
                 representations.append(representation)
         return units, representations
@@ -134,8 +213,12 @@ class EvidenceBuilderService:
         return [block for block in data if isinstance(block, dict)]
 
     def _unit_from_block(
-        self, paper_id: str, block: dict[str, Any], index: int
-    ) -> tuple[EvidenceUnit | None, EvidenceRepresentation | None]:
+        self,
+        paper_id: str,
+        block: dict[str, Any],
+        index: int,
+        section_state: dict[str, Any],
+    ) -> tuple[EvidenceUnit | None, str]:
         raw_type = str(block.get("type") or "")
         mapping = {
             "title": ("text", "title"),
@@ -162,19 +245,57 @@ class EvidenceBuilderService:
             "page_number": ("text", "header_footer"),
         }
         if raw_type not in mapping:
-            return None, None
+            return None, ""
 
         page = self._page(block)
         modality, block_type = mapping[raw_type]
         content = self._content(block, raw_type)
         weak_text = self._weak_text(block, raw_type, content)
         if not content.strip() and not weak_text:
-            return None, None
+            return None, ""
 
-        exclude_from_retrieval = block_type == "header_footer"
+        detected_section = self._detect_section(content, raw_type, block_type)
+        if detected_section is not None:
+            section_state["section_type"] = detected_section
+            section_state["section_title"] = self._clean_heading(content)
+            if block_type == "text":
+                block_type = "section_heading"
+        section_type = section_state["section_type"]
+        section_title = section_state["section_title"]
+        if block_type == "reference_list":
+            section_type = "references"
+            section_title = section_title or "References"
+        if section_type == "references" and block_type in {"text", "list", "reference_list"}:
+            modality = "reference"
+            block_type = "reference_item"
+        elif section_type == "author_contributions" and block_type == "text":
+            block_type = "author_statement"
+
+        retrieval_policy = self._retrieval_policy(section_type, block_type)
+        exclude_from_retrieval = retrieval_policy == "never_include"
+        caption = self._caption(block)
+        asset_path = self._asset_path(block, content)
+        image_source = self._image_source_path_from_content(content)
+        figure_label = self._figure_label(caption or content)
+        panel_label = self._panel_label(content)
         metadata = {
             "mineru_type": raw_type,
+            "raw_mineru_type": raw_type,
+            "section_title": section_title,
+            "semantic_role": self._semantic_role(section_type, block_type),
+            "retrieval_policy": retrieval_policy,
+            "retrieval_scope": self._retrieval_scope(section_type),
+            "structure_source": "mineru_rules",
         }
+        if caption:
+            metadata["caption"] = caption
+            metadata["caption_source"] = "block"
+        if image_source:
+            metadata["image_source"] = image_source
+        if figure_label:
+            metadata["figure_label"] = figure_label
+        if panel_label:
+            metadata["panel_label"] = panel_label
         bbox_metadata = self._bbox_metadata(block.get("bbox"))
         if bbox_metadata:
             metadata.update(bbox_metadata)
@@ -184,7 +305,7 @@ class EvidenceBuilderService:
             evidence_id=evidence_id,
             paper_id=paper_id,
             page=page,
-            section=None,
+            section=section_type,
             modality=modality,
             block_type=block_type,
             block_order=index,
@@ -192,19 +313,18 @@ class EvidenceBuilderService:
             render_policy="hidden" if exclude_from_retrieval else "visible",
             content=content,
             bbox=block.get("bbox"),
-            asset_path=block.get("img_path") or block.get("image_path"),
+            asset_path=asset_path,
             parser="mineru",
             confidence=None,
             evidence_metadata=metadata,
         )
-        representation = self._weak_representation(unit, weak_text)
-        return unit, representation
+        return unit, weak_text
 
     def _weak_representation(
         self, evidence: EvidenceUnit, text: str
     ) -> EvidenceRepresentation | None:
         text = text.strip()
-        if not text or evidence.block_type == "header_footer":
+        if not text or evidence.exclude_from_retrieval or evidence.block_type == "section_heading":
             return None
         indexable = not evidence.exclude_from_retrieval
         return EvidenceRepresentation(
@@ -289,6 +409,9 @@ class EvidenceBuilderService:
         keys_by_type = {
             "title": ("title_content",),
             "paragraph": ("paragraph_content",),
+            "section": ("text", "content", "section_title", "title_content"),
+            "section_head": ("text", "content", "section_title", "title_content"),
+            "section_heading": ("text", "content", "section_title", "title_content"),
             "equation_interline": ("math_content",),
             "table": ("table_caption", "table_content", "table_footnote"),
             "image": ("image_caption", "image_footnote"),
@@ -321,6 +444,158 @@ class EvidenceBuilderService:
         if isinstance(value, list):
             return " ".join(self._flatten(item) for item in value).strip()
         return str(value)
+
+    def _representation_text(self, evidence: EvidenceUnit, weak_text: str) -> str:
+        metadata = evidence.evidence_metadata or {}
+        if evidence.modality == "figure" and metadata.get("caption"):
+            return str(metadata["caption"])
+        return weak_text
+
+    def _asset_path(self, block: dict[str, Any], content: str) -> str | None:
+        path = block.get("img_path") or block.get("image_path")
+        if isinstance(path, str) and path:
+            return path
+        return self._image_source_path_from_content(content)
+
+    def _image_source_path_from_content(self, content: str) -> str | None:
+        data = self._json_object(content)
+        source = data.get("image_source") if data else None
+        path = source.get("path") if isinstance(source, dict) else None
+        return path if isinstance(path, str) and path else None
+
+    def _json_object(self, value: str) -> dict[str, Any] | None:
+        try:
+            data = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _propagate_figure_metadata(self, units: list[EvidenceUnit]) -> None:
+        figures_by_page: dict[int | None, list[EvidenceUnit]] = {}
+        for unit in units:
+            if unit.modality == "figure":
+                figures_by_page.setdefault(unit.page, []).append(unit)
+
+        for figures in figures_by_page.values():
+            caption_units = [
+                unit
+                for unit in figures
+                if (unit.evidence_metadata or {}).get("caption")
+                and (unit.evidence_metadata or {}).get("figure_label")
+            ]
+            if not caption_units:
+                continue
+            for unit in figures:
+                metadata = dict(unit.evidence_metadata or {})
+                if metadata.get("caption") and metadata.get("figure_label"):
+                    continue
+                nearest = min(
+                    caption_units,
+                    key=lambda item: abs((item.block_order or 0) - (unit.block_order or 0)),
+                )
+                source = nearest.evidence_metadata or {}
+                if not metadata.get("caption") and source.get("caption"):
+                    metadata["caption"] = source["caption"]
+                    metadata["caption_source"] = "same_page_figure_caption"
+                if not metadata.get("figure_label") and source.get("figure_label"):
+                    metadata["figure_label"] = source["figure_label"]
+                unit.evidence_metadata = metadata
+
+    def _detect_section(
+        self, content: str, raw_type: str, block_type: str
+    ) -> str | None:
+        heading = self._clean_heading(content)
+        if not heading or len(heading) > 80:
+            return None
+        if block_type != "section_heading" and raw_type not in {"section", "section_head"}:
+            if "\n" in content or len(heading.split()) > 6:
+                return None
+        normalized = re.sub(r"^\d+(\.\d+)*\s+", "", heading.lower())
+        normalized = re.sub(r"[^a-z0-9\u4e00-\u9fff ]+", "", normalized)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        for section_type, aliases in SECTION_ALIASES.items():
+            if normalized in aliases:
+                return section_type
+        return None
+
+    def _clean_heading(self, content: str) -> str:
+        text = re.sub(r"\s+", " ", content or "").strip()
+        return text.strip(" .:-–—")
+
+    def _retrieval_policy(self, section_type: str, block_type: str) -> str:
+        if block_type == "header_footer":
+            return "never_include"
+        if section_type in CONDITIONAL_SECTIONS:
+            return "conditional_include"
+        if section_type in DEFAULT_EXCLUDE_SECTIONS:
+            return "default_exclude"
+        return "default_include"
+
+    def _semantic_role(self, section_type: str, block_type: str) -> str:
+        if block_type == "header_footer":
+            return "noise"
+        if section_type == "references":
+            return "bibliography"
+        if section_type == "author_contributions":
+            return "author_statement"
+        if section_type in DEFAULT_EXCLUDE_SECTIONS:
+            return "back_matter"
+        if section_type in MAIN_BODY_SECTIONS:
+            return "main_body"
+        return "unknown"
+
+    def _retrieval_scope(self, section_type: str) -> str:
+        if section_type == "references":
+            return "references"
+        if section_type == "author_contributions":
+            return "author_contributions"
+        if section_type in {"funding", "acknowledgements"}:
+            return "funding"
+        if section_type in {"competing_interests", "additional_information"}:
+            return "metadata"
+        return "scientific"
+
+    def _caption(self, block: dict[str, Any]) -> str:
+        captions = []
+        for key in ("image_caption", "table_caption", "chart_caption", "caption"):
+            if block.get(key):
+                captions.append(self._flatten(block[key]))
+        content = block.get("content")
+        if isinstance(content, dict):
+            for key in ("image_caption", "table_caption", "chart_caption", "caption"):
+                if content.get(key):
+                    captions.append(self._flatten(content[key]))
+        caption = " ".join(item for item in captions if item).strip()
+        if caption:
+            return caption
+        content_text = (
+            self._flatten(content) if content is not None else str(block.get("text") or "")
+        )
+        match = self._figure_caption_match(content_text)
+        return match.group(0).strip() if match else ""
+
+    def _figure_label(self, text: str) -> str | None:
+        match = self._figure_caption_match(text)
+        if not match:
+            return None
+        return f"Fig. {match.group(1)}"
+
+    def _figure_caption_match(self, text: str):
+        return re.search(
+            r"\b(?:fig(?:ure)?\.?|图)\s*([0-9]+[a-zA-Z]?)\b[^\n]*",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+
+    def _panel_label(self, text: str) -> str | None:
+        data = self._json_object(text)
+        if data and isinstance(data.get("content"), str):
+            text = data["content"]
+        clean = re.sub(r"\s+", " ", text or "").strip()
+        if len(clean) > 12:
+            return None
+        match = re.match(r"^([a-zA-Z])(?:$|[\s,.)])", clean)
+        return match.group(1).lower() if match else None
 
     def _update_latest_task(self, paper_id: str) -> None:
         task = self.db.scalar(

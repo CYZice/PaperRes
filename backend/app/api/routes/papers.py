@@ -27,8 +27,8 @@ from app.schemas.structure import (
 )
 from app.services.embedding_index_service import EmbeddingIndexError, EmbeddingIndexService
 from app.services.enrichment_service import EnrichmentService
-from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
+from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.grobid_service import GrobidConfigError, GrobidRequestError, GrobidService
 from app.services.ingestion_service import IngestionService
 from app.services.mineru_service import MinerUConfigError, MinerURequestError, MinerUService

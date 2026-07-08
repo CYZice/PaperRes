@@ -9,7 +9,6 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 
-
 FIGURE_PATTERNS = [
     re.compile(r"\bFig\.?\s*(\d+[a-zA-Z]?(?:\([a-z]\))?)", re.I),
     re.compile(r"\bFigure\.?\s*(\d+[a-zA-Z]?(?:\([a-z]\))?)", re.I),

@@ -137,3 +137,37 @@ class PaperEvidenceListResponse(BaseModel):
     limit: int
     offset: int
     evidence: list[EvidenceUnitResponse]
+
+
+class EvidenceNeighborBlock(BaseModel):
+    evidence_id: str
+    text: str
+    distance: float | int
+
+
+class EvidenceReferenceSentence(BaseModel):
+    evidence_id: str
+    sentence: str
+    matched_label: str
+
+
+class EvidenceSpatialNeighbor(BaseModel):
+    evidence_id: str
+    text: str
+    relation: str
+    distance: float
+
+
+class EvidenceContextResponse(BaseModel):
+    evidence_id: str
+    paper_id: str
+    paper_title: str | None = None
+    section: str | None = None
+    label: str | None = None
+    caption: str | None = None
+    before_blocks: list[EvidenceNeighborBlock] = Field(default_factory=list)
+    after_blocks: list[EvidenceNeighborBlock] = Field(default_factory=list)
+    reference_sentences: list[EvidenceReferenceSentence] = Field(default_factory=list)
+    spatial_neighbors: list[EvidenceSpatialNeighbor] = Field(default_factory=list)
+    context_text: str
+    context_hash: str

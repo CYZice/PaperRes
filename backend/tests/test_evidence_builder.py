@@ -178,7 +178,7 @@ def test_build_from_content_list_v1(tmp_path) -> None:
         item for item in db.representations if item.evidence_id.endswith("_b2")
     )
     assert figure_representation.text == "Figure 1"
-    assert figure_representation.indexable is False
+    assert figure_representation.indexable is True
 
 
 def test_build_maps_lightread_block_types(tmp_path) -> None:

@@ -98,7 +98,8 @@ def test_formula_enrichment_uses_complete_json() -> None:
 
     proxy, metadata = service._formula_proxy(evidence)
 
-    assert proxy == "该公式定义损失函数。"
+    assert "Equation: L = x + y" in proxy
+    assert "该公式定义损失函数。" in proxy
     assert metadata["method"] == "llm"
 
 
@@ -120,6 +121,24 @@ def test_table_enrichment_flattens_json_content() -> None:
     assert "Table 1" in proxy
     assert "A" in proxy
     assert metadata["type"] == "table"
+
+
+def test_figure_data_parses_fenced_json() -> None:
+    service = EnrichmentService(db=None, settings=Settings(_env_file=None))
+
+    data = service._figure_data(
+        '```json\n{"figure_type":"plot","summary_zh":"图摘要","summary_en":"summary",'
+        '"key_observations":["obs"],"axis_info":{"x":"time"},'
+        '"limitations":["limited"],"keywords":["battery"]}\n```'
+    )
+
+    assert data["figure_type"] == "plot"
+    assert data["summary_zh"] == "图摘要"
+    assert data["summary_en"] == "summary"
+    assert data["key_observations"] == ["obs"]
+    assert data["axis_info"] == {"x": "time"}
+    assert data["limitations"] == ["limited"]
+    assert data["keywords"] == ["battery"]
 
 
 def test_figure_enrichment_resolves_image_source_path(tmp_path) -> None:
@@ -147,7 +166,7 @@ def test_figure_enrichment_resolves_image_source_path(tmp_path) -> None:
     ) == str(image)
 
 
-def test_enrich_paper_creates_active_representation_without_reembedding() -> None:
+def test_enrich_paper_creates_inactive_candidate_without_reembedding() -> None:
     evidence = [make_evidence("e1", "table", '{"caption":"Table 1","rows":[["A","B"]]}')]
     db = FakeSession(evidence=evidence)
 
@@ -155,11 +174,11 @@ def test_enrich_paper_creates_active_representation_without_reembedding() -> Non
         Paper(paper_id="p1"), reembed=False
     )
 
-    assert response.enriched_count == 1
-    assert response.changed_representation_ids == [db.representations[0].representation_id]
+    assert response.enriched_count == 0
+    assert response.changed_representation_ids == []
     assert db.executes == 0
-    assert db.representations[0].repr_type == "table_summary"
-    assert db.representations[0].is_active is True
+    assert db.representations[0].repr_type == "table_enriched"
+    assert db.representations[0].is_active is False
 
 
 def test_enrich_paper_batch_resume_leaves_remaining() -> None:
@@ -170,14 +189,33 @@ def test_enrich_paper_batch_resume_leaves_remaining() -> None:
     ]
     representations = [make_representation("e3", "table_summary")]
 
+    db = FakeSession(evidence=evidence, representations=representations)
     response = EnrichmentService(
-        db=FakeSession(evidence=evidence, representations=representations),
+        db=db,
         settings=Settings(_env_file=None),
     ).enrich_paper(Paper(paper_id="p1"), batch_size=1, resume=True)
 
     assert response.processed_count == 1
     assert response.remaining_count == 1
-    assert response.changed_representation_ids[0].startswith("e1_table_summary_")
+    assert response.changed_representation_ids == []
+    assert db.representations[-1].representation_id.startswith("e1_table_enriched_")
+    assert db.representations[-1].is_active is False
+
+
+def test_enrich_paper_keeps_old_active_without_reembedding() -> None:
+    evidence = [make_evidence("e1", "table", '{"caption":"Updated"}')]
+    old_active = make_representation("e1", "weak")
+    db = FakeSession(evidence=evidence, representations=[old_active])
+
+    response = EnrichmentService(db=db, settings=Settings(_env_file=None)).enrich_paper(
+        Paper(paper_id="p1"), reembed=False, resume=False
+    )
+
+    candidate = db.representations[-1]
+    assert response.changed_representation_ids == []
+    assert old_active.is_active is True
+    assert candidate.is_active is False
+    assert candidate.status == "success"
 
 
 def test_enrich_paper_records_single_item_failure() -> None:
@@ -201,8 +239,8 @@ def test_enrich_paper_records_single_item_failure() -> None:
 
     assert response.processed_count == 2
     assert response.failed_count == 1
-    assert len(response.changed_representation_ids) == 1
-    assert response.changed_representation_ids[0].startswith("e2_table_summary_")
+    assert response.changed_representation_ids == []
+    assert any(item.repr_type == "table_enriched" for item in service.db.representations)
     assert any(item.status == "failed" for item in service.db.representations)
 
 
@@ -223,6 +261,31 @@ def test_enrich_paper_reembeds_candidate_before_activation() -> None:
     assert len(db.embeddings[0].embedding) == VECTOR_DIMENSION
     assert old_active.is_active is False
     assert new_representation.is_active is True
+
+
+def test_enrich_paper_reuses_existing_candidate_for_reembedding() -> None:
+    evidence = [make_evidence("e1", "table", '{"caption":"Updated"}')]
+    old_active = make_representation("e1", "weak")
+    settings = Settings(_env_file=None)
+    service = EnrichmentService(db=None, settings=settings)
+    text, metadata, repr_type = service._proxy(evidence[0], evidence, [old_active], Paper(paper_id="p1"))
+    candidate = service._new_representation(
+        evidence[0],
+        repr_type,
+        text,
+        metadata,
+    )
+    db = FakeSession(evidence=evidence, representations=[old_active, candidate])
+
+    response = EnrichmentService(db=db, settings=settings).enrich_paper(
+        Paper(paper_id="p1"), reembed_changed=True, resume=False
+    )
+
+    assert response.failed_count == 0
+    assert response.changed_representation_ids == [candidate.representation_id]
+    assert len([item for item in db.representations if item.representation_id == candidate.representation_id]) == 1
+    assert old_active.is_active is False
+    assert candidate.is_active is True
 
 
 def test_enrich_paper_keeps_old_active_when_incremental_embedding_fails() -> None:

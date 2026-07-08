@@ -206,7 +206,7 @@ class EvidenceBuilderService:
         text = text.strip()
         if not text or evidence.block_type == "header_footer":
             return None
-        indexable = evidence.modality != "figure" and not evidence.exclude_from_retrieval
+        indexable = not evidence.exclude_from_retrieval
         return EvidenceRepresentation(
             representation_id=f"{evidence.evidence_id}_weak",
             evidence_id=evidence.evidence_id,

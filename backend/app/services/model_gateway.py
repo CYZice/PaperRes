@@ -260,7 +260,10 @@ class DashScopeModelGateway(ModelGateway):
                                 {
                                     "type": "text",
                                     "text": (
-                                        "Describe this academic figure/table in Chinese. "
+                                        "Describe this academic figure as JSON with fields "
+                                        "figure_type, summary_zh, summary_en, "
+                                        "key_observations, axis_info, limitations, keywords, "
+                                        "and embedding_text. "
                                         f"Nearby context: {context or ''}"
                                     ),
                                 },

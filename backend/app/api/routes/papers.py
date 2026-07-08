@@ -27,6 +27,7 @@ from app.schemas.structure import (
 )
 from app.services.embedding_index_service import EmbeddingIndexError, EmbeddingIndexService
 from app.services.enrichment_service import EnrichmentService
+from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
 from app.services.grobid_service import GrobidConfigError, GrobidRequestError, GrobidService
 from app.services.ingestion_service import IngestionService
@@ -176,6 +177,13 @@ def enrich_paper_multimodal(
         ) from exc
     except ModelGatewayRequestError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/{paper_id}/build_context")
+def build_paper_context(paper_id: str, db: Annotated[Session, Depends(get_db)]):
+    if db.get(Paper, paper_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+    return EvidenceContextBuilder(db).build_for_paper(paper_id)
 
 
 @router.get("/{paper_id}/references", response_model=PaperReferenceListResponse)

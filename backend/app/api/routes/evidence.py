@@ -11,12 +11,14 @@ from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import (
     ContextPackRequest,
     ContextPackResponse,
+    EvidenceContextResponse,
     EvidenceRepresentationResponse,
     EvidenceSearchRequest,
     EvidenceSearchResponse,
     EvidenceUnitResponse,
 )
 from app.services.context_pack_service import ContextPackService
+from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequestError
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
@@ -90,6 +92,18 @@ def get_evidence(
         active_representation=_representation_response(active) if active is not None else None,
         representations=[_representation_response(item) for item in representations],
     )
+
+
+@router.get("/{evidence_id}/context", response_model=EvidenceContextResponse)
+def get_evidence_context(
+    evidence_id: str, db: Annotated[Session, Depends(get_db)]
+) -> EvidenceContextResponse:
+    try:
+        return EvidenceContextResponse(
+            **EvidenceContextBuilder(db).build_for_evidence(evidence_id)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 def _representation_response(item: EvidenceRepresentation) -> EvidenceRepresentationResponse:

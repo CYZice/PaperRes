@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import EvidenceSearchItem, EvidenceSearchRequest, EvidenceSearchResponse
 from app.services.embedding_index_service import VECTOR_DIMENSION
@@ -42,9 +43,21 @@ class RetrievalService:
 
             distance = EvidenceEmbedding.embedding.l2_distance(query_embedding).label("distance")
             statement = (
-                select(EvidenceUnit, distance)
-                .join(EvidenceEmbedding, EvidenceEmbedding.evidence_id == EvidenceUnit.evidence_id)
+                select(EvidenceUnit, EvidenceRepresentation, distance)
+                .join(
+                    EvidenceRepresentation,
+                    EvidenceRepresentation.evidence_id == EvidenceUnit.evidence_id,
+                )
+                .join(
+                    EvidenceEmbedding,
+                    EvidenceEmbedding.representation_id
+                    == EvidenceRepresentation.representation_id,
+                )
                 .where(EvidenceEmbedding.embedding_model == self.settings.embedding_model)
+                .where(EvidenceUnit.exclude_from_retrieval.is_(False))
+                .where(EvidenceRepresentation.is_active.is_(True))
+                .where(EvidenceRepresentation.indexable.is_(True))
+                .where(EvidenceRepresentation.status == "success")
             )
             if request.filters:
                 if request.filters.paper_ids:
@@ -65,19 +78,30 @@ class RetrievalService:
         return EvidenceSearchResponse(
             query=query,
             embedding_model=self.settings.embedding_model,
-            evidence=[self._item(evidence, distance_value) for evidence, distance_value in rows],
+            evidence=[
+                self._item(evidence, representation, distance_value)
+                for evidence, representation, distance_value in rows
+            ],
         )
 
-    def _item(self, evidence: EvidenceUnit, distance: float) -> EvidenceSearchItem:
+    def _item(
+        self,
+        evidence: EvidenceUnit,
+        representation: EvidenceRepresentation,
+        distance: float,
+    ) -> EvidenceSearchItem:
         score = 1.0 / (1.0 + max(0.0, float(distance)))
         return EvidenceSearchItem(
             evidence_id=evidence.evidence_id,
+            representation_id=representation.representation_id,
             paper_id=evidence.paper_id,
             page=evidence.page,
             section=evidence.section,
             modality=evidence.modality,
             block_type=evidence.block_type,
             content=evidence.content,
-            text_proxy=evidence.text_proxy,
+            representation_text=representation.text,
+            repr_type=representation.repr_type,
             score=score,
+            representation_metadata=representation.representation_metadata,
         )

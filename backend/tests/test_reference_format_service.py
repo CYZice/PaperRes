@@ -17,13 +17,28 @@ class FakeSession:
     def __init__(self) -> None:
         self.evidence = [
             EvidenceUnit(
-                evidence_id="e1", paper_id="p1", modality="text", content="a", text_proxy="a"
+                evidence_id="e1",
+                paper_id="p1",
+                modality="text",
+                content="a",
+                exclude_from_retrieval=False,
+                render_policy="visible",
             ),
             EvidenceUnit(
-                evidence_id="e2", paper_id="p1", modality="text", content="b", text_proxy="b"
+                evidence_id="e2",
+                paper_id="p1",
+                modality="text",
+                content="b",
+                exclude_from_retrieval=False,
+                render_policy="visible",
             ),
             EvidenceUnit(
-                evidence_id="e3", paper_id="p2", modality="text", content="c", text_proxy="c"
+                evidence_id="e3",
+                paper_id="p2",
+                modality="text",
+                content="c",
+                exclude_from_retrieval=False,
+                render_policy="visible",
             ),
         ]
         self.papers = {

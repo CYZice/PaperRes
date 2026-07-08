@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,8 +17,10 @@ class EvidenceUnit(Base):
     section: Mapped[str | None] = mapped_column(Text)
     modality: Mapped[str] = mapped_column(String(50), index=True)
     block_type: Mapped[str | None] = mapped_column(String(50), index=True)
+    block_order: Mapped[int | None] = mapped_column(Integer)
+    exclude_from_retrieval: Mapped[bool] = mapped_column(Boolean, default=False)
+    render_policy: Mapped[str] = mapped_column(String(50), default="visible")
     content: Mapped[str] = mapped_column(Text)
-    text_proxy: Mapped[str] = mapped_column(Text)
     bbox: Mapped[list[float] | None] = mapped_column(JSONB)
     asset_path: Mapped[str | None] = mapped_column(Text)
     parser: Mapped[str | None] = mapped_column(String(50))
@@ -27,5 +29,4 @@ class EvidenceUnit(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     paper = relationship("Paper", back_populates="evidence_units")
-    embeddings = relationship("EvidenceEmbedding", back_populates="evidence")
-
+    representations = relationship("EvidenceRepresentation", back_populates="evidence")

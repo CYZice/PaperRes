@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
@@ -26,19 +28,29 @@ class EvidenceBuilderService:
         parsed_dir = self._parsed_dir(paper)
         source_file = self._content_file(parsed_dir)
         data = json.loads(source_file.read_text(encoding="utf-8"))
-        units = self._build_units(paper.paper_id, data, source_file.name)
+        units, representations = self._build_units(paper.paper_id, data, source_file.name)
 
         paper_evidence_ids = select(EvidenceUnit.evidence_id).where(
             EvidenceUnit.paper_id == paper.paper_id
         )
+        paper_representation_ids = select(EvidenceRepresentation.representation_id).where(
+            EvidenceRepresentation.evidence_id.in_(paper_evidence_ids)
+        )
         self.db.execute(
             delete(EvidenceEmbedding).where(
-                EvidenceEmbedding.evidence_id.in_(paper_evidence_ids)
+                EvidenceEmbedding.representation_id.in_(paper_representation_ids)
+            )
+        )
+        self.db.execute(
+            delete(EvidenceRepresentation).where(
+                EvidenceRepresentation.evidence_id.in_(paper_evidence_ids)
             )
         )
         self.db.execute(delete(EvidenceUnit).where(EvidenceUnit.paper_id == paper.paper_id))
         for unit in units:
             self.db.add(unit)
+        for representation in representations:
+            self.db.add(representation)
 
         metadata = dict(paper.paper_metadata or {})
         metadata.update(
@@ -83,18 +95,23 @@ class EvidenceBuilderService:
                 return matches[0]
         raise EvidenceBuildError(f"No MinerU content list found under: {parsed_dir}")
 
-    def _build_units(self, paper_id: str, data: Any, filename: str) -> list[EvidenceUnit]:
+    def _build_units(
+        self, paper_id: str, data: Any, filename: str
+    ) -> tuple[list[EvidenceUnit], list[EvidenceRepresentation]]:
         if filename.endswith("content_list_v2.json"):
             blocks = self._iter_v2(data)
         else:
             blocks = self._iter_v1(data)
 
         units = []
+        representations = []
         for index, block in enumerate(blocks, start=1):
-            unit = self._unit_from_block(paper_id, block, index)
+            unit, representation = self._unit_from_block(paper_id, block, index)
             if unit is not None:
                 units.append(unit)
-        return units
+            if representation is not None:
+                representations.append(representation)
+        return units, representations
 
     def _iter_v2(self, data: Any) -> list[dict[str, Any]]:
         if not isinstance(data, list):
@@ -118,50 +135,95 @@ class EvidenceBuilderService:
 
     def _unit_from_block(
         self, paper_id: str, block: dict[str, Any], index: int
-    ) -> EvidenceUnit | None:
+    ) -> tuple[EvidenceUnit | None, EvidenceRepresentation | None]:
         raw_type = str(block.get("type") or "")
         mapping = {
-            "title": ("text", "heading"),
-            "paragraph": ("text", "paragraph"),
-            "text": ("text", "paragraph"),
+            "title": ("text", "title"),
+            "section": ("text", "section_heading"),
+            "section_head": ("text", "section_heading"),
+            "section_heading": ("text", "section_heading"),
+            "paragraph": ("text", "text"),
+            "text": ("text", "text"),
             "table": ("table", "table"),
             "image": ("figure", "image"),
             "chart": ("figure", "chart"),
             "equation": ("formula", "equation"),
             "equation_interline": ("formula", "equation"),
-            "list": ("reference", "reference"),
-            "ref_text": ("reference", "reference"),
+            "list": ("text", "list"),
+            "ref_text": ("reference", "reference_list"),
+            "reference": ("reference", "reference_list"),
+            "code": ("text", "code"),
+            "footnote": ("text", "footnote"),
+            "header": ("text", "header_footer"),
+            "footer": ("text", "header_footer"),
+            "header_footer": ("text", "header_footer"),
+            "page_header": ("text", "header_footer"),
+            "page_footer": ("text", "header_footer"),
+            "page_number": ("text", "header_footer"),
         }
         if raw_type not in mapping:
-            return None
+            return None, None
 
         page = self._page(block)
         modality, block_type = mapping[raw_type]
         content = self._content(block, raw_type)
-        text_proxy = self._text_proxy(block, raw_type, content)
-        if not text_proxy:
-            return None
+        weak_text = self._weak_text(block, raw_type, content)
+        if not content.strip() and not weak_text:
+            return None, None
 
-        metadata = {"mineru_type": raw_type}
+        exclude_from_retrieval = block_type == "header_footer"
+        metadata = {
+            "mineru_type": raw_type,
+        }
         bbox_metadata = self._bbox_metadata(block.get("bbox"))
         if bbox_metadata:
             metadata.update(bbox_metadata)
 
-        return EvidenceUnit(
-            evidence_id=f"{paper_id}_p{page or 0}_b{index}",
+        evidence_id = f"{paper_id}_p{page or 0}_b{index}"
+        unit = EvidenceUnit(
+            evidence_id=evidence_id,
             paper_id=paper_id,
             page=page,
             section=None,
             modality=modality,
             block_type=block_type,
+            block_order=index,
+            exclude_from_retrieval=exclude_from_retrieval,
+            render_policy="hidden" if exclude_from_retrieval else "visible",
             content=content,
-            text_proxy=text_proxy,
             bbox=block.get("bbox"),
             asset_path=block.get("img_path") or block.get("image_path"),
             parser="mineru",
             confidence=None,
             evidence_metadata=metadata,
         )
+        representation = self._weak_representation(unit, weak_text)
+        return unit, representation
+
+    def _weak_representation(
+        self, evidence: EvidenceUnit, text: str
+    ) -> EvidenceRepresentation | None:
+        text = text.strip()
+        if not text or evidence.block_type == "header_footer":
+            return None
+        indexable = evidence.modality != "figure" and not evidence.exclude_from_retrieval
+        return EvidenceRepresentation(
+            representation_id=f"{evidence.evidence_id}_weak",
+            evidence_id=evidence.evidence_id,
+            repr_type="weak",
+            text=text,
+            model_name=None,
+            prompt_version=None,
+            text_hash=self._text_hash(text),
+            status="success",
+            is_active=True,
+            indexable=indexable,
+            error_message=None,
+            representation_metadata={"source": "evidence_builder"},
+        )
+
+    def _text_hash(self, text: str) -> str:
+        return sha256(text.encode("utf-8")).hexdigest()
 
     def _bbox_metadata(self, bbox: Any) -> dict[str, Any] | None:
         normalized = self._mineru_normalized_bbox(bbox)
@@ -208,7 +270,7 @@ class EvidenceBuilderService:
                 return self._flatten(value)
         return json.dumps(block, ensure_ascii=False)
 
-    def _text_proxy(self, block: dict[str, Any], raw_type: str, content: str) -> str:
+    def _weak_text(self, block: dict[str, Any], raw_type: str, content: str) -> str:
         if raw_type in {"table", "image", "chart"}:
             captions = []
             for key in (
@@ -232,6 +294,14 @@ class EvidenceBuilderService:
             "image": ("image_caption", "image_footnote"),
             "chart": ("chart_caption", "chart_footnote"),
             "list": ("list_items",),
+            "code": ("code_content", "text"),
+            "footnote": ("footnote_content", "text"),
+            "header": ("text", "content"),
+            "footer": ("text", "content"),
+            "header_footer": ("text", "content"),
+            "page_header": ("text", "content"),
+            "page_footer": ("text", "content"),
+            "page_number": ("text", "content"),
         }
         parts = []
         for key in keys_by_type.get(raw_type, ()):

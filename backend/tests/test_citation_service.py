@@ -34,7 +34,8 @@ def make_evidence() -> EvidenceUnit:
         modality="text",
         block_type="paragraph",
         content="alpha\n beta",
-        text_proxy="alpha beta",
+        exclude_from_retrieval=False,
+        render_policy="visible",
         bbox=[1, 2, 3, 4],
         parser="mineru",
     )

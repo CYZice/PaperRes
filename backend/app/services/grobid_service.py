@@ -241,7 +241,7 @@ class GrobidService:
         best_score = 0.0
         context_terms = set(context_norm.split())
         for item in evidence:
-            text_norm = self._norm(item.text_proxy or item.content)
+            text_norm = self._norm(item.content)
             if not text_norm:
                 continue
             if text_norm in context_norm or context_norm in text_norm:

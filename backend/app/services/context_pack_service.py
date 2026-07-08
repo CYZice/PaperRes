@@ -31,15 +31,15 @@ SUPPORT_TYPES = {
 logger = logging.getLogger(__name__)
 
 
-def evidence_quote(content: str | None, text_proxy: str | None, limit: int = 600) -> str:
-    text = re.sub(r"\s+", " ", (content or text_proxy or "").strip())
+def evidence_quote(content: str | None, limit: int = 600) -> str:
+    text = re.sub(r"\s+", " ", (content or "").strip())
     if len(text) <= limit:
         return text
     return text[: limit - 3].rstrip() + "..."
 
 
 def fallback_summary(quote: str, limit: int = 220) -> str:
-    return evidence_quote(quote, None, limit)
+    return evidence_quote(quote, limit)
 
 
 class ContextPackService:
@@ -64,7 +64,7 @@ class ContextPackService:
         for index, evidence in enumerate(search.evidence, start=1):
             citation_key = f"[{index}]"
             paper = self.db.get(Paper, evidence.paper_id)
-            quote = evidence_quote(evidence.content, evidence.text_proxy)
+            quote = evidence_quote(evidence.content)
             rows.append((evidence, citation_key, paper, quote))
 
         enrichments = self._enrich_batch(request.query, rows, request.need_summary)
@@ -77,6 +77,8 @@ class ContextPackService:
             context_pack.append(
                 ContextPackItem(
                     evidence_id=evidence.evidence_id,
+                    representation_id=evidence.representation_id,
+                    repr_type=evidence.repr_type,
                     citation_key=citation_key,
                     paper_id=evidence.paper_id,
                     paper_title=paper.title if paper else None,
@@ -178,7 +180,7 @@ class ContextPackService:
     ) -> dict[str, dict[str, str]]:
         fallback = {
             evidence.evidence_id: {
-                "usable_summary": fallback_summary(quote),
+                "usable_summary": fallback_summary(evidence.representation_text or quote),
                 "support_type": FALLBACK_SUPPORT_TYPE,
             }
             for evidence, _citation_key, _paper, quote in rows

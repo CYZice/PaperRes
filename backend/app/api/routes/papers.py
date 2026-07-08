@@ -155,12 +155,21 @@ def enrich_paper_multimodal(
     paper_id: str,
     db: Annotated[Session, Depends(get_db)],
     reembed: bool = False,
+    batch_size: int | None = None,
+    resume: bool = True,
+    reembed_changed: bool = False,
 ) -> MultimodalEnrichResponse:
     paper = db.get(Paper, paper_id)
     if paper is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
     try:
-        return EnrichmentService(db, get_settings()).enrich_paper(paper, reembed=reembed)
+        return EnrichmentService(db, get_settings()).enrich_paper(
+            paper,
+            reembed=reembed,
+            batch_size=batch_size,
+            resume=resume,
+            reembed_changed=reembed_changed,
+        )
     except ModelGatewayConfigError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
@@ -265,7 +274,9 @@ def _evidence_response(item: EvidenceUnit):
         "modality": item.modality,
         "block_type": item.block_type,
         "content": item.content,
-        "text_proxy": item.text_proxy,
+        "block_order": item.block_order,
+        "exclude_from_retrieval": item.exclude_from_retrieval,
+        "render_policy": item.render_policy,
         "bbox": item.bbox,
         "asset_path": item.asset_path,
         "parser": item.parser,

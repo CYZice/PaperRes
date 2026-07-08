@@ -4,6 +4,7 @@ from app.api.routes import evidence as evidence_routes
 from app.core.config import Settings
 from app.db.session import get_db
 from app.main import app
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import EvidenceFilters, EvidenceSearchRequest
 from app.services.model_gateway import FakeModelGateway
@@ -46,12 +47,35 @@ def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
         modality="text",
         block_type="paragraph",
         content=content,
-        text_proxy=content,
+        exclude_from_retrieval=False,
+        render_policy="visible",
+    )
+
+
+def make_representation(evidence_id: str, content: str) -> EvidenceRepresentation:
+    return EvidenceRepresentation(
+        representation_id=f"{evidence_id}_weak",
+        evidence_id=evidence_id,
+        repr_type="weak",
+        text=content,
+        text_hash=f"hash-{evidence_id}",
+        status="success",
+        is_active=True,
+        indexable=True,
+        representation_metadata={"source": "test"},
+    )
+
+
+def make_row(evidence_id: str, content: str, distance: float):
+    return (
+        make_evidence(evidence_id, content),
+        make_representation(evidence_id, content),
+        distance,
     )
 
 
 def test_search_returns_evidence_with_score() -> None:
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0), make_row("e2", "beta", 1.0)])
 
     response = RetrievalService(db, make_settings()).search(
         EvidenceSearchRequest(query="alpha", top_k=2)
@@ -62,11 +86,15 @@ def test_search_returns_evidence_with_score() -> None:
     assert [item.evidence_id for item in response.evidence] == ["e1", "e2"]
     assert response.evidence[0].score == 1.0
     assert response.evidence[1].score == 0.5
-    assert "fake-embedding-1024" in db.statements[0].compile().params.values()
+    assert response.evidence[0].representation_id == "e1_weak"
+    assert response.evidence[0].representation_metadata == {"source": "test"}
+    params = db.statements[0].compile().params.values()
+    assert "fake-embedding-1024" in params
+    assert "success" in params
 
 
 def test_search_applies_filters_to_statement() -> None:
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
 
     RetrievalService(db, make_settings()).search(
         EvidenceSearchRequest(
@@ -121,7 +149,7 @@ def test_search_rejects_wrong_query_embedding_dimension() -> None:
 
 
 def test_search_endpoint_returns_response(monkeypatch) -> None:
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
     monkeypatch.setattr(evidence_routes, "get_settings", make_settings)
 
     def override_db():

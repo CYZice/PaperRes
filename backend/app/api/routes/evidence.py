@@ -1,14 +1,17 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import get_db
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import (
     ContextPackRequest,
     ContextPackResponse,
+    EvidenceRepresentationResponse,
     EvidenceSearchRequest,
     EvidenceSearchResponse,
     EvidenceUnitResponse,
@@ -61,6 +64,12 @@ def get_evidence(
     evidence = db.get(EvidenceUnit, evidence_id)
     if evidence is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evidence not found.")
+    representations = db.scalars(
+        select(EvidenceRepresentation)
+        .where(EvidenceRepresentation.evidence_id == evidence_id)
+        .order_by(EvidenceRepresentation.representation_id)
+    ).all()
+    active = next((item for item in representations if item.is_active), None)
 
     return EvidenceUnitResponse(
         evidence_id=evidence.evidence_id,
@@ -70,10 +79,30 @@ def get_evidence(
         modality=evidence.modality,
         block_type=evidence.block_type,
         content=evidence.content,
-        text_proxy=evidence.text_proxy,
+        block_order=evidence.block_order,
+        exclude_from_retrieval=evidence.exclude_from_retrieval,
+        render_policy=evidence.render_policy,
         bbox=evidence.bbox,
         asset_path=evidence.asset_path,
         parser=evidence.parser,
         confidence=evidence.confidence,
         metadata=evidence.evidence_metadata,
+        active_representation=_representation_response(active) if active is not None else None,
+        representations=[_representation_response(item) for item in representations],
+    )
+
+
+def _representation_response(item: EvidenceRepresentation) -> EvidenceRepresentationResponse:
+    return EvidenceRepresentationResponse(
+        representation_id=item.representation_id,
+        evidence_id=item.evidence_id,
+        repr_type=item.repr_type,
+        text=item.text,
+        model_name=item.model_name,
+        prompt_version=item.prompt_version,
+        status=item.status,
+        is_active=item.is_active,
+        indexable=item.indexable,
+        error_message=item.error_message,
+        metadata=item.representation_metadata,
     )

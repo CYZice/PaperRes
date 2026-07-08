@@ -4,6 +4,7 @@ from app.api.routes import evidence as evidence_routes
 from app.core.config import Settings
 from app.db.session import get_db
 from app.main import app
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.schemas.evidence import ContextPackRequest, EvidenceFilters
@@ -86,14 +87,36 @@ def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
         modality="text",
         block_type="paragraph",
         content=content,
-        text_proxy=content,
+        exclude_from_retrieval=False,
+        render_policy="visible",
+    )
+
+
+def make_representation(evidence_id: str, text: str) -> EvidenceRepresentation:
+    return EvidenceRepresentation(
+        representation_id=f"{evidence_id}_weak",
+        evidence_id=evidence_id,
+        repr_type="weak",
+        text=text,
+        text_hash=f"hash-{evidence_id}",
+        status="success",
+        is_active=True,
+        indexable=True,
+    )
+
+
+def make_row(evidence_id: str, content: str, distance: float):
+    return (
+        make_evidence(evidence_id, content),
+        make_representation(evidence_id, content),
+        distance,
     )
 
 
 def test_context_pack_assigns_citation_keys_and_references() -> None:
     paper = Paper(paper_id="paper_1", title="Paper Title", authors=[{"name": "A"}], year=2024)
     db = FakeSession(
-        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        rows=[make_row("e1", "alpha", 0.0), make_row("e2", "beta", 1.0)],
         papers=[paper],
     )
 
@@ -104,6 +127,7 @@ def test_context_pack_assigns_citation_keys_and_references() -> None:
     ).build(ContextPackRequest(query="alpha", top_k=2))
 
     assert [item.citation_key for item in response.context_pack] == ["[1]", "[2]"]
+    assert response.context_pack[0].representation_id == "e1_weak"
     assert response.context_pack[0].paper_title == "Paper Title"
     assert response.context_pack[0].usable_summary == "alpha"
     assert response.context_pack[0].support_type == "support_type_unverified"
@@ -114,7 +138,7 @@ def test_context_pack_assigns_citation_keys_and_references() -> None:
 
 def test_context_pack_fallbacks_to_unverified_when_model_fails() -> None:
     paper = Paper(paper_id="paper_1", title="Paper Title")
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[paper])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[paper])
 
     response = ContextPackService(
         db,
@@ -128,7 +152,7 @@ def test_context_pack_fallbacks_to_unverified_when_model_fails() -> None:
 
 def test_context_pack_fallbacks_to_unverified_when_items_missing() -> None:
     paper = Paper(paper_id="paper_1", title="Paper Title")
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[paper])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[paper])
 
     response = ContextPackService(
         db,
@@ -143,7 +167,7 @@ def test_context_pack_uses_single_batch_enrichment_call() -> None:
     paper = Paper(paper_id="paper_1", title="Paper Title")
     gateway = BatchJsonGateway(make_settings())
     db = FakeSession(
-        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        rows=[make_row("e1", "alpha", 0.0), make_row("e2", "beta", 1.0)],
         papers=[paper],
     )
 
@@ -161,7 +185,7 @@ def test_context_pack_uses_single_batch_enrichment_call() -> None:
 def test_context_pack_paper_reference_mode_deduplicates_paper() -> None:
     paper = Paper(paper_id="paper_1", title="Paper Title")
     db = FakeSession(
-        rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)],
+        rows=[make_row("e1", "alpha", 0.0), make_row("e2", "beta", 1.0)],
         papers=[paper],
     )
 
@@ -179,7 +203,7 @@ def test_context_pack_paper_reference_mode_deduplicates_paper() -> None:
 
 
 def test_context_pack_passes_filters_to_retrieval() -> None:
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[Paper(paper_id="paper_1")])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[Paper(paper_id="paper_1")])
 
     ContextPackService(db, make_settings(), model_gateway=BadJsonGateway(make_settings())).build(
         ContextPackRequest(
@@ -195,7 +219,7 @@ def test_context_pack_passes_filters_to_retrieval() -> None:
 
 
 def test_evidence_quote_cleans_whitespace_and_truncates() -> None:
-    quote = evidence_quote(" alpha\n\n beta\t" + ("x" * 700), None)
+    quote = evidence_quote(" alpha\n\n beta\t" + ("x" * 700))
 
     assert "\n" not in quote
     assert "\t" not in quote
@@ -205,7 +229,7 @@ def test_evidence_quote_cleans_whitespace_and_truncates() -> None:
 
 
 def test_context_pack_endpoint_returns_response(monkeypatch) -> None:
-    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)], papers=[Paper(paper_id="paper_1")])
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[Paper(paper_id="paper_1")])
     monkeypatch.setattr(evidence_routes, "get_settings", make_settings)
 
     def override_db():

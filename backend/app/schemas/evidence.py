@@ -31,14 +31,17 @@ class EvidenceSearchRequest(BaseModel):
 
 class EvidenceSearchItem(BaseModel):
     evidence_id: str
+    representation_id: str
     paper_id: str
     page: int | None
     section: str | None
     modality: str
     block_type: str | None
     content: str
-    text_proxy: str
+    representation_text: str
+    repr_type: str
     score: float
+    representation_metadata: dict | None = None
 
 
 class EvidenceSearchResponse(BaseModel):
@@ -58,6 +61,8 @@ class ContextPackRequest(BaseModel):
 
 class ContextPackItem(BaseModel):
     evidence_id: str
+    representation_id: str
+    repr_type: str
     citation_key: str
     paper_id: str
     paper_title: str | None
@@ -92,6 +97,20 @@ class ContextPackResponse(BaseModel):
     references: list[ContextPackReference]
 
 
+class EvidenceRepresentationResponse(BaseModel):
+    representation_id: str
+    evidence_id: str
+    repr_type: str
+    text: str
+    model_name: str | None
+    prompt_version: str | None
+    status: str
+    is_active: bool
+    indexable: bool
+    error_message: str | None
+    metadata: dict | None
+
+
 class EvidenceUnitResponse(BaseModel):
     evidence_id: str
     paper_id: str
@@ -100,12 +119,16 @@ class EvidenceUnitResponse(BaseModel):
     modality: str
     block_type: str | None
     content: str
-    text_proxy: str
+    block_order: int | None
+    exclude_from_retrieval: bool
+    render_policy: str
     bbox: list[float] | None
     asset_path: str | None
     parser: str | None
     confidence: float | None
     metadata: dict | None
+    active_representation: EvidenceRepresentationResponse | None = None
+    representations: list[EvidenceRepresentationResponse] = Field(default_factory=list)
 
 
 class PaperEvidenceListResponse(BaseModel):

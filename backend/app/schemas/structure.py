@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PaperStructureEnrichResponse(BaseModel):
@@ -50,3 +50,7 @@ class MultimodalEnrichResponse(BaseModel):
     paper_id: str
     enriched_count: int
     reembedded: bool = False
+    processed_count: int = 0
+    changed_representation_ids: list[str] = Field(default_factory=list)
+    remaining_count: int = 0
+    failed_count: int = 0

@@ -33,7 +33,7 @@ class CitationService:
             bbox_format=self._bbox_format(evidence),
             bbox_normalized=self._normalized_bbox(evidence, metadata),
             page_size=None,
-            quote=evidence_quote(evidence.content, evidence.text_proxy),
+            quote=evidence_quote(evidence.content),
         )
 
     def _bbox_format(self, evidence: EvidenceUnit) -> str | None:

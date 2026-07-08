@@ -2,6 +2,22 @@
 
 ## 已实现
 
+## 鉴权
+
+默认不启用鉴权。设置 `API_AUTH_TOKEN` 后，除 `GET /health` 外所有接口都必须携带：
+
+```text
+Authorization: Bearer <token>
+```
+
+缺失或错误时返回 `401 Unauthorized`：
+
+```json
+{
+  "detail": "Missing or invalid API token."
+}
+```
+
 ### GET /health
 
 返回：
@@ -22,6 +38,13 @@
 
 - `file`: 必填，PDF 文件。
 - `title`: 可选，论文标题。
+
+校验：
+
+- 文件名必须以 `.pdf` 结尾。
+- Content-Type 允许 `application/pdf`、`application/x-pdf`、`application/octet-stream` 或空值。
+- 文件头必须为 `%PDF-`。
+- 默认大小上限为 50 MiB，可通过 `MAX_UPLOAD_BYTES` 调整。
 
 返回状态：`201 Created`
 
@@ -246,6 +269,8 @@
 ```
 
 `support_type` 可能为 `direct`、`inferred`、`background`、`contradictory`、`unsupported` 或 `support_type_unverified`。模型增强失败或返回格式不可用时，系统使用 `support_type_unverified`，不默认标记为 `direct`。
+
+模型配置缺失返回 `503 Service Unavailable`；模型上游请求、HTTP 状态或返回解析失败返回 `502 Bad Gateway`。Context Pack 的摘要增强失败时会降级为 quote 摘要和 `support_type_unverified`。
 
 ### GET /citations/{evidence_id}
 

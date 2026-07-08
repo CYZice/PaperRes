@@ -7,6 +7,7 @@ import "./styles.css";
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const DEFAULT_API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+const DEFAULT_API_AUTH_TOKEN = import.meta.env.VITE_API_AUTH_TOKEN || "";
 
 type ContextItem = {
   evidence_id: string;
@@ -47,6 +48,7 @@ function csv(value: string): string[] | undefined {
 
 function App() {
   const [apiBase, setApiBase] = useState(DEFAULT_API_BASE);
+  const [apiToken, setApiToken] = useState(DEFAULT_API_AUTH_TOKEN);
   const [query, setQuery] = useState("What is the main result?");
   const [topK, setTopK] = useState(5);
   const [paperIds, setPaperIds] = useState("");
@@ -58,7 +60,11 @@ function App() {
   const [status, setStatus] = useState("Ready");
 
   async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(`${apiBase}${path}`, init);
+    const headers = new Headers(init?.headers);
+    if (apiToken.trim()) {
+      headers.set("Authorization", `Bearer ${apiToken.trim()}`);
+    }
+    const response = await fetch(`${apiBase}${path}`, { ...init, headers });
     if (!response.ok) {
       throw new Error(`${response.status} ${await response.text()}`);
     }
@@ -122,6 +128,14 @@ function App() {
           API
           <input value={apiBase} onChange={(event) => setApiBase(event.target.value)} />
         </label>
+        <label>
+          Token
+          <input
+            type="password"
+            value={apiToken}
+            onChange={(event) => setApiToken(event.target.value)}
+          />
+        </label>
         <label className="query">
           Query
           <input value={query} onChange={(event) => setQuery(event.target.value)} />
@@ -165,7 +179,7 @@ function App() {
 
       <section className="workspace">
         <EvidenceList items={items} onPick={resolveCitation} />
-        <PdfPane apiBase={apiBase} citation={citation} />
+        <PdfPane apiBase={apiBase} apiToken={apiToken} citation={citation} />
       </section>
     </main>
   );
@@ -202,7 +216,15 @@ function EvidenceList({
   );
 }
 
-function PdfPane({ apiBase, citation }: { apiBase: string; citation: Citation | null }) {
+function PdfPane({
+  apiBase,
+  apiToken,
+  citation,
+}: {
+  apiBase: string;
+  apiToken: string;
+  citation: Citation | null;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [error, setError] = useState("");
@@ -217,7 +239,12 @@ function PdfPane({ apiBase, citation }: { apiBase: string; citation: Citation | 
         return;
       }
       try {
-        const document = await pdfjsLib.getDocument(`${apiBase}${citation.pdf_url}`).promise;
+        const document = await pdfjsLib.getDocument({
+          url: `${apiBase}${citation.pdf_url}`,
+          httpHeaders: apiToken.trim()
+            ? { Authorization: `Bearer ${apiToken.trim()}` }
+            : undefined,
+        }).promise;
         const pageNumber = citation.page_index !== null ? citation.page_index + 1 : 1;
         const page = await document.getPage(pageNumber);
         const viewport = page.getViewport({ scale: 1.35 });
@@ -241,7 +268,7 @@ function PdfPane({ apiBase, citation }: { apiBase: string; citation: Citation | 
     return () => {
       cancelled = true;
     };
-  }, [apiBase, citation]);
+  }, [apiBase, apiToken, citation]);
 
   const box = citation?.bbox_normalized;
   const highlight =

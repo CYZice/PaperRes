@@ -30,7 +30,8 @@ def ingest_paper(
     db: Annotated[Session, Depends(get_db)],
     title: Annotated[str | None, Form()] = None,
 ) -> PaperIngestResponse:
-    service = IngestionService(db, get_settings().storage_root)
+    settings = get_settings()
+    service = IngestionService(db, settings.storage_root, settings.max_upload_bytes)
     try:
         return service.ingest_uploaded_pdf(file, title=title)
     except ValueError as exc:

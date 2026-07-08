@@ -1,6 +1,7 @@
 import json
 from dataclasses import dataclass
 from hashlib import sha256
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -91,41 +92,36 @@ class DashScopeModelGateway(ModelGateway):
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        if not self.settings.model_api_key:
-            raise ModelGatewayConfigError("MODEL_API_KEY is required for MODEL_PROVIDER=dashscope.")
-        if not self.settings.model_base_url:
-            raise ModelGatewayConfigError(
-                "MODEL_BASE_URL is required for MODEL_PROVIDER=dashscope."
-            )
+        self._require_config()
 
-        response = self.http.post(
-            f"{self.settings.model_base_url.rstrip('/')}/embeddings",
-            headers={
-                "Authorization": f"Bearer {self.settings.model_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": self.settings.embedding_model,
-                "input": texts,
-                "dimensions": self.settings.embedding_dimension,
-            },
-            timeout=60,
-        )
         try:
+            response = self.http.post(
+                f"{self.settings.model_base_url.rstrip('/')}/embeddings",
+                headers=self._headers(),
+                json={
+                    "model": self.settings.embedding_model,
+                    "input": texts,
+                    "dimensions": self.settings.embedding_dimension,
+                },
+                timeout=60,
+            )
             response.raise_for_status()
             body = response.json()
         except Exception as exc:
-            raise ModelGatewayRequestError(f"DashScope embedding request failed: {exc}") from exc
+            raise self._request_error("embedding", exc) from exc
 
         data = body.get("data")
         if not isinstance(data, list):
-            raise ModelGatewayRequestError("DashScope embedding response missing data list.")
+            raise ModelGatewayRequestError(
+                "DashScope embedding failed while parsing response: missing data list."
+            )
 
         items = sorted(data, key=lambda item: item.get("index", 0))
         embeddings = [item.get("embedding") for item in items]
         if len(embeddings) != len(texts) or not all(isinstance(item, list) for item in embeddings):
             raise ModelGatewayRequestError(
-                "DashScope embedding response size does not match input."
+                "DashScope embedding failed while parsing response: response size "
+                "does not match input."
             )
         return embeddings
 
@@ -136,12 +132,7 @@ class DashScopeModelGateway(ModelGateway):
         raise NotImplementedError("DashScope text completion will be implemented in Phase 6.")
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        if not self.settings.model_api_key:
-            raise ModelGatewayConfigError("MODEL_API_KEY is required for MODEL_PROVIDER=dashscope.")
-        if not self.settings.model_base_url:
-            raise ModelGatewayConfigError(
-                "MODEL_BASE_URL is required for MODEL_PROVIDER=dashscope."
-            )
+        self._require_config()
 
         payload = {
             "model": self.settings.llm_model,
@@ -154,17 +145,14 @@ class DashScopeModelGateway(ModelGateway):
         if self.settings.llm_stream:
             payload["stream"] = True
 
-        response = self.http.post(
-            f"{self.settings.model_base_url.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.settings.model_api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=(30, self.settings.llm_timeout_seconds),
-            stream=self.settings.llm_stream,
-        )
         try:
+            response = self.http.post(
+                f"{self.settings.model_base_url.rstrip('/')}/chat/completions",
+                headers=self._headers(),
+                json=payload,
+                timeout=(30, self.settings.llm_timeout_seconds),
+                stream=self.settings.llm_stream,
+            )
             response.raise_for_status()
             if self.settings.llm_stream:
                 content = self._stream_content(response)
@@ -172,12 +160,46 @@ class DashScopeModelGateway(ModelGateway):
                 body = response.json()
                 content = body["choices"][0]["message"]["content"]
             parsed = self._parse_json_content(content)
+        except ModelGatewayRequestError:
+            raise
         except Exception as exc:
-            raise ModelGatewayRequestError(f"DashScope JSON completion failed: {exc}") from exc
+            raise self._request_error("JSON completion", exc) from exc
 
         if not isinstance(parsed, dict):
-            raise ModelGatewayRequestError("DashScope JSON completion did not return an object.")
+            raise ModelGatewayRequestError(
+                "DashScope JSON completion failed while parsing response: "
+                "completion did not return an object."
+            )
         return parsed
+
+    def _require_config(self) -> None:
+        if not self.settings.model_api_key:
+            raise ModelGatewayConfigError(
+                "MODEL_API_KEY is required for MODEL_PROVIDER=dashscope."
+            )
+        if not self.settings.model_base_url:
+            raise ModelGatewayConfigError(
+                "MODEL_BASE_URL is required for MODEL_PROVIDER=dashscope."
+            )
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.settings.model_api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _request_error(self, operation: str, exc: Exception) -> ModelGatewayRequestError:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if status_code:
+            try:
+                reason = HTTPStatus(status_code).phrase
+            except ValueError:
+                reason = "HTTP error"
+            return ModelGatewayRequestError(
+                f"DashScope {operation} failed with HTTP {status_code} {reason}."
+            )
+        return ModelGatewayRequestError(f"DashScope {operation} failed: {exc}")
 
     def _stream_content(self, response) -> str:
         parts = []
@@ -200,7 +222,9 @@ class DashScopeModelGateway(ModelGateway):
             if message_content:
                 parts.append(message_content)
         if not parts:
-            raise ModelGatewayRequestError("DashScope stream returned no content.")
+            raise ModelGatewayRequestError(
+                "DashScope JSON completion failed while parsing stream: no content."
+            )
         return "".join(parts)
 
     def _parse_json_content(self, content) -> dict[str, Any]:

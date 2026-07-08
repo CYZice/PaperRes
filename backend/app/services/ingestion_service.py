@@ -1,5 +1,4 @@
 from pathlib import Path
-from shutil import copyfileobj
 
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
@@ -11,9 +10,12 @@ from app.schemas.papers import PaperIngestResponse
 
 
 class IngestionService:
-    def __init__(self, db: Session, storage_root: str) -> None:
+    def __init__(
+        self, db: Session, storage_root: str, max_upload_bytes: int = 50 * 1024 * 1024
+    ) -> None:
         self.db = db
         self.pdf_dir = Path(storage_root).resolve() / "pdfs"
+        self.max_upload_bytes = max_upload_bytes
 
     def ingest_uploaded_pdf(
         self, file: UploadFile, title: str | None = None
@@ -37,7 +39,21 @@ class IngestionService:
 
         try:
             with pdf_path.open("wb") as output:
-                copyfileobj(file.file, output)
+                total = 0
+                header = b""
+                while chunk := file.file.read(1024 * 1024):
+                    if not header:
+                        header = chunk[:5]
+                        if not header.startswith(b"%PDF-"):
+                            raise ValueError("Uploaded file content is not a valid PDF.")
+                    total += len(chunk)
+                    if total > self.max_upload_bytes:
+                        raise ValueError(
+                            f"Uploaded PDF exceeds the {self.max_upload_bytes} byte limit."
+                        )
+                    output.write(chunk)
+                if not header:
+                    raise ValueError("Uploaded PDF file is empty.")
 
             paper = Paper(
                 paper_id=paper_id,

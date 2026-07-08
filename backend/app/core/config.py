@@ -9,6 +9,8 @@ class Settings(BaseSettings):
 
     app_name: str = "Literature KB"
     app_version: str = "0.1.0"
+    api_auth_token: str | None = None
+    max_upload_bytes: int = 50 * 1024 * 1024
     database_url: str = Field(
         default="postgresql+psycopg://literature:literature@localhost:5432/literature_kb"
     )

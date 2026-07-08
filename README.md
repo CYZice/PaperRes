@@ -49,6 +49,22 @@ http://127.0.0.1:8000/health
 {"status":"ok"}
 ```
 
+## API 鉴权与环境变量
+
+本地开发默认不强制鉴权。需要保护接口时，在 `backend/.env` 或系统环境变量中设置：
+
+```text
+API_AUTH_TOKEN=换成你的本地访问 token
+```
+
+配置后，除 `GET /health` 外所有接口都需要请求头：
+
+```text
+Authorization: Bearer 你的 token
+```
+
+`backend/.env` 已被 `.gitignore` 忽略，不要提交真实密钥。可从 `backend/.env.example` 复制变量名后自行填写。PDF 上传默认限制为 `MAX_UPLOAD_BYTES=52428800`（50 MiB）。
+
 ## 初始化数据库
 
 先启动 PostgreSQL，再运行迁移：
@@ -72,6 +88,8 @@ Invoke-RestMethod `
   -Method Post `
   -Form @{ title = "Sample Paper"; file = Get-Item "C:\path\to\paper.pdf" }
 ```
+
+上传接口会检查文件名、Content-Type、PDF 文件头 `%PDF-`，并限制单文件大小。超过上限或内容不是 PDF 时返回 400，不会留下 paper/task 记录。
 
 ## MinerU 解析
 
@@ -168,6 +186,8 @@ Invoke-RestMethod `
 ```
 
 `support_type` 可能为 `direct`、`inferred`、`background`、`contradictory`、`unsupported` 或 `support_type_unverified`。当模型增强失败或返回格式不可用时，系统会保留 quote，并用 `support_type_unverified` 标记该证据尚未被模型可靠分类。
+
+模型配置缺失会返回 503，例如缺少 `MODEL_API_KEY` 或 `MODEL_BASE_URL`；上游模型请求、HTTP 或返回解析失败会返回 502。错误信息会说明 provider 和失败阶段，但不会包含密钥。
 
 ## 模型接入配置
 

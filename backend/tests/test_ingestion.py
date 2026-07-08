@@ -74,6 +74,45 @@ def test_ingest_rejects_non_pdf(tmp_path) -> None:
     assert db.committed is False
 
 
+def test_ingest_rejects_pdf_filename_with_non_pdf_content(tmp_path) -> None:
+    db = FakeSession()
+    file = SimpleNamespace(
+        filename="sample.pdf",
+        content_type="application/pdf",
+        file=BytesIO(b"not a pdf"),
+    )
+
+    try:
+        IngestionService(db, str(tmp_path)).ingest_uploaded_pdf(file)
+    except ValueError as exc:
+        assert "valid PDF" in str(exc)
+    else:
+        raise AssertionError("Expected spoofed PDF upload to be rejected.")
+
+    assert db.committed is False
+    assert list((tmp_path / "pdfs").glob("*.pdf")) == []
+
+
+def test_ingest_rejects_pdf_over_size_limit_and_cleans_file(tmp_path) -> None:
+    db = FakeSession()
+    file = SimpleNamespace(
+        filename="sample.pdf",
+        content_type="application/pdf",
+        file=BytesIO(b"%PDF-" + (b"x" * 10)),
+    )
+
+    try:
+        IngestionService(db, str(tmp_path), max_upload_bytes=8).ingest_uploaded_pdf(file)
+    except ValueError as exc:
+        assert "byte limit" in str(exc)
+    else:
+        raise AssertionError("Expected oversized PDF upload to be rejected.")
+
+    assert db.committed is False
+    assert db.rolled_back is True
+    assert list((tmp_path / "pdfs").glob("*.pdf")) == []
+
+
 def test_ingest_endpoint(tmp_path, monkeypatch) -> None:
     db = FakeSession()
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path))
@@ -100,3 +139,52 @@ def test_ingest_endpoint(tmp_path, monkeypatch) -> None:
     assert data["task_id"].startswith("task_")
     assert data["status"] == "saved"
     assert (tmp_path / "pdfs" / f"{data['paper_id']}.pdf").exists()
+
+
+def test_ingest_endpoint_rejects_spoofed_pdf(tmp_path, monkeypatch) -> None:
+    db = FakeSession()
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path))
+    get_settings.cache_clear()
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+        response = client.post(
+            "/papers/ingest",
+            files={"file": ("paper.pdf", b"not a pdf", "application/pdf")},
+        )
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()
+
+    assert response.status_code == 400
+    assert "valid PDF" in response.json()["detail"]
+    assert db.committed is False
+
+
+def test_ingest_endpoint_rejects_pdf_over_configured_size_limit(tmp_path, monkeypatch) -> None:
+    db = FakeSession()
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("MAX_UPLOAD_BYTES", "8")
+    get_settings.cache_clear()
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+        response = client.post(
+            "/papers/ingest",
+            files={"file": ("paper.pdf", b"%PDF-xxxxxxxxxx", "application/pdf")},
+        )
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()
+
+    assert response.status_code == 400
+    assert "byte limit" in response.json()["detail"]
+    assert db.committed is False

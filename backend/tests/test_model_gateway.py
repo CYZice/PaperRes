@@ -5,6 +5,7 @@ from app.services.model_gateway import (
     DashScopeModelGateway,
     FakeModelGateway,
     ModelGatewayConfigError,
+    ModelGatewayRequestError,
     get_model_gateway,
 )
 
@@ -122,6 +123,37 @@ def test_dashscope_embedding_requires_config() -> None:
 
     with pytest.raises(ModelGatewayConfigError, match="MODEL_API_KEY"):
         gateway.embed_texts(["alpha"])
+
+
+def test_dashscope_embedding_reports_http_status_without_key() -> None:
+    class HttpError(Exception):
+        def __init__(self) -> None:
+            super().__init__("secret key should not leak")
+            self.response = type("ResponseInfo", (), {"status_code": 429})()
+
+    class Response:
+        def raise_for_status(self) -> None:
+            raise HttpError()
+
+    class Http:
+        def post(self, url, headers, json, timeout):
+            return Response()
+
+    gateway = DashScopeModelGateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1/",
+        ),
+        http_client=Http(),
+    )
+
+    with pytest.raises(ModelGatewayRequestError) as exc_info:
+        gateway.embed_texts(["alpha"])
+
+    message = str(exc_info.value)
+    assert "DashScope embedding failed with HTTP 429 Too Many Requests" in message
+    assert "key" not in message
 
 
 def test_dashscope_complete_json_stream_request_shape() -> None:

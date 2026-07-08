@@ -6,8 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import get_db
+from app.models.citation_context import CitationContext
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
+from app.models.paper_reference import PaperReference
 from app.schemas.common import NotImplementedResponse
 from app.schemas.evidence import (
     EvidenceBuildResponse,
@@ -15,8 +17,18 @@ from app.schemas.evidence import (
     PaperEvidenceListResponse,
 )
 from app.schemas.papers import PaperDetailResponse, PaperIngestResponse, PaperParseResponse
+from app.schemas.structure import (
+    CitationContextListResponse,
+    CitationContextResponse,
+    MultimodalEnrichResponse,
+    PaperReferenceListResponse,
+    PaperReferenceResponse,
+    PaperStructureEnrichResponse,
+)
 from app.services.embedding_index_service import EmbeddingIndexError, EmbeddingIndexService
+from app.services.enrichment_service import EnrichmentService
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
+from app.services.grobid_service import GrobidConfigError, GrobidRequestError, GrobidService
 from app.services.ingestion_service import IngestionService
 from app.services.mineru_service import MinerUConfigError, MinerURequestError, MinerUService
 from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequestError
@@ -121,6 +133,74 @@ def build_paper_embeddings(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+@router.post("/{paper_id}/structure/enrich", response_model=PaperStructureEnrichResponse)
+def enrich_paper_structure(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> PaperStructureEnrichResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+    try:
+        return GrobidService(db, get_settings()).enrich(paper)
+    except GrobidConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except GrobidRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/{paper_id}/enrich_multimodal", response_model=MultimodalEnrichResponse)
+def enrich_paper_multimodal(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    reembed: bool = False,
+) -> MultimodalEnrichResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+    try:
+        return EnrichmentService(db, get_settings()).enrich_paper(paper, reembed=reembed)
+    except ModelGatewayConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ModelGatewayRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.get("/{paper_id}/references", response_model=PaperReferenceListResponse)
+def list_paper_references(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> PaperReferenceListResponse:
+    if db.get(Paper, paper_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+    rows = db.scalars(
+        select(PaperReference)
+        .where(PaperReference.paper_id == paper_id)
+        .order_by(PaperReference.ordinal)
+    ).all()
+    return PaperReferenceListResponse(
+        paper_id=paper_id, references=[_reference_response(item) for item in rows]
+    )
+
+
+@router.get("/{paper_id}/citation_contexts", response_model=CitationContextListResponse)
+def list_paper_citation_contexts(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> CitationContextListResponse:
+    if db.get(Paper, paper_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+    rows = db.scalars(
+        select(CitationContext)
+        .where(CitationContext.paper_id == paper_id)
+        .order_by(CitationContext.context_id)
+    ).all()
+    return CitationContextListResponse(
+        paper_id=paper_id, citation_contexts=[_context_response(item) for item in rows]
+    )
+
+
 @router.get("/{paper_id}/evidence", response_model=PaperEvidenceListResponse)
 def list_paper_evidence(
     paper_id: str,
@@ -192,3 +272,35 @@ def _evidence_response(item: EvidenceUnit):
         "confidence": item.confidence,
         "metadata": item.evidence_metadata,
     }
+
+
+def _reference_response(item: PaperReference) -> PaperReferenceResponse:
+    return PaperReferenceResponse(
+        reference_id=item.reference_id,
+        paper_id=item.paper_id,
+        ordinal=item.ordinal,
+        raw_text=item.raw_text,
+        title=item.title,
+        authors=item.authors,
+        year=item.year,
+        venue=item.venue,
+        doi=item.doi,
+        url=item.url,
+        grobid_bibl_id=item.grobid_bibl_id,
+        confidence=item.confidence,
+        metadata=item.reference_metadata,
+    )
+
+
+def _context_response(item: CitationContext) -> CitationContextResponse:
+    return CitationContextResponse(
+        context_id=item.context_id,
+        paper_id=item.paper_id,
+        reference_id=item.reference_id,
+        evidence_id=item.evidence_id,
+        page=item.page,
+        section=item.section,
+        marker=item.marker,
+        context_text=item.context_text,
+        metadata=item.context_metadata,
+    )

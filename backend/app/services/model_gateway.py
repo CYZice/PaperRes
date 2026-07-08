@@ -1,4 +1,6 @@
+import base64
 import json
+import mimetypes
 from dataclasses import dataclass
 from hashlib import sha256
 from http import HTTPStatus
@@ -238,7 +240,42 @@ class DashScopeModelGateway(ModelGateway):
         return json.loads(content)
 
     def describe_image(self, image_path: str, context: str | None = None) -> str:
-        raise NotImplementedError("DashScope vision description will be implemented in Phase 11.")
+        self._require_config()
+        try:
+            path = Path(image_path)
+            media_type = mimetypes.guess_type(path.name)[0] or "image/png"
+            data_url = (
+                f"data:{media_type};base64,"
+                f"{base64.b64encode(path.read_bytes()).decode('ascii')}"
+            )
+            response = self.http.post(
+                f"{self.settings.model_base_url.rstrip('/')}/chat/completions",
+                headers=self._headers(),
+                json={
+                    "model": self.settings.vision_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "Describe this academic figure/table in Chinese. "
+                                        f"Nearby context: {context or ''}"
+                                    ),
+                                },
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        }
+                    ],
+                },
+                timeout=(30, self.settings.llm_timeout_seconds),
+            )
+            response.raise_for_status()
+            body = response.json()
+            return body["choices"][0]["message"]["content"].strip()
+        except Exception as exc:
+            raise self._request_error("vision description", exc) from exc
 
 
 def get_model_gateway(settings: Settings, http_client=requests) -> ModelGateway:

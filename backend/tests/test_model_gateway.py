@@ -125,6 +125,13 @@ def test_dashscope_embedding_requires_config() -> None:
         gateway.embed_texts(["alpha"])
 
 
+def test_dashscope_describe_image_requires_config() -> None:
+    gateway = DashScopeModelGateway(make_settings(model_provider="dashscope"))
+
+    with pytest.raises(ModelGatewayConfigError, match="MODEL_API_KEY"):
+        gateway.describe_image("missing.png")
+
+
 def test_dashscope_embedding_reports_http_status_without_key() -> None:
     class HttpError(Exception):
         def __init__(self) -> None:

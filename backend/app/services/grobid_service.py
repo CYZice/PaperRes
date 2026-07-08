@@ -71,7 +71,19 @@ class GrobidService:
                 response = self.http.post(
                     f"{self.settings.grobid_base_url.rstrip('/')}/api/processFulltextDocument",
                     files={"input": (pdf_path.name, fh, "application/pdf")},
-                    data={"consolidateHeader": "1", "includeRawCitations": "1"},
+                    data=[
+                        ("consolidateHeader", "1"),
+                        ("includeRawCitations", "1"),
+                        ("generateIDs", "1"),
+                        ("segmentSentences", "1"),
+                        ("teiCoordinates", "head"),
+                        ("teiCoordinates", "p"),
+                        ("teiCoordinates", "s"),
+                        ("teiCoordinates", "ref"),
+                        ("teiCoordinates", "biblStruct"),
+                        ("teiCoordinates", "figure"),
+                        ("teiCoordinates", "formula"),
+                    ],
                     timeout=self.settings.grobid_timeout_seconds,
                 )
             response.raise_for_status()
@@ -88,10 +100,12 @@ class GrobidService:
         metadata = self._metadata(root)
         references = self._references(root)
         contexts = self._citation_contexts(root)
+        sections = self._sections(root)
         return {
             "metadata": metadata,
             "references": references,
             "citation_contexts": contexts,
+            "sections": sections,
         }
 
     def _metadata(self, root: ET.Element) -> dict[str, Any]:
@@ -172,8 +186,29 @@ class GrobidService:
             "status": "enriched",
             "tei_path": str(tei_path),
             "metadata_fields": [key for key, value in metadata.items() if value],
+            "sections": parsed.get("sections", []),
         }
         paper.paper_metadata = paper_metadata
+
+    def _sections(self, root: ET.Element) -> list[dict[str, Any]]:
+        rows = []
+        for part in ("body", "back"):
+            base = root.find(f".//tei:text/tei:{part}", TEI_NS)
+            if base is None:
+                continue
+            for index, div in enumerate(base.findall(".//tei:div", TEI_NS), 1):
+                title = self._text(div.find("tei:head", TEI_NS))
+                if title:
+                    rows.append(
+                        {
+                            "source": "grobid",
+                            "part": part,
+                            "ordinal": index,
+                            "title": title,
+                            "xml_id": div.attrib.get(XML_ID),
+                        }
+                    )
+        return rows
 
     def _replace_references(
         self, paper_id: str, rows: list[dict[str, Any]]

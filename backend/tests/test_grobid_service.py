@@ -61,3 +61,43 @@ def test_parse_tei_extracts_metadata_references_and_contexts() -> None:
     assert parsed["citation_contexts"][0]["grobid_bibl_id"] == "b0"
     assert parsed["citation_contexts"][0]["marker"] == "[1]"
     assert parsed["citation_contexts"][0]["section"] == "Introduction"
+    assert parsed["sections"] == [
+        {
+            "source": "grobid",
+            "part": "body",
+            "ordinal": 1,
+            "title": "Introduction",
+            "xml_id": None,
+        }
+    ]
+
+
+class FakeResponse:
+    text = TEI
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+class FakeHttp:
+    def __init__(self) -> None:
+        self.posts = []
+
+    def post(self, url, files=None, data=None, timeout=None):
+        self.posts.append({"url": url, "files": files, "data": data, "timeout": timeout})
+        return FakeResponse()
+
+
+def test_process_pdf_requests_ids_sentences_and_coordinates(tmp_path) -> None:
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    http = FakeHttp()
+    service = GrobidService(db=None, settings=Settings(_env_file=None), http_client=http)
+
+    assert service._process_pdf(pdf) == TEI
+
+    data = http.posts[0]["data"]
+    assert ("includeRawCitations", "1") in data
+    assert ("generateIDs", "1") in data
+    assert ("segmentSentences", "1") in data
+    assert ("teiCoordinates", "biblStruct") in data

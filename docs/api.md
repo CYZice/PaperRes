@@ -151,12 +151,62 @@
 
 返回字段包括 `paper_id`、`page`、`bbox`、`modality`、`content`、`text_proxy` 和 `metadata`。
 
+### POST /evidence/search
+
+基于当前 `EMBEDDING_MODEL` 做 dense vector search。
+
+请求：
+
+```json
+{
+  "query": "What is the main limitation?",
+  "top_k": 5
+}
+```
+
+返回：
+
+```json
+{
+  "query": "What is the main limitation?",
+  "embedding_model": "fake-embedding-1024",
+  "evidence": [
+    {
+      "evidence_id": "paper_xxx_p1_b1",
+      "paper_id": "paper_xxx",
+      "page": 1,
+      "section": "Methods",
+      "modality": "text",
+      "block_type": "paragraph",
+      "content": "...",
+      "text_proxy": "...",
+      "score": 0.86
+    }
+  ]
+}
+```
+
+### POST /papers/{paper_id}/embeddings/build
+
+为某篇论文的 evidence_units 构建 1024 维 embedding。该接口会先删除同一 `embedding_model` 下旧 embedding，再重新写入，适合重复调试。
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxxxxxxxxxxxxxxx",
+  "embedding_model": "fake-embedding-1024",
+  "embedding_dimension": 1024,
+  "embedded_count": 42,
+  "skipped_count": 0
+}
+```
+
 ## Phase 0 预留
 
 以下接口已预留路由结构，业务逻辑将在后续阶段实现：
 
 - `POST /papers/batch_ingest`
-- `POST /evidence/search`
 - `POST /evidence/context_pack`
 - `GET /citations/{evidence_id}`
 - `POST /references/format`

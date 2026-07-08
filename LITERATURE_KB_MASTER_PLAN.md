@@ -108,6 +108,19 @@ MVP 推荐先使用 RQ + Redis，原因是任务模型简单、调试方便。�
 - LLM：Qwen / 阿里云百炼。
 - 多模态：Qwen-VL。
 
+### 4.3.1 统一模型接入层
+
+所有模型调用必须先经过后端统一的 `ModelGateway`，业务服务不直接绑定具体厂商 API。
+
+第一版只提供轻量统一入口和 fake provider：
+
+- `embed_texts`：向量化 evidence 的 `text_proxy` 和检索 query。
+- `rerank`：对 dense / keyword 初筛候选证据重排。
+- `complete_text` / `complete_json`：用于关键证据提取、元数据补全、章节识别、chunk 优化和 context_pack 摘要。
+- `describe_image`：用于图片、图表、公式、表格截图的多模态 text_proxy 生成。
+
+真实模型 provider 后续优先接入 DashScope/Qwen/bge/Qwen-VL；本地开发和测试默认使用 `MODEL_PROVIDER=fake`，不调用外部 API。
+
 ### 4.4 前端
 
 - React + TypeScript + Vite。
@@ -825,6 +838,26 @@ POST /references/format
 - 每篇论文产生 evidence_units。
 - 每个 evidence_unit 可回源页码。
 
+### Phase 3.5：Model Gateway 基础层
+
+目标：
+
+在进入向量化和检索前，先建立统一模型接入层，保证后续 embedding、rerank、LLM、多模态调用都有稳定入口。
+
+任务：
+
+1. 新增 `ModelGateway`。
+2. 实现 fake provider。
+3. 增加模型配置项。
+4. 增加最小单元测试。
+5. 文档中明确所有模型调用点。
+
+验收：
+
+- 无 API key 时测试可运行。
+- fake embedding 维度与配置一致。
+- 未实现 provider 返回清晰错误。
+
 ### Phase 4：Embedding 与向量索引
 
 目标：
@@ -833,16 +866,18 @@ evidence_units 可以被语义检索。
 
 任务：
 
-1. 接入 embedding provider 抽象。
+1. 通过 `ModelGateway.embed_texts` 接入 embedding。
 2. 首先实现 fake/local embedding 方便测试。
 3. 再实现 DashScope/Qwen embedding。
 4. 写入 evidence_embeddings。
-5. 建 pgvector 索引。
+5. 提供按 paper 重建 embedding 的 API。
 
 验收：
 
 - 每个 text_proxy 有 embedding。
 - 数据库里能执行向量近邻查询。
+- `POST /papers/{paper_id}/embeddings/build` 可重复运行且不产生重复 embedding。
+- 真实 DashScope/Qwen embedding 必须输出 1024 维，匹配当前 pgvector 表结构。
 
 ### Phase 5：基础证据检索
 
@@ -852,15 +887,16 @@ evidence_units 可以被语义检索。
 
 任务：
 
-1. 查询文本生成 embedding。
-2. pgvector top_k。
-3. 支持 paper_ids / modality / section 过滤。
-4. 返回 evidence list。
+1. 查询文本通过 `ModelGateway.embed_texts` 生成 embedding。
+2. 使用 pgvector dense search 获取 top_k。
+3. 返回 evidence list。
+4. 支持 paper_ids / modality / section 过滤作为后续小迭代。
 
 验收：
 
 - 输入问题能返回相关 evidence。
 - 返回值包含 evidence_id、page、section、content、score。
+- 当前阶段只做 dense vector search；hybrid search 和 rerank 放到 Phase 10。
 
 ### Phase 6：Context Pack
 
@@ -1153,25 +1189,20 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 
 ## 19. 近期执行计划
 
-下一步从 Phase 0 开始：
+当前实际进度：
 
-1. 创建后端项目结构。
-2. 创建 pyproject.toml。
-3. 创建 FastAPI app。
-4. 创建配置系统。
-5. 创建 /health。
-6. 创建 docker-compose。
-7. 创建 PostgreSQL + Redis 服务。
-8. 创建 Alembic 初始配置。
-9. 创建 README。
-10. 运行基础测试。
+1. Phase 0 工程骨架已基本完成。
+2. Phase 1 PDF 上传入库已完成。
+3. Phase 2 基础解析未按 PyMuPDF 路线实现，实际已提前接入 MinerU 提交、轮询、下载和解压。
+4. Phase 3 Evidence Builder 已实现 MinerU `content_list` 到 `evidence_units` 的转换。
+5. Phase 4 已实现最小闭环：fake/DashScope embedding provider、按 paper 构建 embedding API、写入 `evidence_embeddings`。
 
-完成 Phase 0 后进入 Phase 1：
+下一步：
 
-1. 实现 PDF 上传。
-2. 保存 PDF。
-3. 创建 paper/task 记录。
-4. 查询任务状态。
+1. 用真实论文跑通 MinerU -> evidence build -> DashScope embedding build。
+2. 调用 `/evidence/search` 验证自然语言检索。
+3. 手动执行 pgvector 最近邻 SQL，确认向量数据可查。
+4. 进入 Phase 6：实现 `/evidence/context_pack`，所有摘要和证据分类都通过 `ModelGateway`。
 
 ## 20. 最终交付形态
 
@@ -1205,4 +1236,3 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 高质量成功：
 
 系统能跨多篇论文发现 limitation、future_work 和 research_gap，并为科学假设生成提供可验证 evidence_pack。
-

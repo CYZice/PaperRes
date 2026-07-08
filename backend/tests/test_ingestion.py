@@ -46,6 +46,20 @@ def test_ingest_uploaded_pdf_saves_file_and_records(tmp_path) -> None:
     assert db.objects[1].task_id == response.task_id
 
 
+def test_ingest_accepts_octet_stream_pdf_upload(tmp_path) -> None:
+    db = FakeSession()
+    file = SimpleNamespace(
+        filename="sample.pdf",
+        content_type="application/octet-stream",
+        file=BytesIO(b"%PDF-1.4\n"),
+    )
+
+    response = IngestionService(db, str(tmp_path)).ingest_uploaded_pdf(file)
+
+    assert response.status == "saved"
+    assert db.committed is True
+
+
 def test_ingest_rejects_non_pdf(tmp_path) -> None:
     db = FakeSession()
     file = SimpleNamespace(filename="sample.txt", content_type="text/plain", file=BytesIO(b"text"))
@@ -86,4 +100,3 @@ def test_ingest_endpoint(tmp_path, monkeypatch) -> None:
     assert data["task_id"].startswith("task_")
     assert data["status"] == "saved"
     assert (tmp_path / "pdfs" / f"{data['paper_id']}.pdf").exists()
-

@@ -1,3 +1,74 @@
-class RetrievalService:
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_unit import EvidenceUnit
+from app.schemas.evidence import EvidenceSearchItem, EvidenceSearchRequest, EvidenceSearchResponse
+from app.services.embedding_index_service import VECTOR_DIMENSION
+from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+
+
+class RetrievalError(Exception):
     pass
 
+
+class RetrievalService:
+    def __init__(
+        self,
+        db: Session,
+        settings: Settings,
+        model_gateway: ModelGateway | None = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.model_gateway = model_gateway or get_model_gateway(settings)
+
+    def search(self, request: EvidenceSearchRequest) -> EvidenceSearchResponse:
+        query = request.query.strip()
+        if not query:
+            raise RetrievalError("Query must not be empty.")
+
+        try:
+            embeddings = self.model_gateway.embed_texts([query])
+            if len(embeddings) != 1:
+                raise RetrievalError("Query embedding response must contain exactly one vector.")
+            query_embedding = embeddings[0]
+            if len(query_embedding) != VECTOR_DIMENSION:
+                raise RetrievalError(
+                    f"Query embedding has dimension {len(query_embedding)}, "
+                    f"expected {VECTOR_DIMENSION}."
+                )
+
+            distance = EvidenceEmbedding.embedding.l2_distance(query_embedding).label("distance")
+            rows = self.db.execute(
+                select(EvidenceUnit, distance)
+                .join(EvidenceEmbedding, EvidenceEmbedding.evidence_id == EvidenceUnit.evidence_id)
+                .where(EvidenceEmbedding.embedding_model == self.settings.embedding_model)
+                .order_by(distance)
+                .limit(request.top_k)
+            ).all()
+        except Exception as exc:
+            if isinstance(exc, (RetrievalError, ModelGatewayError)):
+                raise
+            raise RetrievalError(str(exc)) from exc
+
+        return EvidenceSearchResponse(
+            query=query,
+            embedding_model=self.settings.embedding_model,
+            evidence=[self._item(evidence, distance_value) for evidence, distance_value in rows],
+        )
+
+    def _item(self, evidence: EvidenceUnit, distance: float) -> EvidenceSearchItem:
+        score = 1.0 / (1.0 + max(0.0, float(distance)))
+        return EvidenceSearchItem(
+            evidence_id=evidence.evidence_id,
+            paper_id=evidence.paper_id,
+            page=evidence.page,
+            section=evidence.section,
+            modality=evidence.modality,
+            block_type=evidence.block_type,
+            content=evidence.content,
+            text_proxy=evidence.text_proxy,
+            score=score,
+        )

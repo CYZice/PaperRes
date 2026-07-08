@@ -1,0 +1,124 @@
+import pytest
+
+from app.core.config import Settings
+from app.services.model_gateway import (
+    DashScopeModelGateway,
+    FakeModelGateway,
+    ModelGatewayConfigError,
+    get_model_gateway,
+)
+
+
+def make_settings(**values) -> Settings:
+    return Settings(_env_file=None, **values)
+
+
+def test_fake_embedding_count_and_dimension() -> None:
+    settings = make_settings(embedding_dimension=8)
+    gateway = FakeModelGateway(settings)
+
+    embeddings = gateway.embed_texts(["alpha", "beta"])
+
+    assert len(embeddings) == 2
+    assert all(len(item) == 8 for item in embeddings)
+
+
+def test_fake_embedding_is_stable() -> None:
+    settings = make_settings(embedding_dimension=8)
+    gateway = FakeModelGateway(settings)
+
+    assert gateway.embed_texts(["alpha"]) == gateway.embed_texts(["alpha"])
+
+
+def test_fake_rerank_returns_valid_top_k() -> None:
+    gateway = FakeModelGateway(make_settings())
+
+    results = gateway.rerank("graph neural", ["graph model", "plain text", "neural graph"], 2)
+
+    assert len(results) == 2
+    assert [item.index for item in results] == [2, 0]
+    assert all(0 <= item.index < 3 for item in results)
+    assert all(0.0 <= item.score <= 1.0 for item in results)
+
+
+def test_fake_completion_and_image_description_are_stable() -> None:
+    gateway = FakeModelGateway(make_settings())
+
+    assert gateway.complete_text("system", "hello") == "fake completion: hello"
+    assert gateway.complete_json("system", "hello") == {
+        "provider": "fake",
+        "system": "system",
+        "user": "hello",
+    }
+    assert gateway.describe_image("figures/chart.png", "accuracy curve") == (
+        "fake image description for chart.png: accuracy curve"
+    )
+
+
+def test_get_model_gateway_rejects_unimplemented_provider() -> None:
+    with pytest.raises(NotImplementedError, match="not implemented yet"):
+        get_model_gateway(make_settings(model_provider="unknown"))
+
+
+def test_get_model_gateway_supports_dashscope() -> None:
+    gateway = get_model_gateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1",
+        )
+    )
+
+    assert isinstance(gateway, DashScopeModelGateway)
+
+
+def test_dashscope_embedding_request_shape() -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return {
+                "data": [
+                    {"index": 1, "embedding": [0.2] * 1024},
+                    {"index": 0, "embedding": [0.1] * 1024},
+                ]
+            }
+
+    class Http:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def post(self, url, headers, json, timeout):
+            self.calls.append((url, headers, json, timeout))
+            return Response()
+
+    http = Http()
+    gateway = DashScopeModelGateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1/",
+            embedding_model="text-embedding-v4",
+            embedding_dimension=1024,
+        ),
+        http_client=http,
+    )
+
+    embeddings = gateway.embed_texts(["alpha", "beta"])
+
+    assert embeddings == [[0.1] * 1024, [0.2] * 1024]
+    assert http.calls[0][0] == "https://example.test/v1/embeddings"
+    assert http.calls[0][1]["Authorization"] == "Bearer key"
+    assert http.calls[0][2] == {
+        "model": "text-embedding-v4",
+        "input": ["alpha", "beta"],
+        "dimensions": 1024,
+    }
+
+
+def test_dashscope_embedding_requires_config() -> None:
+    gateway = DashScopeModelGateway(make_settings(model_provider="dashscope"))
+
+    with pytest.raises(ModelGatewayConfigError, match="MODEL_API_KEY"):
+        gateway.embed_texts(["alpha"])

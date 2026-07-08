@@ -63,14 +63,19 @@ class EvidenceBuilderService:
         return parsed_dir
 
     def _content_file(self, parsed_dir: Path) -> Path:
-        for name in ("content_list_v2.json", "content_list.json"):
-            matches = sorted(parsed_dir.rglob(name))
+        for pattern in (
+            "content_list_v2.json",
+            "*_content_list_v2.json",
+            "content_list.json",
+            "*_content_list.json",
+        ):
+            matches = sorted(parsed_dir.rglob(pattern))
             if matches:
                 return matches[0]
         raise EvidenceBuildError(f"No MinerU content list found under: {parsed_dir}")
 
     def _build_units(self, paper_id: str, data: Any, filename: str) -> list[EvidenceUnit]:
-        if filename == "content_list_v2.json":
+        if filename.endswith("content_list_v2.json"):
             blocks = self._iter_v2(data)
         else:
             blocks = self._iter_v1(data)

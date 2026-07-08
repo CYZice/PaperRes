@@ -193,7 +193,7 @@ def test_parse_endpoint_requires_token(tmp_path, monkeypatch) -> None:
     paper = Paper(paper_id="paper_1", pdf_path=str(pdf_path), paper_metadata={})
     db = FakeSession(paper=paper, task=IngestionTask(task_id="task_1", paper_id="paper_1"))
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path))
-    monkeypatch.delenv("MINERU_API_TOKEN", raising=False)
+    monkeypatch.setenv("MINERU_API_TOKEN", "")
     get_settings.cache_clear()
 
     def override_db():
@@ -223,4 +223,3 @@ def test_parse_endpoint_unknown_paper_returns_404() -> None:
         app.dependency_overrides.clear()
 
     assert response.status_code == 404
-

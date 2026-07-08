@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     mineru_enable_table: bool = True
     mineru_enable_formula: bool = True
     mineru_is_ocr: bool = False
+    model_provider: str = "fake"
+    embedding_model: str = "fake-embedding-1024"
+    embedding_dimension: int = 1024
+    llm_model: str = "fake-llm"
+    rerank_model: str = "fake-reranker"
+    vision_model: str = "fake-vision"
+    model_api_key: str | None = None
+    model_base_url: str | None = None
 
 
 @lru_cache

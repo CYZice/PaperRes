@@ -7,8 +7,16 @@ class EvidenceBuildResponse(BaseModel):
     source_file: str
 
 
+class EvidenceEmbeddingBuildResponse(BaseModel):
+    paper_id: str
+    embedding_model: str
+    embedding_dimension: int
+    embedded_count: int
+    skipped_count: int
+
+
 class EvidenceSearchRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1)
     top_k: int = Field(default=10, ge=1, le=50)
 
 
@@ -18,8 +26,16 @@ class EvidenceSearchItem(BaseModel):
     page: int | None
     section: str | None
     modality: str
+    block_type: str | None
     content: str
+    text_proxy: str
     score: float
+
+
+class EvidenceSearchResponse(BaseModel):
+    query: str
+    embedding_model: str
+    evidence: list[EvidenceSearchItem]
 
 
 class EvidenceUnitResponse(BaseModel):

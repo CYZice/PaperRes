@@ -18,10 +18,17 @@ class IngestionService:
     def ingest_uploaded_pdf(
         self, file: UploadFile, title: str | None = None
     ) -> PaperIngestResponse:
-        if file.content_type not in {"application/pdf", "application/x-pdf"}:
-            raise ValueError("Only PDF uploads are supported.")
         if not file.filename or not file.filename.lower().endswith(".pdf"):
-            raise ValueError("Uploaded file must have a .pdf filename.")
+            raise ValueError("Uploaded PDF file must have a .pdf filename.")
+        allowed_content_types = {
+            None,
+            "",
+            "application/pdf",
+            "application/x-pdf",
+            "application/octet-stream",
+        }
+        if file.content_type not in allowed_content_types:
+            raise ValueError("Only PDF uploads are supported.")
 
         paper_id = new_id("paper")
         task_id = new_id("task")

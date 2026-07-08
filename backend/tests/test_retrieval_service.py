@@ -1,0 +1,138 @@
+from fastapi.testclient import TestClient
+
+from app.api.routes import evidence as evidence_routes
+from app.core.config import Settings
+from app.db.session import get_db
+from app.main import app
+from app.models.evidence_unit import EvidenceUnit
+from app.schemas.evidence import EvidenceSearchRequest
+from app.services.model_gateway import FakeModelGateway
+from app.services.retrieval_service import RetrievalError, RetrievalService
+
+
+def make_settings(**values) -> Settings:
+    return Settings(_env_file=None, **values)
+
+
+class FakeResult:
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+    def all(self):
+        return self.rows
+
+
+class FakeSession:
+    def __init__(self, rows=None) -> None:
+        self.rows = rows or []
+        self.statements = []
+
+    def execute(self, statement):
+        self.statements.append(statement)
+        return FakeResult(self.rows)
+
+
+class BadDimensionGateway(FakeModelGateway):
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return [[0.1, 0.2]]
+
+
+def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
+    return EvidenceUnit(
+        evidence_id=evidence_id,
+        paper_id="paper_1",
+        page=1,
+        section="Methods",
+        modality="text",
+        block_type="paragraph",
+        content=content,
+        text_proxy=content,
+    )
+
+
+def test_search_returns_evidence_with_score() -> None:
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0), (make_evidence("e2", "beta"), 1.0)])
+
+    response = RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="alpha", top_k=2)
+    )
+
+    assert response.query == "alpha"
+    assert response.embedding_model == "fake-embedding-1024"
+    assert [item.evidence_id for item in response.evidence] == ["e1", "e2"]
+    assert response.evidence[0].score == 1.0
+    assert response.evidence[1].score == 0.5
+    assert "fake-embedding-1024" in db.statements[0].compile().params.values()
+
+
+def test_search_returns_empty_list_when_no_embeddings() -> None:
+    response = RetrievalService(FakeSession(), make_settings()).search(
+        EvidenceSearchRequest(query="alpha", top_k=2)
+    )
+
+    assert response.evidence == []
+
+
+def test_search_rejects_blank_query() -> None:
+    try:
+        RetrievalService(FakeSession(), make_settings()).search(
+            EvidenceSearchRequest(query=" ", top_k=2)
+        )
+    except RetrievalError as exc:
+        assert "Query must not be empty" in str(exc)
+    else:
+        raise AssertionError("Expected blank query to fail.")
+
+
+def test_search_rejects_wrong_query_embedding_dimension() -> None:
+    service = RetrievalService(
+        FakeSession(),
+        make_settings(),
+        model_gateway=BadDimensionGateway(make_settings()),
+    )
+
+    try:
+        service.search(EvidenceSearchRequest(query="alpha", top_k=2))
+    except RetrievalError as exc:
+        assert "expected 1024" in str(exc)
+    else:
+        raise AssertionError("Expected wrong embedding dimension to fail.")
+
+
+def test_search_endpoint_returns_response(monkeypatch) -> None:
+    db = FakeSession(rows=[(make_evidence("e1", "alpha"), 0.0)])
+    monkeypatch.setattr(evidence_routes, "get_settings", make_settings)
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        response = TestClient(app).post(
+            "/evidence/search", json={"query": "alpha", "top_k": 1}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["query"] == "alpha"
+    assert body["embedding_model"] == "fake-embedding-1024"
+    assert body["evidence"][0]["evidence_id"] == "e1"
+
+
+def test_search_endpoint_rejects_empty_query() -> None:
+    response = TestClient(app).post("/evidence/search", json={"query": "", "top_k": 1})
+
+    assert response.status_code == 422
+
+
+def test_search_endpoint_maps_model_config_error(monkeypatch) -> None:
+    def fake_settings():
+        return make_settings(model_provider="dashscope")
+
+    monkeypatch.setattr(evidence_routes, "get_settings", fake_settings)
+
+    response = TestClient(app).post("/evidence/search", json={"query": "alpha", "top_k": 1})
+
+    assert response.status_code == 503

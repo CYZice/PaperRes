@@ -9,11 +9,17 @@ from app.db.session import get_db
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.schemas.common import NotImplementedResponse
-from app.schemas.evidence import EvidenceBuildResponse, PaperEvidenceListResponse
+from app.schemas.evidence import (
+    EvidenceBuildResponse,
+    EvidenceEmbeddingBuildResponse,
+    PaperEvidenceListResponse,
+)
 from app.schemas.papers import PaperDetailResponse, PaperIngestResponse, PaperParseResponse
+from app.services.embedding_index_service import EmbeddingIndexError, EmbeddingIndexService
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
 from app.services.ingestion_service import IngestionService
 from app.services.mineru_service import MinerUConfigError, MinerURequestError, MinerUService
+from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequestError
 
 router = APIRouter(prefix="/papers", tags=["papers"])
 
@@ -91,6 +97,26 @@ def build_paper_evidence(
     try:
         return EvidenceBuilderService(db, get_settings()).build_for_paper(paper)
     except EvidenceBuildError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/{paper_id}/embeddings/build", response_model=EvidenceEmbeddingBuildResponse)
+def build_paper_embeddings(
+    paper_id: str, db: Annotated[Session, Depends(get_db)]
+) -> EvidenceEmbeddingBuildResponse:
+    paper = db.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
+
+    try:
+        return EmbeddingIndexService(db, get_settings()).build_for_paper(paper)
+    except ModelGatewayConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except ModelGatewayRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    except EmbeddingIndexError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 

@@ -115,6 +115,21 @@ def test_build_from_content_list_v2(tmp_path) -> None:
     assert task.status == "evidence_built"
 
 
+def test_build_from_prefixed_content_list_v2(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "uuid_content_list_v2.json",
+        [[{"type": "paragraph", "content": {"paragraph_content": ["Body"]}}]],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    response = EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    assert response.evidence_count == 1
+    assert db.evidence[0].text_proxy == "Body"
+
+
 def test_build_from_content_list_v1(tmp_path) -> None:
     parsed_dir = tmp_path / "parsed" / "paper_1"
     write_json(

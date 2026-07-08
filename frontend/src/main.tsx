@@ -11,6 +11,8 @@ const DEFAULT_API_AUTH_TOKEN = import.meta.env.VITE_API_AUTH_TOKEN || "";
 
 type ContextItem = {
   evidence_id: string;
+  representation_id: string;
+  repr_type: string;
   citation_key: string;
   paper_id: string;
   paper_title: string | null;
@@ -38,6 +40,31 @@ type Citation = {
   quote: string;
 };
 
+type EvidenceDetail = {
+  evidence_id: string;
+  paper_id: string;
+  page: number | null;
+  modality: string;
+  block_type: string | null;
+  content: string;
+  active_representation: EvidenceRepresentation | null;
+  representations: EvidenceRepresentation[];
+  asset_path: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
+type EvidenceRepresentation = {
+  representation_id: string;
+  evidence_id: string;
+  repr_type: string;
+  text: string;
+  status: string;
+  is_active: boolean;
+  indexable: boolean;
+  error_message: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
 function csv(value: string): string[] | undefined {
   const items = value
     .split(",")
@@ -57,6 +84,7 @@ function App() {
   const [evidenceId, setEvidenceId] = useState("");
   const [items, setItems] = useState<ContextItem[]>([]);
   const [citation, setCitation] = useState<Citation | null>(null);
+  const [selectedEvidence, setSelectedEvidence] = useState<EvidenceDetail | null>(null);
   const [status, setStatus] = useState("Ready");
 
   async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -104,8 +132,13 @@ function App() {
     }
     setStatus("Resolving citation");
     try {
-      const data = await requestJson<Citation>(`/citations/${encodeURIComponent(id.trim())}`);
+      const safeId = encodeURIComponent(id.trim());
+      const [data, detail] = await Promise.all([
+        requestJson<Citation>(`/citations/${safeId}`),
+        requestJson<EvidenceDetail>(`/evidence/${safeId}`),
+      ]);
       setCitation(data);
+      setSelectedEvidence(detail);
       setEvidenceId(data.evidence_id);
       setStatus(data.bbox_normalized ? "Citation resolved with highlight" : "Citation resolved");
     } catch (error) {
@@ -180,6 +213,7 @@ function App() {
       <section className="workspace">
         <EvidenceList items={items} onPick={resolveCitation} />
         <PdfPane apiBase={apiBase} apiToken={apiToken} citation={citation} />
+        <EvidenceInsight evidence={selectedEvidence} />
       </section>
     </main>
   );
@@ -214,6 +248,131 @@ function EvidenceList({
       ))}
     </aside>
   );
+}
+
+function EvidenceInsight({ evidence }: { evidence: EvidenceDetail | null }) {
+  if (!evidence) {
+    return (
+      <aside className="insight-pane">
+        <h2>Block Insight</h2>
+        <p className="muted">Select a figure evidence item to inspect its enhancement.</p>
+      </aside>
+    );
+  }
+
+  const active = preferredRepresentation(evidence);
+  const enrichment = active?.metadata || {};
+  const status = active?.status || "pending";
+  const isFigure = evidence.modality === "figure";
+
+  return (
+    <aside className="insight-pane">
+      <div className="pdf-meta">
+        <h2>{isFigure ? "Figure Insight" : "Block Insight"}</h2>
+        <span className={`badge ${status}`}>{status}</span>
+      </div>
+      <p className="muted">{evidence.evidence_id}</p>
+      {!isFigure ? (
+        <p>{active?.text || evidence.content}</p>
+      ) : (
+        <FigureInsight evidence={evidence} representation={active} enrichment={enrichment} />
+      )}
+    </aside>
+  );
+}
+
+function FigureInsight({
+  evidence,
+  representation,
+  enrichment,
+}: {
+  evidence: EvidenceDetail;
+  representation: EvidenceRepresentation | null;
+  enrichment: Record<string, unknown>;
+}) {
+  const summary =
+    textValue(enrichment.summary_zh) ||
+    representation?.text ||
+    evidence.content;
+  const observations = listValue(enrichment.key_observations);
+  const axisInfo = objectValue(enrichment.axis_info);
+  const error = representation?.error_message || "";
+
+  return (
+    <div className="insight-content">
+      {textValue(enrichment.figure_type) ? (
+        <p>
+          <strong>Type</strong>
+          <br />
+          {textValue(enrichment.figure_type)}
+        </p>
+      ) : null}
+      <p>
+        <strong>Summary</strong>
+        <br />
+        {summary}
+      </p>
+      {observations.length ? (
+        <div>
+          <strong>Observations</strong>
+          <ul>
+            {observations.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {Object.keys(axisInfo).length ? (
+        <p>
+          <strong>Axis</strong>
+          <br />
+          {JSON.stringify(axisInfo)}
+        </p>
+      ) : null}
+      {textValue(enrichment.related_claim) ? (
+        <p>
+          <strong>Related Claim</strong>
+          <br />
+          {textValue(enrichment.related_claim)}
+        </p>
+      ) : null}
+      {textValue(enrichment.limitations) ? (
+        <p>
+          <strong>Limitations</strong>
+          <br />
+          {textValue(enrichment.limitations)}
+        </p>
+      ) : null}
+      {error ? <p className="error">{error}</p> : null}
+    </div>
+  );
+}
+
+function preferredRepresentation(evidence: EvidenceDetail): EvidenceRepresentation | null {
+  return (
+    evidence.representations.find(
+      (item) => item.repr_type === "figure_vision" && item.status === "success",
+    ) ||
+    evidence.active_representation ||
+    evidence.representations.find((item) => item.status === "success") ||
+    null
+  );
+}
+
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function textValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function listValue(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : [];
 }
 
 function PdfPane({

@@ -116,12 +116,13 @@ button:hover {
 .workspace {
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(320px, 420px) 1fr;
+  grid-template-columns: minmax(300px, 380px) minmax(420px, 1fr) minmax(260px, 340px);
   gap: 16px;
 }
 
 .evidence-list,
-.pdf-pane {
+.pdf-pane,
+.insight-pane {
   min-height: 0;
   overflow: auto;
   border-top: 1px solid #d8d4ca;
@@ -202,6 +203,47 @@ canvas {
   border: 2px solid #e14c2a;
   background: rgba(225, 76, 42, 0.18);
   pointer-events: none;
+}
+
+.insight-pane {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.badge {
+  border: 1px solid #cfc8ba;
+  border-radius: 6px;
+  color: #4f473b;
+  font-size: 12px;
+  padding: 4px 7px;
+}
+
+.badge.success {
+  background: #dbeee7;
+  border-color: #b9d8ce;
+}
+
+.badge.failed {
+  background: #fae2dc;
+  border-color: #e8b7aa;
+}
+
+.badge.running,
+.badge.pending {
+  background: #fff4cf;
+  border-color: #e8d48d;
+}
+
+.insight-content {
+  display: grid;
+  gap: 12px;
+  line-height: 1.45;
+}
+
+.insight-content ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
 }
 
 @media (max-width: 900px) {

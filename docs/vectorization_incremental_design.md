@@ -474,11 +474,10 @@ ensure embeddings for this paper
   "embedding_model": "text-embedding-v4",
   "embedding_dimension": 1024,
   "embedded_count": 12,
-  "skipped_fresh_count": 230,
-  "stale_text_count": 3,
-  "stale_model_count": 0,
-  "missing_count": 9,
-  "failed_count": 0
+  "skipped_count": 230,
+  "skipped_unchanged_count": 228,
+  "skipped_not_indexable_count": 2,
+  "deleted_stale_count": 3
 }
 ```
 
@@ -639,13 +638,17 @@ EmbeddingProfile
 
 目标：先让系统停止无意义全量 embedding。
 
-设计动作：
+当前实现状态：已完成。
+
+已落地动作：
 
 1. `build_for_paper` 内部改为 ensure 语义。
 2. 对每个 representation 查询已有 embedding。
-3. 如果 `embedding_model` 和 `text_hash` 一致，则跳过。
-4. 返回 skipped count。
-5. 保留 `force/rebuild` 入口用于手动全量重建。
+3. 如果 `embedding_model`、`embedding_dim`、`status=success` 和 `text_hash` 一致，则跳过。
+4. 返回 `embedded_count`、`skipped_count`、`skipped_unchanged_count`、`skipped_not_indexable_count`、`deleted_stale_count`。
+5. 保留 `force_rebuild` 入口用于手动全量重建。
+6. `build_for_representation_ids` 使用同一 ensure 逻辑，支持 enrichment 后只处理变化项。
+7. RetrievalService 只读取 fresh active/indexable embedding。
 
 这一步不要求重做 evidence sync，但可以立刻降低 API 成本。
 
@@ -756,7 +759,7 @@ create enriched candidate representation
 
 完成设计改造后，应满足以下验收条件：
 
-1. 对同一篇论文连续调用两次 embedding ensure，第二次 `embedded_count = 0`，大部分进入 `skipped_fresh_count`。
+1. 对同一篇论文连续调用两次 embedding ensure，第二次 `embedded_count = 0`，大部分进入 `skipped_unchanged_count`。
 2. 修改 evidence 的 metadata / bbox / section 后，不触发 re-embedding。
 3. 修改 representation text 后，只重算对应 representation。
 4. 新增一个 block 后，只为新增 block 生成 embedding。
@@ -765,3 +768,10 @@ create enriched candidate representation
 7. 切换 embedding model 后，可以逐步补新模型 embedding，而不是破坏旧索引。
 8. 每次 embedding job 都能解释每个 representation 的处理原因。
 
+P0 已验证：
+
+- 连续 ensure 的第二次 `embedded_count = 0` 且进入 `skipped_unchanged_count`。
+- 修改 representation `text_hash` 后只重建对应 embedding。
+- inactive / non-indexable / failed / empty text representation 会清理当前模型旧 embedding。
+- multimodal enrichment 可复用已有 fresh candidate，并保持失败时旧 active representation 可用。
+- 本地验证：`ruff check .` 通过，`pytest` 为 `144 passed, 1 skipped`。真实 PostgreSQL/pgvector 集成测试依赖 `TEST_DATABASE_URL`。

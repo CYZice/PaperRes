@@ -260,7 +260,11 @@ funding_query
 
 ### POST /papers/{paper_id}/embeddings/build
 
-为某篇论文的 evidence_units 构建 1024 维 embedding。该接口会先删除同一 `embedding_model` 下旧 embedding，再重新写入，适合重复调试。
+为某篇论文的 active、indexable representations 确保 1024 维 embedding 已是最新。默认是 ensure 语义：`embedding_model`、`embedding_dim`、`status` 和 `text_hash` 未变化的 embedding 会跳过；缺失、失败、维度不匹配或 `text_hash` 变化的 embedding 会删除后重建；inactive / non-indexable / failed / empty text representation 的当前模型旧 embedding 会被清理。
+
+查询参数：
+
+- `force_rebuild`: 默认 `false`。为 `true` 时忽略 fresh 状态，显式重建该 paper 下所有可向量化 representation。
 
 返回：
 
@@ -269,8 +273,11 @@ funding_query
   "paper_id": "paper_xxxxxxxxxxxxxxxx",
   "embedding_model": "fake-embedding-1024",
   "embedding_dimension": 1024,
-  "embedded_count": 42,
-  "skipped_count": 0
+  "embedded_count": 12,
+  "skipped_count": 30,
+  "skipped_unchanged_count": 28,
+  "skipped_not_indexable_count": 2,
+  "deleted_stale_count": 3
 }
 ```
 
@@ -703,5 +710,5 @@ Sciverse-style offset content 预留接口。当前使用 evidence block 拼接�
 
 ```text
 ruff check .        passed
-pytest              121 passed, 1 skipped
+pytest              144 passed, 1 skipped
 ```

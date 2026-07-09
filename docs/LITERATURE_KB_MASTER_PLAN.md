@@ -1066,8 +1066,9 @@ agentic-search
 - 当前 `/api/v1/papers/{paper_id}/content` 使用 evidence block 拼接近似全文 offset，后续可替换为 `PaperContentSpan`。
 - Citation Grounding 当前为规则版：拆 claim、检索、读取 content、按 `score_threshold` 标注 verdict；LLM/NLI 验证后续接入。
 - Phase 9.5.2-9.5.4 已落地：Agent search 支持 evidence-level 去重、paper diversity、back matter 过滤和 warnings；Agent content 支持 before/after 实际窗口、source quote 和临时 asset refs；Evidence Pack 已升级为 `evidence_pack.v2`。
+- Phase 9.7 P0 已落地：paper 级 embedding build 默认改为 ensure 语义，按 `embedding_model + embedding_dim + status + text_hash` 跳过 fresh embedding；支持 `force_rebuild`；会清理 stale / non-vectorizable 当前模型 embedding；检索层只读取 fresh active embedding。
 - Context Pack 的模型 JSON 输出已强化：提示词要求顶层 `items` 并提供 EXAMPLE INPUT / EXAMPLE JSON OUTPUT；网关保留 `response_format={"type":"json_object"}`，后端兼容顶层 array、`evidence`、`results` 并用 Pydantic 校验。
-- 已新增和扩展 `test_agent_api.py`、`test_agent_reserved_routes.py`、`test_context_pack_service.py`、`test_model_gateway.py`；后端全量测试通过：`133 passed, 1 skipped`。
+- 已新增和扩展 `test_agent_api.py`、`test_agent_reserved_routes.py`、`test_context_pack_service.py`、`test_model_gateway.py`、`test_embedding_index_service.py`、`test_retrieval_service.py`、`test_enrichment_service.py`；后端全量测试通过：`144 passed, 1 skipped`。
 
 详细路线见 [`sciverse_inspired_agent_api_plan.md`](sciverse_inspired_agent_api_plan.md)。
 
@@ -1143,18 +1144,19 @@ agentic-search
 ```text
 EvidenceRepresentation 已有 text_hash。
 EvidenceEmbedding 已记录 representation_id、embedding_model、text_hash。
-EmbeddingIndexService 支持按 paper 重建和按 representation_ids 重建。
-当前 replace=True 会删除目标 representation 当前模型 embedding 后重建。
+EmbeddingIndexService 支持按 paper ensure 和按 representation_ids ensure。
+默认跳过 fresh embedding；force_rebuild=true 时显式重建目标 scope。
 ```
 
-任务：
+当前实现：
 
-1. `build_for_paper` 默认跳过 `embedding_model + representation_id + text_hash` 未变化的 embedding。
-2. 提供 `force_rebuild` 参数，显式全量重建。
-3. 清理 inactive/indexable=false 或 text_hash 已变化的 stale embedding。
-4. 返回 `embedded_count`、`skipped_unchanged_count`、`skipped_not_indexable_count`、`deleted_stale_count`。
-5. `representation_ids` 增量入口用于 enrichment 后只重建变化项。
-6. 为真实 PostgreSQL/pgvector 增加集成验证。
+1. `build_for_paper` 默认跳过 `embedding_model + embedding_dim + status + representation.text_hash` 未变化的 embedding。
+2. `/papers/{paper_id}/embeddings/build?force_rebuild=true` 支持显式重建目标 paper 的可向量化 representation。
+3. stale / failed / wrong_dim embedding 会删除后重建；inactive / indexable=false / failed / empty text representation 会清理当前模型旧 embedding。
+4. 返回 `embedded_count`、`skipped_count`、`skipped_unchanged_count`、`skipped_not_indexable_count`、`deleted_stale_count`。
+5. `representation_ids` 增量入口用于 enrichment 后只重建变化项，已有 fresh candidate 可直接 promotion。
+6. RetrievalService 只读取 `status=success`、维度匹配且 `embedding.text_hash == representation.text_hash` 的 active/indexable representation。
+7. PostgreSQL/pgvector 集成测试已补充连续 ensure 和 text_hash 变化重建场景；本地未设置 `TEST_DATABASE_URL` 时仍跳过真实数据库验证。
 
 ### Phase 9.6：导入解析与 P2-L1/L2 Structure Fusion
 
@@ -1519,20 +1521,18 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 12. Phase 9.5.1 已完成 Agent API Contract Freeze：稳定入口迁移到 `/api/v1/agent/*` 和 `/api/v1/papers/*`，旧 `/agent/*` 不再注册为稳定入口。
 13. Agent-facing 响应已包含 `schema_version`、`request_id`、`warnings`；业务错误已统一为 `error.code/message/details/request_id`。
 14. Evidence Pack 主字段已改为 `items`，Citation Grounding 主字段已改为 `claims`。
+15. Phase 9.5.2-9.5.4 已完成 Agent Search / Content / Evidence Pack v2 hardening。
+16. Phase 9.7 P0 已完成 embedding ensure、fresh skip、stale 清理、`force_rebuild` 和检索 fresh 过滤。
 
 下一步：
 
-1. Phase 9.5.2：Agent Evidence Search Hardening，重点是默认阈值、真实 diversify_by_paper、warnings 和多论文测试。
-2. Phase 9.5.3：Agent Content Hardening，重点是 before/after 窗口、quote 原文校验、asset_refs、section_path。
-3. Phase 9.5.4：Evidence Pack v2，重点是 quote/content 核验、coverage 语义、多证据支持一个 claim。
-4. Phase 9.7：向量化增量更新，重点是 text_hash skip、stale embedding 清理、representation_ids 增量入口，先降低后续解析和多模态迭代的重算成本。
-5. Phase 9.6：导入解析增强，重点是 parsed artifact registry、parse quality、pdf_sha256、P2-L1/L2 结构融合。
-6. Phase 9.5.6：Resource API 实体化，重点是 asset registry、安全下载、MIME 校验、page image 和 figure/table/formula 资源。
-7. Phase 9.5.5：Citation Grounding v2，在 Search、Content、Evidence Pack 和结构过滤更稳后再做逐 claim 引用增强。
-8. Phase 10：Hybrid Search + Rerank，重点是 FTS/BM25、score fusion、rerank、section/modality boost、query intent 扩展。
-9. Phase 10.5：Evidence Evaluation，建立小型评测集，跟踪污染率、Recall/MRR、EvidencePack quote hit rate。
-10. Phase 11：Resource + Multimodal Evidence，让 figure/table/formula 成为一等 evidence。
-11. Phase 12：Scientific Semantic Layer，最后推进 research gap、limitation、hypothesis candidates 等高阶科研语义能力。
+1. Phase 9.6：导入解析增强，重点是 parsed artifact registry、parse quality、pdf_sha256、P2-L1/L2 结构融合。
+2. Phase 9.5.6：Resource API 实体化，重点是 asset registry、安全下载、MIME 校验、page image 和 figure/table/formula 资源。
+3. Phase 9.5.5：Citation Grounding v2，在 Search、Content、Evidence Pack 和结构过滤更稳后再做逐 claim 引用增强。
+4. Phase 10：Hybrid Search + Rerank，重点是 FTS/BM25、score fusion、rerank、section/modality boost、query intent 扩展。
+5. Phase 10.5：Evidence Evaluation，建立小型评测集，跟踪污染率、Recall/MRR、EvidencePack quote hit rate。
+6. Phase 11：Resource + Multimodal Evidence，让 figure/table/formula 成为一等 evidence。
+7. Phase 12：Scientific Semantic Layer，最后推进 research gap、limitation、hypothesis candidates 等高阶科研语义能力。
 
 ## 20. 最终交付形态
 

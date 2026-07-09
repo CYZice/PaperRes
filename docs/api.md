@@ -2,6 +2,17 @@
 
 ## 已实现
 
+当前已实现的是 Evidence API 底座，不是最终 Agent API。核心链路为：
+
+```text
+/evidence/search
+→ /evidence/{evidence_id}/context
+→ /evidence/context_pack
+→ /citations/{evidence_id}
+```
+
+下一阶段会参考 Sciverse 的 `agentic-search -> content -> evidence markdown/resource` 形态，在不破坏现有接口的前提下新增 `/agent/*` 薄封装。详见本文末尾“下一阶段：Sciverse-style Agent API 草案”。
+
 ## 鉴权
 
 默认不启用鉴权。设置 `API_AUTH_TOKEN` 后，除 `GET /health` 外所有接口都必须携带：
@@ -178,15 +189,46 @@ Authorization: Bearer <token>
 
 ### POST /evidence/search
 
-基于当前 `EMBEDDING_MODEL` 做 dense vector search。
+基于当前 `EMBEDDING_MODEL` 对 active、indexable representation 做 dense vector search。默认 `scope=scientific` 时会排除 references、author contributions、funding、metadata、supplementary 等非正文科学证据；显式传入对应 `scope` 时才检索这些范围。
 
 请求：
 
 ```json
 {
   "query": "What is the main limitation?",
-  "top_k": 5
+  "top_k": 5,
+  "scope": "scientific",
+  "intent": "auto",
+  "filters": {
+    "paper_ids": ["paper_xxx"],
+    "modality": ["text", "table", "figure", "formula"],
+    "section": ["results", "discussion"]
+  }
 }
+```
+
+`scope` 支持：
+
+```text
+scientific
+references
+author_contributions
+funding
+metadata
+supplementary
+all
+```
+
+`intent` 支持：
+
+```text
+auto
+general
+main_result
+method
+reference_query
+author_contribution_query
+funding_query
 ```
 
 返回：
@@ -204,8 +246,13 @@ Authorization: Bearer <token>
       "modality": "text",
       "block_type": "paragraph",
       "content": "...",
-      "text_proxy": "...",
-      "score": 0.86
+      "representation_id": "paper_xxx_p1_b1_weak",
+      "representation_text": "...",
+      "repr_type": "weak",
+      "score": 0.86,
+      "retrieval_policy": "default_include",
+      "retrieval_scope": "scientific",
+      "semantic_role": "main_body"
     }
   ]
 }
@@ -317,6 +364,41 @@ GROBID 未启用或 PDF 缺失返回 `503`；GROBID 请求失败返回 `502`。
 
 Context Pack 的 references 会优先使用 `citation_contexts -> paper_references` 能追溯到的结构化参考文献；没有匹配时降级使用 `papers` 基础元数据。
 
+### GET /evidence/{evidence_id}/context
+
+返回单条 evidence 的 block-level 上下文，主要给多模态增强和后续 Agent Content API 使用。
+
+返回：
+
+```json
+{
+  "evidence_id": "paper_xxx_p5_b128",
+  "paper_id": "paper_xxx",
+  "paper_title": "Paper Title",
+  "section": "results",
+  "label": "Figure 3",
+  "caption": "Figure 3 ...",
+  "before_blocks": [
+    {
+      "evidence_id": "paper_xxx_p5_b126",
+      "text": "...",
+      "distance": 2
+    }
+  ],
+  "after_blocks": [],
+  "reference_sentences": [
+    {
+      "evidence_id": "paper_xxx_p5_b120",
+      "sentence": "As shown in Fig. 3, ...",
+      "matched_label": "Figure 3"
+    }
+  ],
+  "spatial_neighbors": [],
+  "context_text": "Paper title: ...\nSection: results\n...",
+  "context_hash": "sha256..."
+}
+```
+
 ### GET /citations/{evidence_id}
 
 将 evidence 解析回 PDF 来源位置。
@@ -369,3 +451,85 @@ Context Pack 的 references 会优先使用 `citation_contexts -> paper_referenc
 以下接口已预留路由结构，业务逻辑将在后续阶段实现：
 
 - `POST /papers/batch_ingest`
+
+## 下一阶段：Sciverse-style Agent API 草案
+
+以下接口尚未实现，是下一阶段文档化目标。设计原则参考 Sciverse 公开文档中的 `agentic-search -> content -> evidence markdown/resource` 工作流：Search 只找证据锚点，Content 负责读上下文，Evidence Pack 负责给 Agent 组织可引用证据，Source/Resource 负责回源。
+
+### POST /agent/evidence/search
+
+Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`，但返回字段必须显式包含 source location。
+
+请求：
+
+```json
+{
+  "query": "What is the main result?",
+  "paper_ids": ["paper_xxx"],
+  "scope": "scientific",
+  "intent": "main_result",
+  "top_k": 10,
+  "filters": {
+    "section_types": ["abstract", "results", "discussion", "conclusion"],
+    "modalities": ["text", "figure", "table", "formula"]
+  }
+}
+```
+
+返回重点：
+
+```json
+{
+  "query": "What is the main result?",
+  "resolved_intent": "main_result",
+  "scope": "scientific",
+  "hits": [
+    {
+      "paper_id": "paper_xxx",
+      "paper_title": "Paper Title",
+      "evidence_id": "paper_xxx_p5_b128",
+      "representation_id": "paper_xxx_p5_b128_weak",
+      "chunk": "...",
+      "quote": "...",
+      "score": 0.87,
+      "section_type": "results",
+      "semantic_role": "main_body",
+      "retrieval_scope": "scientific",
+      "modality": "text",
+      "page": 5,
+      "bbox": [80, 120, 520, 300],
+      "source_location": {
+        "paper_id": "paper_xxx",
+        "evidence_id": "paper_xxx_p5_b128",
+        "page": 5,
+        "bbox": [80, 120, 520, 300]
+      },
+      "content_api": "/agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2"
+    }
+  ]
+}
+```
+
+### GET /agent/content
+
+根据 evidence anchor 读取上下文。短期可封装 `/evidence/{evidence_id}/context`。
+
+```http
+GET /agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2
+```
+
+### POST /agent/evidence_pack
+
+生成 Agent 可直接注入 prompt 的证据包。短期可封装 `/evidence/context_pack` 并补充 `evidence_markdown`、`source_location`、`context`。
+
+### GET /agent/source/{evidence_id}
+
+根据 evidence_id 回源 PDF、页码、bbox、quote、page image 和 asset。短期可封装 `/citations/{evidence_id}`。
+
+### GET /agent/resources/{asset_id}
+
+读取 figure/table/formula 等资源。短期可以先用 `asset_path` 和静态文件服务替代正式 `asset_id`。
+
+### POST /papers/meta_search
+
+论文级检索接口，只用于找论文，不用于回答论文内容。内容型问题必须继续走 `/agent/evidence/search` 和 `/agent/evidence_pack`。

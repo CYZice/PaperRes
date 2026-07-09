@@ -974,6 +974,83 @@ evidence_units 可以被语义检索。
 - papers 元数据更准确。
 - references 可格式化输出。
 
+GROBID P2：还没完全做完，但已经不再是 Sciverse-style Agent API 的前置阻塞。
+
+当前已经有 `DocumentIR`、GROBID section/callout 轻量融合、`section_path` metadata 传播、`retrieval_scope`、`retrieval_policy` 和 `semantic_role`。计划里的“page/bbox overlap → exact/substring → fuzzy text match”目前还没有完整实现，尤其没有做 MinerU block 与 GROBID TEI block 的系统性 bbox overlap 对齐。
+
+建议把 P2 拆成四级：
+
+```text
+P2-L0：rule-only section propagation
+    当前基本具备：section aliases、retrieval_policy、retrieval_scope、header/footer 排除。
+
+P2-L1：GROBID coarse fusion
+    当前已有雏形：TEI sections/callouts 传播到 MinerU block metadata。
+    下一步加强 body/back/listBibl 边界。
+
+P2-L2：text fuzzy alignment
+    用 exact / substring / fuzzy text match 对齐 GROBID paragraph/sentence 与 MinerU text block。
+
+P2-L3：bbox overlap alignment
+    用 page + bbox overlap 对齐 GROBID TEI block 与 MinerU block。
+```
+
+当前应优先做：
+
+```text
+P2-L1 + Sciverse-style Agent API
+```
+
+而不是等待完整 P2-L3。
+
+P3：仍然要做，但应该基于新 IR 做。
+
+Hybrid/rerank、figure-level/panel-level 检索、query intent 扩展仍有价值。它们的目标是提升召回和排序质量，不是修复 references/back matter 污染。References、Funding、Author contribution 等应先在结构过滤层被排除或按 scope 显式召回。
+
+### Phase 9.5：Sciverse-style Agent API
+
+目标：
+
+把当前 Evidence API 底座产品化为科研智能体可稳定调用的本地文献证据 API 层。
+
+参考 Sciverse 的核心模式：
+
+```text
+agentic-search
+→ content(doc_id, offset, limit)
+→ evidence markdown
+→ final answer with citations
+```
+
+本项目对应：
+
+```text
+/agent/evidence/search
+→ /agent/content
+→ /agent/evidence_pack
+→ /agent/source/{evidence_id}
+→ /agent/resources/{asset_id}
+```
+
+任务：
+
+1. 新增 `/agent/evidence/search`，薄封装现有 `/evidence/search`，但返回稳定的 `source_location`。
+2. 新增 `/agent/content`，薄封装现有 `/evidence/{evidence_id}/context`，返回 current、before/after blocks、reference_sentences、assets、context_text。
+3. 新增 `/agent/evidence_pack`，薄封装 `/evidence/context_pack`，补充 `evidence_markdown`、`source_location`、可压缩上下文。
+4. 新增 `/agent/source/{evidence_id}`，薄封装 `/citations/{evidence_id}`。
+5. 预留 `/agent/resources/{asset_id}`，对 figure/table/formula/PDF page image 资源做统一回源。
+6. 新增或预留 `/papers/meta_search`，把论文级检索和证据级检索分开。
+7. 编写 Agent 使用约束：回答科研问题前先 search，高分证据再 content，最终只基于 evidence_pack 回答，每个 claim 必须绑定 evidence_id。
+
+验收：
+
+- Agent 只调用 `/agent/*` 就能完成 `search -> content -> evidence_pack -> source resolve`。
+- 每个 search hit 至少包含 `paper_id`、`evidence_id`、`representation_id`、`page`、`bbox`、`score`、`retrieval_scope`。
+- 每个 evidence pack item 至少包含 `citation_key`、`quote`、`usable_summary`、`support_type`、`source_location`。
+- 引用点击可回到 PDF page/bbox 或 asset。
+
+详细路线见 [`sciverse_inspired_agent_api_plan.md`](sciverse_inspired_agent_api_plan.md)。
+
 ### Phase 10：混合检索与 Rerank
 
 目标：
@@ -1085,7 +1162,7 @@ evidence_units 可以被语义检索。
 ### 16.1 数据质量
 
 - 每个 evidence_unit 必须有 paper_id。
-- 文本类 evidence_unit 必须有 content 和 text_proxy。
+- 当前 representation 重构后，文本类 evidence_unit 必须有 `content`，可检索文本必须存在于 active/indexable `EvidenceRepresentation.text`；兼容期才保留 `text_proxy` 说法。
 - PDF 来源 evidence_unit 必须有 page。
 - bbox 可为空，但如果存在必须能用于前端高亮。
 - parser 和 confidence 必须记录。
@@ -1195,17 +1272,21 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 2. Phase 1 PDF 上传入库已完成。
 3. Phase 2 基础解析未按 PyMuPDF 路线实现，实际已提前接入 MinerU 提交、轮询、下载和解压。
 4. Phase 3 Evidence Builder 已实现 MinerU `content_list` 到 `evidence_units` 的转换。
-5. Phase 4 已实现最小闭环：fake/DashScope embedding provider、按 paper 构建 embedding API、写入 `evidence_embeddings`。
-6. Phase 5 已实现最小 dense vector search：query embedding、pgvector 距离排序、基础 filters 和 evidence 返回。
-7. Phase 6 已实现最小 `/evidence/context_pack`：citation_key、quote、usable_summary、references 和 support_type。
-8. Phase 7 已实现最小 citation resolve：evidence_id 可回到 PDF 路径、页码、bbox 和 quote，前端已有 Citation Debugger。
+5. Representation 正式化已落地：`evidence_representations` 独立成表，embedding 绑定 `representation_id`。
+6. Phase 4 已实现最小闭环：fake/DashScope embedding provider、按 paper 构建 embedding API、写入 `evidence_embeddings`。
+7. Phase 5 已实现最小 dense vector search：query embedding、pgvector 距离排序、active/indexable representation、`scope` / `intent` 和结构过滤。
+8. Phase 6 已实现最小 `/evidence/context_pack`：citation_key、quote、usable_summary、references 和 support_type。
+9. Phase 7 已实现最小 citation resolve：evidence_id 可回到 PDF 路径、页码、bbox 和 quote，前端已有 Citation Debugger。
+10. Phase 8/9 已实现 MinerU 和 GROBID 的最小可用集成，并有 `DocumentIR` / 轻量 GROBID fusion。
+11. 已实现 `/evidence/{evidence_id}/context`，可返回前后 block、正文引用句、空间邻近块和 `context_text`。
 
 下一步：
 
-1. 补齐真实 PostgreSQL/pgvector 集成验证，覆盖 Alembic 迁移、外键、重建 evidence、embedding 和 dense search。
-2. 同步 README/API 文档和真实实现，避免阶段状态误导后续开发。
-3. 治理鉴权、密钥和上传资源限制，避免本地演示能力暴露后产生费用或数据风险。
+1. 先做 Phase 9.5：Sciverse-style Agent API 薄封装，让智能体使用 `/agent/evidence/search`、`/agent/content`、`/agent/evidence_pack`、`/agent/source/{evidence_id}`。
+2. 并行做 P2-L1/L2：加强 GROBID body/back/listBibl 粗边界、section_path、citation marker 与 reference item 对齐。
+3. 补齐真实 PostgreSQL/pgvector 集成验证，覆盖 Alembic 迁移、外键、重建 evidence、representation、embedding 和 dense search。
 4. 进入 Phase 10 小迭代：hybrid search、rerank、检索去重和更稳定的证据排序。
+5. 治理鉴权、密钥和上传资源限制，避免本地演示能力暴露后产生费用或数据风险。
 
 ## 20. 最终交付形态
 

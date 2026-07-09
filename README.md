@@ -1,6 +1,8 @@
 # Literature KB
 
-面向 AI Scientist 的多模态文献证据库。当前闭环包括：PDF 入库、MinerU 解析、Evidence 构建、GROBID 结构增强、规则/模型多模态增强、Embedding、Dense Search、Context Pack、Citation Resolve 和 References 格式化。
+面向 AI Scientist 的多模态文献证据库。当前闭环包括：PDF 入库、MinerU 解析、Evidence 构建、GROBID 结构增强、规则/模型多模态增强、Representation、Embedding、Dense Search、Context Pack、Evidence Context、Citation Resolve 和 References 格式化。
+
+当前阶段已从“普通 PDF 向量检索库”推进到“科研智能体 Evidence API 底座”：`EvidenceUnit` 与 `EvidenceRepresentation` 已分离，检索已支持 `scope` / `intent` / `retrieval_policy` 过滤。下一阶段重点不是先完成所有 GROBID bbox 对齐，而是参考 Sciverse 的 `search -> content -> evidence pack -> source/resource` 模式，封装稳定的 `/agent/*` API。
 
 ## 当前能力
 
@@ -12,7 +14,8 @@
 - SQLAlchemy、Alembic、Pydantic Settings、pytest 基础结构。
 - 统一模型接入层 `ModelGateway`，默认 fake provider，不产生真实模型调用。
 - `POST /papers/{paper_id}/embeddings/build` 为 evidence 写入 1024 维 embedding。
-- `POST /evidence/search` 基于 dense vector search 返回相关 evidence。
+- `POST /evidence/search` 基于 active/indexable representation 做 dense vector search，并支持 `scope` 与 `intent`。
+- `GET /evidence/{evidence_id}/context` 返回 evidence 前后 block、引用句、空间邻近块和压缩上下文。
 - `POST /evidence/context_pack` 输出带 citation_key 的证据包。
 - `GET /citations/{evidence_id}` 解析 evidence 到 PDF 页码和 bbox。
 - `POST /papers/{paper_id}/structure/enrich` 调用本地 GROBID 补元数据、references 和 citation contexts。
@@ -20,6 +23,26 @@
 - `POST /papers/{paper_id}/enrich_multimodal` 增强 table/formula/figure evidence 的 `text_proxy`。
 - `POST /references/format` 按 evidence 所属 paper 去重输出 `gbt7714`、`apa` 或 `ieee` 参考文献。
 - 预留 batch ingest。
+
+## 当前路线判断
+
+参考 Sciverse 公开文档后，当前最合理的后续顺序是：
+
+```text
+1. 稳定新 IR / EvidenceUnit / Representation / retrieval_scope
+2. 封装 Sciverse-style Agent API：
+   /agent/evidence/search
+   /agent/content
+   /agent/evidence_pack
+   /agent/source/{evidence_id}
+   /agent/resources/{asset_id}
+3. 并行推进 GROBID P2-L1/L2：
+   MinerU block ↔ GROBID TEI section/callout/text 的结构对齐
+4. 再做 P3：
+   hybrid/rerank、figure-level/panel-level、query intent 扩展
+```
+
+详细路线见 [`docs/sciverse_inspired_agent_api_plan.md`](docs/sciverse_inspired_agent_api_plan.md)。
 
 ## 启动依赖服务
 

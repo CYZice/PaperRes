@@ -28,7 +28,9 @@ class EmbeddingIndexService:
         self.settings = settings
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
-    def build_for_paper(self, paper: Paper) -> EvidenceEmbeddingBuildResponse:
+    def build_for_paper(
+        self, paper: Paper, force_rebuild: bool = False
+    ) -> EvidenceEmbeddingBuildResponse:
         task = self._latest_task(paper.paper_id)
         if task is not None:
             task.status = "embedding"
@@ -40,7 +42,7 @@ class EmbeddingIndexService:
         try:
             representations = self._representations_for_paper(paper.paper_id)
             response = self._build_for_representations(
-                representations, paper.paper_id, replace=True
+                representations, paper.paper_id, force_rebuild=force_rebuild
             )
             if task is not None:
                 task.status = "completed"
@@ -57,7 +59,7 @@ class EmbeddingIndexService:
             raise EmbeddingIndexError(str(exc)) from exc
 
     def build_for_representation_ids(
-        self, representation_ids: list[str]
+        self, representation_ids: list[str], force_rebuild: bool = False
     ) -> EvidenceEmbeddingBuildResponse:
         unique_ids = list(dict.fromkeys(representation_ids))
         if not unique_ids:
@@ -77,7 +79,10 @@ class EmbeddingIndexService:
             item for item in representations if item.representation_id in set(unique_ids)
         ]
         return self._build_for_representations(
-            representations, paper_id="", replace=True, require_active=False
+            representations,
+            paper_id="",
+            force_rebuild=force_rebuild,
+            require_active=False,
         )
 
     def _representations_for_paper(self, paper_id: str) -> list[EvidenceRepresentation]:
@@ -95,26 +100,42 @@ class EmbeddingIndexService:
         self,
         representations: list[EvidenceRepresentation],
         paper_id: str,
-        replace: bool,
+        force_rebuild: bool,
         require_active: bool = True,
     ) -> EvidenceEmbeddingBuildResponse:
-        vectorizable = [
-            item for item in representations if self._is_vectorizable(item, require_active)
-        ]
-        skipped_count = len(representations) - len(vectorizable)
-        embeddings = self.model_gateway.embed_texts([item.text for item in vectorizable])
-        self._validate_embeddings(embeddings, len(vectorizable))
+        existing = self._existing_embeddings(representations)
+        to_embed = []
+        skipped_unchanged_count = 0
+        skipped_not_indexable_count = 0
+        delete_ids = []
 
-        if replace and vectorizable:
-            self.db.execute(
-                delete(EvidenceEmbedding).where(
-                    EvidenceEmbedding.representation_id.in_(
-                        [item.representation_id for item in vectorizable]
-                    ),
-                    EvidenceEmbedding.embedding_model == self.settings.embedding_model,
-                )
-            )
-        for item, embedding in zip(vectorizable, embeddings, strict=True):
+        for item in representations:
+            old_embedding = existing.get(item.representation_id)
+            if not self._is_vectorizable(item, require_active):
+                skipped_not_indexable_count += 1
+                if old_embedding is not None:
+                    delete_ids.append(item.representation_id)
+                continue
+            if (
+                not force_rebuild
+                and old_embedding is not None
+                and self._is_fresh_embedding(old_embedding, item)
+            ):
+                skipped_unchanged_count += 1
+                continue
+            if old_embedding is not None:
+                delete_ids.append(item.representation_id)
+            to_embed.append(item)
+
+        deleted_stale_count = self._delete_embeddings(delete_ids)
+        embeddings = (
+            self.model_gateway.embed_texts([item.text for item in to_embed])
+            if to_embed
+            else []
+        )
+        self._validate_embeddings(embeddings, len(to_embed))
+
+        for item, embedding in zip(to_embed, embeddings, strict=True):
             self.db.add(
                 EvidenceEmbedding(
                     representation_id=item.representation_id,
@@ -132,9 +153,71 @@ class EmbeddingIndexService:
             paper_id=paper_id,
             embedding_model=self.settings.embedding_model,
             embedding_dimension=VECTOR_DIMENSION,
-            embedded_count=len(vectorizable),
-            skipped_count=skipped_count,
+            embedded_count=len(to_embed),
+            skipped_count=skipped_unchanged_count + skipped_not_indexable_count,
+            skipped_unchanged_count=skipped_unchanged_count,
+            skipped_not_indexable_count=skipped_not_indexable_count,
+            deleted_stale_count=deleted_stale_count,
         )
+
+    def _existing_embeddings(
+        self, representations: list[EvidenceRepresentation]
+    ) -> dict[str, EvidenceEmbedding]:
+        representation_ids = [item.representation_id for item in representations]
+        if not representation_ids:
+            return {}
+        fake_embeddings = getattr(self.db, "embeddings", None)
+        if fake_embeddings is not None:
+            rows = [
+                item
+                for item in fake_embeddings
+                if item.representation_id in representation_ids
+                and item.embedding_model == self.settings.embedding_model
+            ]
+        else:
+            rows = self.db.scalars(
+                select(EvidenceEmbedding).where(
+                    EvidenceEmbedding.representation_id.in_(representation_ids),
+                    EvidenceEmbedding.embedding_model == self.settings.embedding_model,
+                )
+            ).all()
+        return {item.representation_id: item for item in rows}
+
+    def _is_fresh_embedding(
+        self, embedding: EvidenceEmbedding, representation: EvidenceRepresentation
+    ) -> bool:
+        return (
+            embedding.status == "success"
+            and embedding.embedding_model == self.settings.embedding_model
+            and embedding.embedding_dim == VECTOR_DIMENSION
+            and embedding.text_hash == representation.text_hash
+        )
+
+    def _delete_embeddings(self, representation_ids: list[str]) -> int:
+        unique_ids = list(dict.fromkeys(representation_ids))
+        if not unique_ids:
+            return 0
+        fake_embeddings = getattr(self.db, "embeddings", None)
+        if fake_embeddings is not None:
+            before = len(fake_embeddings)
+            self.db.embeddings = [
+                item
+                for item in fake_embeddings
+                if not (
+                    item.representation_id in unique_ids
+                    and item.embedding_model == self.settings.embedding_model
+                )
+            ]
+            if hasattr(self.db, "deletes"):
+                self.db.deletes += 1
+            return before - len(self.db.embeddings)
+        self.db.execute(
+            delete(EvidenceEmbedding).where(
+                EvidenceEmbedding.representation_id.in_(unique_ids),
+                EvidenceEmbedding.embedding_model == self.settings.embedding_model,
+            )
+        )
+        return len(unique_ids)
 
     def _validate_embeddings(self, embeddings: list[list[float]], expected_count: int) -> None:
         if len(embeddings) != expected_count:

@@ -54,6 +54,9 @@ class RetrievalService:
                     == EvidenceRepresentation.representation_id,
                 )
                 .where(EvidenceEmbedding.embedding_model == self.settings.embedding_model)
+                .where(EvidenceEmbedding.status == "success")
+                .where(EvidenceEmbedding.embedding_dim == VECTOR_DIMENSION)
+                .where(EvidenceEmbedding.text_hash == EvidenceRepresentation.text_hash)
                 .where(EvidenceUnit.exclude_from_retrieval.is_(False))
                 .where(EvidenceRepresentation.is_active.is_(True))
                 .where(EvidenceRepresentation.indexable.is_(True))

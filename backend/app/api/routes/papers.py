@@ -161,14 +161,18 @@ def build_paper_evidence(
 
 @router.post("/{paper_id}/embeddings/build", response_model=EvidenceEmbeddingBuildResponse)
 def build_paper_embeddings(
-    paper_id: str, db: Annotated[Session, Depends(get_db)]
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    force_rebuild: bool = False,
 ) -> EvidenceEmbeddingBuildResponse:
     paper = db.get(Paper, paper_id)
     if paper is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found.")
 
     try:
-        return EmbeddingIndexService(db, get_settings()).build_for_paper(paper)
+        return EmbeddingIndexService(db, get_settings()).build_for_paper(
+            paper, force_rebuild=force_rebuild
+        )
     except ModelGatewayConfigError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)

@@ -65,6 +65,18 @@ class BadDimensionGateway(FakeModelGateway):
         return [[0.1, 0.2] for _ in texts]
 
 
+class CountingGateway(FakeModelGateway):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.calls = 0
+        self.text_batches = []
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        self.text_batches.append(list(texts))
+        return super().embed_texts(texts)
+
+
 def make_representation(
     representation_id: str,
     text: str,
@@ -82,6 +94,23 @@ def make_representation(
         status=status,
         is_active=is_active,
         indexable=indexable,
+    )
+
+
+def make_embedding(
+    representation_id: str,
+    text_hash: str,
+    *,
+    status: str = "success",
+    embedding_dim: int = 1024,
+) -> EvidenceEmbedding:
+    return EvidenceEmbedding(
+        representation_id=representation_id,
+        embedding_model="fake-embedding-1024",
+        text_hash=text_hash,
+        embedding_dim=embedding_dim,
+        status=status,
+        embedding=[0.1] * embedding_dim,
     )
 
 
@@ -113,14 +142,18 @@ def test_build_embeddings_for_paper_with_fake_provider() -> None:
 
     assert response.embedded_count == 2
     assert response.skipped_count == 0
+    assert response.skipped_unchanged_count == 0
+    assert response.skipped_not_indexable_count == 0
+    assert response.deleted_stale_count == 0
     assert len(db.embeddings) == 2
     assert all(len(item.embedding) == 1024 for item in db.embeddings)
     assert task.status == "completed"
     assert task.stage == "embeddings_built"
 
 
-def test_rebuild_embeddings_is_idempotent() -> None:
+def test_build_embeddings_is_idempotent_and_skips_fresh_embeddings() -> None:
     paper = Paper(paper_id="paper_1")
+    settings = make_settings()
     db = FakeSession(
         paper=paper,
         representations=[
@@ -128,13 +161,19 @@ def test_rebuild_embeddings_is_idempotent() -> None:
             make_representation("e2_weak", "beta"),
         ],
     )
-    service = EmbeddingIndexService(db, make_settings())
+    gateway = CountingGateway(settings)
+    service = EmbeddingIndexService(db, settings, model_gateway=gateway)
 
-    service.build_for_paper(paper)
-    service.build_for_paper(paper)
+    first = service.build_for_paper(paper)
+    second = service.build_for_paper(paper)
 
+    assert first.embedded_count == 2
+    assert second.embedded_count == 0
+    assert second.skipped_unchanged_count == 2
+    assert second.skipped_count == 2
     assert len(db.embeddings) == 2
-    assert db.deletes == 2
+    assert db.deletes == 0
+    assert gateway.calls == 1
 
 
 def test_build_embeddings_skips_empty_representation_text() -> None:
@@ -151,6 +190,7 @@ def test_build_embeddings_skips_empty_representation_text() -> None:
 
     assert response.embedded_count == 1
     assert response.skipped_count == 1
+    assert response.skipped_not_indexable_count == 1
     assert len(db.embeddings) == 1
 
 
@@ -170,7 +210,71 @@ def test_build_embeddings_skips_inactive_failed_and_non_indexable() -> None:
 
     assert response.embedded_count == 1
     assert response.skipped_count == 3
+    assert response.skipped_not_indexable_count == 3
     assert [item.representation_id for item in db.embeddings] == ["e1_weak"]
+
+
+def test_build_embeddings_cleans_old_embeddings_for_non_vectorizable_items() -> None:
+    paper = Paper(paper_id="paper_1")
+    inactive = make_representation("e1_weak", "alpha", is_active=False)
+    active = make_representation("e2_weak", "beta")
+    db = FakeSession(
+        paper=paper,
+        representations=[inactive, active],
+        embeddings=[
+            make_embedding("e1_weak", inactive.text_hash),
+            make_embedding("e2_weak", active.text_hash),
+        ],
+    )
+
+    response = EmbeddingIndexService(db, make_settings()).build_for_paper(paper)
+
+    assert response.embedded_count == 0
+    assert response.skipped_unchanged_count == 1
+    assert response.skipped_not_indexable_count == 1
+    assert response.deleted_stale_count == 1
+    assert [item.representation_id for item in db.embeddings] == ["e2_weak"]
+
+
+def test_build_embeddings_rebuilds_only_stale_text_hash() -> None:
+    paper = Paper(paper_id="paper_1")
+    stale = make_representation("e1_weak", "alpha")
+    fresh = make_representation("e2_weak", "beta")
+    db = FakeSession(
+        paper=paper,
+        representations=[stale, fresh],
+        embeddings=[
+            make_embedding("e1_weak", "old-hash"),
+            make_embedding("e2_weak", fresh.text_hash),
+        ],
+    )
+
+    response = EmbeddingIndexService(db, make_settings()).build_for_paper(paper)
+
+    assert response.embedded_count == 1
+    assert response.skipped_unchanged_count == 1
+    assert response.deleted_stale_count == 1
+    assert [item.representation_id for item in db.embeddings] == ["e2_weak", "e1_weak"]
+    assert db.embeddings[-1].text_hash == stale.text_hash
+
+
+def test_build_embeddings_force_rebuilds_fresh_embeddings() -> None:
+    paper = Paper(paper_id="paper_1")
+    representation = make_representation("e1_weak", "alpha")
+    db = FakeSession(
+        paper=paper,
+        representations=[representation],
+        embeddings=[make_embedding("e1_weak", representation.text_hash)],
+    )
+
+    response = EmbeddingIndexService(db, make_settings()).build_for_paper(
+        paper, force_rebuild=True
+    )
+
+    assert response.embedded_count == 1
+    assert response.skipped_unchanged_count == 0
+    assert response.deleted_stale_count == 1
+    assert len(db.embeddings) == 1
 
 
 def test_build_embeddings_for_representation_ids_allows_inactive_candidate() -> None:
@@ -184,6 +288,23 @@ def test_build_embeddings_for_representation_ids_allows_inactive_candidate() -> 
     assert response.embedded_count == 1
     assert response.skipped_count == 0
     assert db.embeddings[0].representation_id == "e1_table_summary"
+
+
+def test_build_embeddings_for_representation_ids_skips_fresh_inactive_candidate() -> None:
+    candidate = make_representation("e1_table_summary", "summary", is_active=False)
+    db = FakeSession(
+        representations=[candidate],
+        embeddings=[make_embedding(candidate.representation_id, candidate.text_hash)],
+    )
+
+    response = EmbeddingIndexService(db, make_settings()).build_for_representation_ids(
+        [candidate.representation_id]
+    )
+
+    assert response.embedded_count == 0
+    assert response.skipped_unchanged_count == 1
+    assert response.skipped_count == 1
+    assert len(db.embeddings) == 1
 
 
 def test_build_embeddings_includes_enhanced_figure() -> None:
@@ -206,22 +327,8 @@ def test_build_embeddings_for_representation_ids_replaces_only_targets() -> None
         make_representation("e1_weak", "alpha"),
         make_representation("e2_weak", "beta"),
     ]
-    old_e1 = EvidenceEmbedding(
-        representation_id="e1_weak",
-        embedding_model="fake-embedding-1024",
-        text_hash="old",
-        embedding_dim=1024,
-        status="success",
-        embedding=[],
-    )
-    old_e2 = EvidenceEmbedding(
-        representation_id="e2_weak",
-        embedding_model="fake-embedding-1024",
-        text_hash="old",
-        embedding_dim=1024,
-        status="success",
-        embedding=[],
-    )
+    old_e1 = make_embedding("e1_weak", "old")
+    old_e2 = make_embedding("e2_weak", "old")
     db = SelectiveFakeSession(
         representations=representations, embeddings=[old_e1, old_e2], deleted_ids={"e1_weak"}
     )
@@ -229,6 +336,7 @@ def test_build_embeddings_for_representation_ids_replaces_only_targets() -> None
     response = EmbeddingIndexService(db, make_settings()).build_for_representation_ids(["e1_weak"])
 
     assert response.embedded_count == 1
+    assert response.deleted_stale_count == 1
     assert db.deletes == 1
     assert [item.representation_id for item in db.embeddings] == ["e2_weak", "e1_weak"]
 
@@ -296,4 +404,30 @@ def test_build_embeddings_endpoint_returns_response(monkeypatch) -> None:
         "embedding_dimension": 1024,
         "embedded_count": 1,
         "skipped_count": 0,
+        "skipped_unchanged_count": 0,
+        "skipped_not_indexable_count": 0,
+        "deleted_stale_count": 0,
     }
+
+
+def test_build_embeddings_endpoint_accepts_force_rebuild(monkeypatch) -> None:
+    representation = make_representation("e1_weak", "alpha")
+    db = FakeSession(
+        paper=Paper(paper_id="paper_1"),
+        representations=[representation],
+        embeddings=[make_embedding("e1_weak", representation.text_hash)],
+    )
+    monkeypatch.setattr(papers_routes, "get_settings", make_settings)
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        response = TestClient(app).post("/papers/paper_1/embeddings/build?force_rebuild=true")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["embedded_count"] == 1
+    assert response.json()["deleted_stale_count"] == 1

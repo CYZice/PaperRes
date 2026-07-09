@@ -87,7 +87,7 @@ class EnrichmentService:
                     response = EmbeddingIndexService(
                         self.db, self.settings, self.model_gateway
                     ).build_for_representation_ids([representation.representation_id])
-                    if response.embedded_count == 0:
+                    if response.embedded_count == 0 and response.skipped_unchanged_count == 0:
                         raise ValueError("No embedding was created for enriched representation.")
                     self._activate_representation(representation)
                     promoted = True

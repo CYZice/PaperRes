@@ -299,6 +299,38 @@ def test_enrich_paper_reuses_existing_candidate_for_reembedding() -> None:
     assert candidate.is_active is True
 
 
+def test_enrich_paper_promotes_fresh_existing_candidate_without_reembedding() -> None:
+    evidence = [make_evidence("e1", "table", '{"caption":"Updated"}')]
+    old_active = make_representation("e1", "weak")
+    settings = Settings(_env_file=None)
+    service = EnrichmentService(db=None, settings=settings)
+    text, metadata, repr_type = service._proxy(
+        evidence[0], evidence, [old_active], Paper(paper_id="p1")
+    )
+    candidate = service._new_representation(evidence[0], repr_type, text, metadata)
+    db = FakeSession(evidence=evidence, representations=[old_active, candidate])
+    db.embeddings.append(
+        EvidenceEmbedding(
+            representation_id=candidate.representation_id,
+            embedding_model=settings.embedding_model,
+            text_hash=candidate.text_hash,
+            embedding_dim=VECTOR_DIMENSION,
+            status="success",
+            embedding=[0.1] * VECTOR_DIMENSION,
+        )
+    )
+
+    response = EnrichmentService(db=db, settings=settings).enrich_paper(
+        Paper(paper_id="p1"), reembed_changed=True, resume=False
+    )
+
+    assert response.failed_count == 0
+    assert response.changed_representation_ids == [candidate.representation_id]
+    assert len(db.embeddings) == 1
+    assert old_active.is_active is False
+    assert candidate.is_active is True
+
+
 def test_enrich_paper_keeps_old_active_when_incremental_embedding_fails() -> None:
     evidence = [make_evidence("e1", "table", '{"caption":"Updated"}')]
     old_active = make_representation("e1", "weak")

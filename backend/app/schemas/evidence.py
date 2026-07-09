@@ -15,6 +15,9 @@ class EvidenceEmbeddingBuildResponse(BaseModel):
     embedding_dimension: int
     embedded_count: int
     skipped_count: int
+    skipped_unchanged_count: int = 0
+    skipped_not_indexable_count: int = 0
+    deleted_stale_count: int = 0
 
 
 class EvidenceFilters(BaseModel):

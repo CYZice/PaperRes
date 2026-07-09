@@ -7,6 +7,7 @@ from app.main import app
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import EvidenceFilters, EvidenceSearchRequest
+from app.services.embedding_index_service import VECTOR_DIMENSION
 from app.services.model_gateway import FakeModelGateway
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
@@ -106,6 +107,10 @@ def test_search_returns_evidence_with_score() -> None:
     params = db.statements[0].compile().params.values()
     assert "fake-embedding-1024" in params
     assert "success" in params
+    assert VECTOR_DIMENSION in params
+    assert "evidence_embeddings.text_hash = evidence_representations.text_hash" in str(
+        db.statements[0]
+    )
 
 
 def test_search_applies_filters_to_statement() -> None:

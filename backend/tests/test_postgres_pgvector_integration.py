@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
@@ -86,7 +87,22 @@ def test_rebuild_evidence_clears_embeddings_and_pgvector_searches(
         db.commit()
 
         EvidenceBuilderService(db, settings).build_for_paper(paper)
-        EmbeddingIndexService(db, settings).build_for_paper(paper)
+        first = EmbeddingIndexService(db, settings).build_for_paper(paper)
+        second = EmbeddingIndexService(db, settings).build_for_paper(paper)
+        assert first.embedded_count == 1
+        assert second.embedded_count == 0
+        assert second.skipped_unchanged_count == 1
+        assert db.scalar(select(func.count(EvidenceEmbedding.id))) == 1
+
+        representation = db.scalar(select(EvidenceRepresentation))
+        assert representation is not None
+        representation.text = "Body text about neural retrieval with updated wording."
+        representation.text_hash = "changed_hash"
+        db.commit()
+
+        changed = EmbeddingIndexService(db, settings).build_for_paper(paper)
+        assert changed.embedded_count == 1
+        assert changed.deleted_stale_count == 1
         assert db.scalar(select(func.count(EvidenceEmbedding.id))) == 1
 
         EvidenceBuilderService(db, settings).build_for_paper(paper)

@@ -72,7 +72,10 @@ class RetrievalService:
             if not explicit_section_filter:
                 statement = self._apply_scope(statement, request)
 
-            rows = self.db.execute(statement.order_by(distance).limit(request.top_k)).all()
+            scope = request.scope or self._scope_from_intent(request.intent, request.query)
+            limit = request.top_k * 4 if scope == "scientific" else request.top_k
+            rows = self.db.execute(statement.order_by(distance).limit(limit)).all()
+            rows = self._rank_rows(rows, request, scope)[: request.top_k]
         except Exception as exc:
             if isinstance(exc, (RetrievalError, ModelGatewayError)):
                 raise
@@ -104,6 +107,8 @@ class RetrievalService:
             return statement.where(
                 EvidenceUnit.section.in_(["competing_interests", "additional_information"])
             )
+        if scope == "supplementary":
+            return statement.where(EvidenceUnit.section == "supplementary")
         return statement.where(policy == "default_include")
 
     def _retrieval_policy_expr(self):
@@ -145,13 +150,57 @@ class RetrievalService:
             "资助",
             "致谢",
         )
+        supplementary_terms = (
+            "supplementary",
+            "supporting information",
+            "appendix",
+            "appendices",
+            "补充材料",
+            "补充信息",
+        )
         if any(word in q for word in reference_terms):
             return "references"
         if any(word in q for word in author_terms):
             return "author_contributions"
         if any(word in q for word in funding_terms):
             return "funding"
+        if any(word in q for word in supplementary_terms):
+            return "supplementary"
         return "scientific"
+
+    def _rank_rows(self, rows, request: EvidenceSearchRequest, scope: str):
+        if scope != "scientific":
+            return rows
+        intent = self._ranking_intent(request)
+        if intent == "general":
+            return rows
+        return sorted(rows, key=lambda row: (self._ranking_priority(row[0], intent), row[2]))
+
+    def _ranking_intent(self, request: EvidenceSearchRequest) -> str:
+        if request.intent in {"main_result", "method"}:
+            return request.intent
+        if request.intent != "auto":
+            return "general"
+        q = request.query.lower()
+        if any(term in q for term in ("main result", "key result", "finding", "conclusion")):
+            return "main_result"
+        if any(term in q for term in ("method", "methods", "how did", "protocol", "procedure")):
+            return "method"
+        return "general"
+
+    def _ranking_priority(self, evidence: EvidenceUnit, intent: str) -> int:
+        section = evidence.section or ""
+        if intent == "main_result":
+            if section in {"results", "discussion", "conclusion"}:
+                return 0
+            if section in {"abstract", "introduction"}:
+                return 1
+            if section == "method":
+                return 3
+            return 2
+        if intent == "method":
+            return 0 if section == "method" else 1
+        return 0
 
     def _item(
         self,

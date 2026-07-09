@@ -43,6 +43,7 @@ def make_evidence(
     evidence_id: str,
     content: str,
     section: str = "method",
+    block_type: str = "paragraph",
     metadata: dict | None = None,
 ) -> EvidenceUnit:
     return EvidenceUnit(
@@ -51,7 +52,7 @@ def make_evidence(
         page=1,
         section=section,
         modality="text",
-        block_type="paragraph",
+        block_type=block_type,
         content=content,
         exclude_from_retrieval=False,
         render_policy="visible",
@@ -73,9 +74,16 @@ def make_representation(evidence_id: str, content: str) -> EvidenceRepresentatio
     )
 
 
-def make_row(evidence_id: str, content: str, distance: float):
+def make_row(
+    evidence_id: str,
+    content: str,
+    distance: float,
+    section: str = "method",
+    block_type: str = "paragraph",
+    metadata: dict | None = None,
+):
     return (
-        make_evidence(evidence_id, content),
+        make_evidence(evidence_id, content, section, block_type, metadata),
         make_representation(evidence_id, content),
         distance,
     )
@@ -143,6 +151,35 @@ def test_search_reference_intent_opens_references_scope() -> None:
     assert "evidence_units.modality" in compiled
 
 
+def test_search_author_and_funding_intents_open_specific_scopes() -> None:
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
+
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="Who designed the experiments?")
+    )
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What funding supported this work?")
+    )
+
+    compiled_author = str(db.statements[0])
+    compiled_funding = str(db.statements[1])
+    assert "author_contributions" in str(db.statements[0].compile().params.values())
+    assert "funding" in str(db.statements[1].compile().params.values())
+    assert "evidence_units.section" in compiled_author
+    assert "evidence_units.section" in compiled_funding
+
+
+def test_search_supplementary_terms_open_supplementary_scope() -> None:
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
+
+    RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What is in the supplementary information?")
+    )
+
+    params = db.statements[0].compile().params.values()
+    assert "supplementary" in params
+
+
 def test_search_all_scope_keeps_conditional_index_available() -> None:
     db = FakeSession(rows=[make_row("e1", "alpha", 0.0)])
 
@@ -152,6 +189,37 @@ def test_search_all_scope_keeps_conditional_index_available() -> None:
 
     params = db.statements[0].compile().params.values()
     assert "never_include" in params
+
+
+def test_main_result_query_reranks_results_over_methods() -> None:
+    db = FakeSession(
+        rows=[
+            make_row("method", "method text", 0.1, section="method"),
+            make_row("result", "result text", 0.2, section="results"),
+            make_row("discussion", "discussion text", 0.3, section="discussion"),
+        ]
+    )
+
+    response = RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What is the main result?", top_k=2)
+    )
+
+    assert [item.evidence_id for item in response.evidence] == ["result", "discussion"]
+
+
+def test_method_query_reranks_methods_first() -> None:
+    db = FakeSession(
+        rows=[
+            make_row("result", "result text", 0.1, section="results"),
+            make_row("method", "method text", 0.2, section="method"),
+        ]
+    )
+
+    response = RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What method was used?", top_k=2)
+    )
+
+    assert [item.evidence_id for item in response.evidence] == ["method", "result"]
 
 
 def test_search_returns_empty_list_when_no_embeddings() -> None:

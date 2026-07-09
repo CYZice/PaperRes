@@ -29,6 +29,7 @@ SearchScope = Literal[
     "author_contributions",
     "funding",
     "metadata",
+    "supplementary",
     "all",
 ]
 SearchIntent = Literal[

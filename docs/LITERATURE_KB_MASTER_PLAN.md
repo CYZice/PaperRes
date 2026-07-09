@@ -1025,46 +1025,189 @@ agentic-search
 本项目对应：
 
 ```text
-/agent/evidence/search
-→ /agent/content
-→ /agent/evidence_pack
-→ /agent/source/{evidence_id}
-→ /agent/resources/{asset_id}
+/api/v1/agent/evidence/search
+→ /api/v1/agent/content
+→ /api/v1/agent/evidence_pack
+→ /api/v1/agent/source/{evidence_id}
+→ /api/v1/agent/resources/{asset_id}
 ```
 
 任务：
 
-1. 新增 `/agent/evidence/search`，薄封装现有 `/evidence/search`，但返回稳定的 `source_location`。
-2. 新增 `/agent/content`，薄封装现有 `/evidence/{evidence_id}/context`，返回 current、before/after blocks、reference_sentences、assets、context_text。
-3. 新增 `/agent/evidence_pack`，薄封装 `/evidence/context_pack`，补充 `claim`、`confidence`、`verified`、`evidence_markdown`、`source_location`、可压缩上下文。
-4. 新增 `/agent/citation_grounding`，支持草稿答案拆 claim、逐条检索、content 核验、verified/unverified 标注。
-5. 新增 `/agent/source/{evidence_id}`，薄封装 `/citations/{evidence_id}`。
-6. 预留 `/agent/resources/{asset_id}`，对 figure/table/formula/PDF page image 资源做统一回源。
-7. 新增或预留 `/papers/meta_search`，把论文级检索和证据级检索分开。
-8. 新增或预留 `/papers/{paper_id}/content?offset=&limit=`，中期支持 Sciverse-style 全文 offset 分段读取。
-9. 新增或预留 `/papers/{paper_id}/figures`、`/tables`、`/formulas`，让多模态资源可枚举。
+1. 新增 `/api/v1/agent/evidence/search`，薄封装现有 `/evidence/search`，但返回稳定的 `source_location`。
+2. 新增 `/api/v1/agent/content`，薄封装现有 `/evidence/{evidence_id}/context`，返回 current、before/after blocks、reference_sentences、assets、context_text。
+3. 新增 `/api/v1/agent/evidence_pack`，薄封装 `/evidence/context_pack`，补充 `items`、`confidence`、`coverage`、`evidence_markdown`、`source_location`、可压缩上下文。
+4. 新增 `/api/v1/agent/citation_grounding`，支持草稿答案拆 claim、逐条检索、content 核验、claims/verdict 标注。
+5. 新增 `/api/v1/agent/source/{evidence_id}`，薄封装 `/citations/{evidence_id}`。
+6. 预留 `/api/v1/agent/resources/{asset_id}`，对 figure/table/formula/PDF page image 资源做统一回源。
+7. 新增或预留 `/api/v1/papers/meta_search`，把论文级检索和证据级检索分开。
+8. 新增或预留 `/api/v1/papers/{paper_id}/content?offset=&limit=`，中期支持 Sciverse-style 全文 offset 分段读取。
+9. 新增或预留 `/api/v1/papers/{paper_id}/figures`、`/tables`、`/formulas`，让多模态资源可枚举。
 10. 编写 Agent 使用约束：回答科研问题前先 search，高分证据再 content，最终只基于 evidence_pack 回答，每个 claim 必须绑定 evidence_id。
 
 验收：
 
-- Agent 只调用 `/agent/*` 就能完成 `search -> content -> evidence_pack -> source resolve`。
+- Agent 只调用 `/api/v1/agent/*` 和 `/api/v1/papers/*` 就能完成 `meta_search -> search -> content -> evidence_pack -> source resolve`。
 - 每个 search hit 至少包含 `paper_id`、`evidence_id`、`representation_id`、`page`、`bbox`、`score`、`retrieval_scope`。
 - 每个 evidence pack item 至少包含 `claim`、`citation_key`、`quote`、`usable_summary`、`support_type`、`confidence`、`source_location`。
-- Citation Grounding 对无法验证的 claim 输出 `unverified_claims`，不能强行附会引用。
+- Citation Grounding 对无法验证的 claim 输出 `claims[].verdict=unverified`，不能强行附会引用。
 - 引用点击可回到 PDF page/bbox 或 asset。
-- 多模态 evidence pack item 可带 `asset_refs`，资源通过 `/agent/resources/{asset_id}` 获取。
+- 多模态 evidence pack item 可带 `asset_refs`，资源通过 `/api/v1/agent/resources/{asset_id}` 获取。
 
 当前实现状态（2026-07-09）：
 
-- Phase 9.5 第一版已落地，新增 `backend/app/api/routes/agent.py`、`backend/app/schemas/agent.py`、`backend/app/services/agent_api_service.py` 和 `backend/app/services/paper_agent_service.py`。
-- 已注册并实现 `/agent/evidence/search`、`/agent/content`、`/agent/evidence_pack`、`/agent/citation_grounding`、`/agent/source/{evidence_id}`。
-- 已注册 `/agent/resources/{asset_id}`，第一版返回已登记 `asset_path` 的资源定位信息；正式安全下载、MIME 校验、page image / panel crop 后续补齐。
-- 已注册并部分实现 `/papers/meta_search`、`/papers/{paper_id}/content`、`/papers/{paper_id}/figures`、`/papers/{paper_id}/tables`、`/papers/{paper_id}/formulas`。
-- 当前 `/papers/{paper_id}/content` 使用 evidence block 拼接近似全文 offset，后续可替换为 `PaperContentSpan`。
-- Citation Grounding 当前为规则版：拆 claim、检索、读取 content、按 `score_threshold` 标注 verified/unverified；LLM/NLI 验证后续接入。
-- 已新增 `test_agent_api.py` 和 `test_agent_reserved_routes.py`；后端全量测试通过：`119 passed, 1 skipped`。
+- Phase 9.5.1 Agent API Contract Freeze 已落地，新增稳定 `/api/v1` Agent-facing 契约。
+- 已注册并实现 `/api/v1/agent/evidence/search`、`/api/v1/agent/content`、`/api/v1/agent/evidence_pack`、`/api/v1/agent/citation_grounding`、`/api/v1/agent/source/{evidence_id}`。
+- 已注册 `/api/v1/agent/resources/{asset_id}`，第一版返回已登记 `asset_path` 的资源定位信息和预留 `download_url`；正式安全下载、MIME 校验、page image / panel crop 后续补齐。
+- 已注册并部分实现 `/api/v1/papers/meta_search`、`/api/v1/papers/{paper_id}/content`、`/api/v1/papers/{paper_id}/figures`、`/api/v1/papers/{paper_id}/tables`、`/api/v1/papers/{paper_id}/formulas`。
+- 旧 `/agent/*` 不再注册为稳定入口；旧 `/papers/meta_search` 不再作为 Agent-facing 稳定路径。
+- 所有 Agent-facing 成功响应包含 `schema_version`、`request_id`、`warnings`；业务错误统一返回 `error.code/message/details/request_id`。
+- Evidence Pack 主字段已改为 `items`，Citation Grounding 主字段已改为 `claims`。
+- 当前 `/api/v1/papers/{paper_id}/content` 使用 evidence block 拼接近似全文 offset，后续可替换为 `PaperContentSpan`。
+- Citation Grounding 当前为规则版：拆 claim、检索、读取 content、按 `score_threshold` 标注 verdict；LLM/NLI 验证后续接入。
+- Phase 9.5.2-9.5.4 已落地：Agent search 支持 evidence-level 去重、paper diversity、back matter 过滤和 warnings；Agent content 支持 before/after 实际窗口、source quote 和临时 asset refs；Evidence Pack 已升级为 `evidence_pack.v2`。
+- Context Pack 的模型 JSON 输出已强化：提示词要求顶层 `items` 并提供 EXAMPLE INPUT / EXAMPLE JSON OUTPUT；网关保留 `response_format={"type":"json_object"}`，后端兼容顶层 array、`evidence`、`results` 并用 Pydantic 校验。
+- 已新增和扩展 `test_agent_api.py`、`test_agent_reserved_routes.py`、`test_context_pack_service.py`、`test_model_gateway.py`；后端全量测试通过：`133 passed, 1 skipped`。
 
 详细路线见 [`sciverse_inspired_agent_api_plan.md`](sciverse_inspired_agent_api_plan.md)。
+
+### Phase 9.5.2：Agent Evidence Search Hardening
+
+目标：
+
+把 `/api/v1/agent/evidence/search` 从“契约稳定”升级为“主 Agent 可稳定依赖的检索入口”。
+
+当前实现：
+
+1. `score_threshold=null` 默认按 0.0 过滤；confidence 阈值为 high >= 0.8、medium >= 0.5、否则 low。
+2. Agent-facing search 默认按 `evidence_id` 去重，同一 evidence 多个 representation 只保留最高分结果。
+3. `max_per_paper` 在最终输出层 enforce。
+4. `diversify_by_paper=true` 时按 paper bucket 做 round-robin。
+5. scientific scope 在 Agent 层额外过滤 references、author_contributions、acknowledgements、funding、competing_interests、additional_information、header_footer。
+6. 每个 hit 返回 paper metadata、source_location、content_url、source_url；`include.score_breakdown=true` 时返回 dense/final score 预留。
+7. warnings 支持 `LOW_CONFIDENCE_RESULTS`、`EMPTY_RESULTS_AFTER_FILTERING`、`PARTIAL_DIVERSITY`。
+
+验收：
+
+- 主结果类 query 不返回 references / author contributions。
+- `max_per_paper=1` 时每篇论文最多返回 1 条。
+- 多论文结果不会被单篇论文刷屏。
+- 每个 hit 都有 paper、source_location、content_url、source_url。
+
+### Phase 9.5.3：Agent Content Hardening
+
+目标：
+
+让 search hit 可以被上下文核验。
+
+当前实现：
+
+1. `current.quote` 通过 modality-aware source quote 生成：text 用原文，figure/table 避免裸 JSON，formula 优先 LaTeX/content。
+2. `before_blocks` / `after_blocks` 严格按请求 before/after 返回；before 先取最近 N 个，再按阅读顺序输出。
+3. `context_text` 必须包含完整 quote，预算不足时裁剪邻近上下文而不是截断 quote。
+4. `asset_refs` 使用现有 `asset_path` 生成临时资源引用，`download_available=false`。
+5. caption / label / section_path 已稳定 fallback。
+6. 仍不引入 `PaperContentSpan` 表，保留后续 offset-level content 对齐空间。
+
+验收：
+
+- 每个 search hit 的 content_url 都能成功返回。
+- current.quote 必须来自 EvidenceUnit.content。
+- context_text 必须包含 current.quote。
+- figure/table/formula evidence 能返回 asset_refs。
+
+### Phase 9.5.4：Evidence Pack v2
+
+目标：
+
+让主 Agent 拿到标准证据包，而不是散乱 hits。
+
+当前实现：
+
+1. 响应升级为 `schema_version=evidence_pack.v2`。
+2. query mode 使用 `claim_id=query_001`、`claim=null`、`query=<原问题>`；claims mode 每个 claim 独立检索。
+3. `citation_key` 在 max_tokens item 级裁剪后重新编号，`evidence_markdown` 只由最终 JSON items 生成。
+4. quote 统一使用 source quote helper，不信任模型生成 quote。
+5. `support_type` 归一化为 direct / background / unsupported；direct 且分数达到 verification threshold 才 `verified=true`。
+6. coverage 增加 `weakly_supported_claims`，background 不等同于强支持。
+7. Context Pack LLM 输出通过 JSON object prompt + Pydantic 校验 + array/evidence/results 兼容，减少无意义 fallback。
+
+### Phase 9.7：向量化增量更新优化
+
+目标：
+
+避免每次 evidence rebuild 后无差别重算 embedding。
+
+当前状态：
+
+```text
+EvidenceRepresentation 已有 text_hash。
+EvidenceEmbedding 已记录 representation_id、embedding_model、text_hash。
+EmbeddingIndexService 支持按 paper 重建和按 representation_ids 重建。
+当前 replace=True 会删除目标 representation 当前模型 embedding 后重建。
+```
+
+任务：
+
+1. `build_for_paper` 默认跳过 `embedding_model + representation_id + text_hash` 未变化的 embedding。
+2. 提供 `force_rebuild` 参数，显式全量重建。
+3. 清理 inactive/indexable=false 或 text_hash 已变化的 stale embedding。
+4. 返回 `embedded_count`、`skipped_unchanged_count`、`skipped_not_indexable_count`、`deleted_stale_count`。
+5. `representation_ids` 增量入口用于 enrichment 后只重建变化项。
+6. 为真实 PostgreSQL/pgvector 增加集成验证。
+
+### Phase 9.6：导入解析与 P2-L1/L2 Structure Fusion
+
+目标：
+
+提升解析可复现性和结构干净度。
+
+任务：
+
+1. MinerU parsed artifact registry：记录 content_list、layout、zip、assets、mineru_result。
+2. parse quality 标记：pages、evidence_count、asset_count、ocr_enabled、fallback_reason。
+3. pdf_sha256 去重和重复入库处理。
+4. 解析失败恢复：保留 task error、允许 poll/resume/rebuild。
+5. GROBID body / back / listBibl 粗边界增强。
+6. references / acknowledgements / funding / competing interests / author contributions 修正。
+7. section_path 稳定化。
+8. citation marker 与 reference item 对齐。
+9. exact / substring / fuzzy text alignment。
+
+暂时不做完整 P2-L3 bbox overlap alignment。
+
+### Phase 9.5.6：Source / Resource 实体化
+
+目标：
+
+让 PDF、图、表、公式资源真正可下载、可引用、可回源。
+
+任务：
+
+1. asset registry 正式化。
+2. `GET /api/v1/agent/resources/{asset_id}/download`。
+3. MIME 白名单。
+4. storage root 内安全路径校验。
+5. page image 支持。
+6. figure crop 支持。
+7. table html / markdown 支持。
+8. formula latex / crop 支持。
+9. source.highlight 与前端 PDF 高亮对齐。
+
+### Phase 9.5.5：Citation Grounding v2
+
+目标：
+
+给草稿答案逐 claim 补引用，无法验证的内容明确标 `unverified`。
+
+任务：
+
+1. claim splitter 可替换。
+2. claim -> search -> content。
+3. verdict 支持 verified / partially_supported / contradicted / unverified。
+4. 一个 claim 支持多个 evidence。
+5. grounded_answer 引用插入稳定。
+6. unsupported claim 不强行贴引用。
 
 ### Phase 10：混合检索与 Rerank
 
@@ -1074,37 +1217,116 @@ agentic-search
 
 任务：
 
-1. PostgreSQL FTS。
-2. dense + keyword 分数融合。
-3. 接入 reranker。
-4. 增加 query rewrite。
-5. 增加 evidence dedup。
+1. PostgreSQL FTS / BM25。
+2. dense vector search。
+3. keyword search。
+4. dense + keyword 分数融合。
+5. 接入 reranker。
+6. section boost。
+7. modality boost。
+8. evidence dedup。
+9. query intent 扩展。
+10. score_breakdown 预留。
+
+推荐流程：
+
+```text
+query
+→ intent detection
+→ scope / section / modality filter
+→ dense top N
+→ BM25/FTS top N
+→ RRF fusion
+→ rerank
+→ dedup
+→ max_per_paper / diversify_by_paper
+→ top_k
+```
+
+query intent 扩展：
+
+```text
+main_result
+method
+dataset
+metric
+limitation
+future_work
+reference_query
+author_contribution_query
+funding_query
+figure_query
+table_query
+formula_query
+general
+```
 
 验收：
 
 - 搜索结果更稳定。
 - 复杂问题 top_k 证据更准确。
+- main_result query 优先返回 abstract/results/discussion/conclusion。
+- figure/table/formula query 能返回对应 modality evidence。
+- 同一 evidence 不重复，同一 paper 不刷屏。
 
-### Phase 11：多模态增强
+### Phase 10.5：Evidence Evaluation
 
 目标：
 
-表格、公式、图像真正进入统一检索空间。
+建立小型评测集，让检索质量可测。
 
 任务：
 
-1. 表格生成结构化 text_proxy。
-2. 表格单元格级 evidence_unit。
-3. 公式 LaTeX + 自然语言解释。
-4. 图片 caption + 附近段落融合。
-5. Qwen-VL 生成图表描述。
+1. 构建 20～50 个 query 的人工评测集。
+2. 标注正确 paper_id。
+3. 标注正确 evidence_id。
+4. 标注允许 section_type。
+5. 标注禁止 section_type。
+6. 标注是否需要 figure/table/formula。
+7. 自动计算指标。
+
+指标：
+
+```text
+Recall@5
+Recall@10
+MRR
+references pollution rate
+back matter pollution rate
+citation grounding verified rate
+EvidencePack quote hit rate
+multi-paper diversity
+```
 
 验收：
 
-- 表格内容可被检索。
-- 公式可被检索。
-- 图表趋势可被检索。
-- 引用仍能回源。
+- 每次检索改动后能跑 eval。
+- 能看到 hybrid/rerank 是否真正提升。
+- scientific search 的 references pollution rate 接近 0。
+- EvidencePack quote hit rate 可统计。
+
+### Phase 11：Resource + Multimodal Evidence
+
+目标：
+
+让图、表、公式成为一等 evidence，而不是附件。
+
+任务：
+
+1. Figure：caption weak representation、VLM representation、figure_type、summary_zh/summary_en、key_observations、axis_info、related_claim、limitations。
+2. Table：markdown/html、structured summary、metrics、methods、datasets、key_findings、best_results。
+3. Formula：latex、formula_type、summary_zh/summary_en、variables、role_in_paper、keywords。
+4. 预留 panel-level evidence。
+5. 预留 table-cell evidence。
+6. 预留 formula sub-expression evidence。
+
+验收：
+
+- figure_query 能返回图像 evidence + asset。
+- table_query 能返回表格 evidence + table html/markdown。
+- formula_query 能返回公式 latex + 解释。
+- EvidencePack item 支持 asset_refs。
+- source resolve 能跳回 PDF page/bbox。
 
 ### Phase 12：科研语义层
 
@@ -1294,14 +1516,23 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 9. Phase 7 已实现最小 citation resolve：evidence_id 可回到 PDF 路径、页码、bbox 和 quote，前端已有 Citation Debugger。
 10. Phase 8/9 已实现 MinerU 和 GROBID 的最小可用集成，并有 `DocumentIR` / 轻量 GROBID fusion。
 11. 已实现 `/evidence/{evidence_id}/context`，可返回前后 block、正文引用句、空间邻近块和 `context_text`。
+12. Phase 9.5.1 已完成 Agent API Contract Freeze：稳定入口迁移到 `/api/v1/agent/*` 和 `/api/v1/papers/*`，旧 `/agent/*` 不再注册为稳定入口。
+13. Agent-facing 响应已包含 `schema_version`、`request_id`、`warnings`；业务错误已统一为 `error.code/message/details/request_id`。
+14. Evidence Pack 主字段已改为 `items`，Citation Grounding 主字段已改为 `claims`。
 
 下一步：
 
-1. 先做 Phase 9.5：Sciverse-style Agent API 薄封装，让智能体使用 `/agent/evidence/search`、`/agent/content`、`/agent/evidence_pack`、`/agent/source/{evidence_id}`。
-2. 并行做 P2-L1/L2：加强 GROBID body/back/listBibl 粗边界、section_path、citation marker 与 reference item 对齐。
-3. 补齐真实 PostgreSQL/pgvector 集成验证，覆盖 Alembic 迁移、外键、重建 evidence、representation、embedding 和 dense search。
-4. 进入 Phase 10 小迭代：hybrid search、rerank、检索去重和更稳定的证据排序。
-5. 治理鉴权、密钥和上传资源限制，避免本地演示能力暴露后产生费用或数据风险。
+1. Phase 9.5.2：Agent Evidence Search Hardening，重点是默认阈值、真实 diversify_by_paper、warnings 和多论文测试。
+2. Phase 9.5.3：Agent Content Hardening，重点是 before/after 窗口、quote 原文校验、asset_refs、section_path。
+3. Phase 9.5.4：Evidence Pack v2，重点是 quote/content 核验、coverage 语义、多证据支持一个 claim。
+4. Phase 9.7：向量化增量更新，重点是 text_hash skip、stale embedding 清理、representation_ids 增量入口，先降低后续解析和多模态迭代的重算成本。
+5. Phase 9.6：导入解析增强，重点是 parsed artifact registry、parse quality、pdf_sha256、P2-L1/L2 结构融合。
+6. Phase 9.5.6：Resource API 实体化，重点是 asset registry、安全下载、MIME 校验、page image 和 figure/table/formula 资源。
+7. Phase 9.5.5：Citation Grounding v2，在 Search、Content、Evidence Pack 和结构过滤更稳后再做逐 claim 引用增强。
+8. Phase 10：Hybrid Search + Rerank，重点是 FTS/BM25、score fusion、rerank、section/modality boost、query intent 扩展。
+9. Phase 10.5：Evidence Evaluation，建立小型评测集，跟踪污染率、Recall/MRR、EvidencePack quote hit rate。
+10. Phase 11：Resource + Multimodal Evidence，让 figure/table/formula 成为一等 evidence。
+11. Phase 12：Scientific Semantic Layer，最后推进 research gap、limitation、hypothesis candidates 等高阶科研语义能力。
 
 ## 20. 最终交付形态
 

@@ -1,6 +1,8 @@
+import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -42,6 +44,25 @@ from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequ
 from app.services.paper_agent_service import PaperAgentService
 
 router = APIRouter(prefix="/papers", tags=["papers"])
+v1_router = APIRouter(prefix="/api/v1/papers", tags=["agent-papers"])
+
+
+def _request_id(request: Request) -> str:
+    return request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+
+
+def _error(status_code: int, code: str, message: str, request_id: str, details: dict | None = None):
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "code": code,
+                "message": message,
+                "details": details or {},
+                "request_id": request_id,
+            }
+        },
+    )
 
 
 @router.post("/ingest", response_model=PaperIngestResponse, status_code=status.HTTP_201_CREATED)
@@ -65,12 +86,21 @@ def batch_ingest_papers() -> NotImplementedResponse:
     )
 
 
-@router.post("/meta_search", response_model=PaperMetaSearchResponse)
+@router.post("/meta_search", include_in_schema=False)
+def old_meta_search_removed():
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Use /api/v1/papers/meta_search.",
+    )
+
+
+@v1_router.post("/meta_search", response_model=PaperMetaSearchResponse)
 def meta_search_papers(
     request: PaperMetaSearchRequest,
+    http_request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> PaperMetaSearchResponse:
-    return PaperAgentService(db).meta_search(request)
+    return PaperAgentService(db).meta_search(request, request_id=_request_id(http_request))
 
 
 @router.post("/{paper_id}/parse", response_model=PaperParseResponse)
@@ -264,57 +294,69 @@ def list_paper_evidence(
     )
 
 
-@router.get("/{paper_id}/content", response_model=PaperOffsetContentResponse)
+@v1_router.get("/{paper_id}/content", response_model=PaperOffsetContentResponse)
 def get_paper_offset_content(
     paper_id: str,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     offset: int = 0,
     limit: int = 2000,
 ) -> PaperOffsetContentResponse:
+    request_id = _request_id(request)
     if offset < 0:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="offset must be >= 0.")
+        return _error(
+            status.HTTP_400_BAD_REQUEST, "BAD_REQUEST", "offset must be >= 0.", request_id
+        )
     if limit < 1 or limit > 20000:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="limit must be 1-20000.",
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "BAD_REQUEST",
+            "limit must be 1-20000.",
+            request_id,
         )
     try:
-        return PaperAgentService(db).offset_content(paper_id, offset, limit)
+        return PaperAgentService(db).offset_content(paper_id, offset, limit, request_id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _error(status.HTTP_404_NOT_FOUND, "PAPER_NOT_FOUND", str(exc), request_id)
 
 
-@router.get("/{paper_id}/figures", response_model=PaperResourceListResponse)
+@v1_router.get("/{paper_id}/figures", response_model=PaperResourceListResponse)
 def list_paper_figures(
     paper_id: str,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> PaperResourceListResponse:
+    request_id = _request_id(request)
     try:
-        return PaperAgentService(db).resources(paper_id, "figures")
+        return PaperAgentService(db).resources(paper_id, "figures", request_id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _error(status.HTTP_404_NOT_FOUND, "PAPER_NOT_FOUND", str(exc), request_id)
 
 
-@router.get("/{paper_id}/tables", response_model=PaperResourceListResponse)
+@v1_router.get("/{paper_id}/tables", response_model=PaperResourceListResponse)
 def list_paper_tables(
     paper_id: str,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> PaperResourceListResponse:
+    request_id = _request_id(request)
     try:
-        return PaperAgentService(db).resources(paper_id, "tables")
+        return PaperAgentService(db).resources(paper_id, "tables", request_id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _error(status.HTTP_404_NOT_FOUND, "PAPER_NOT_FOUND", str(exc), request_id)
 
 
-@router.get("/{paper_id}/formulas", response_model=PaperResourceListResponse)
+@v1_router.get("/{paper_id}/formulas", response_model=PaperResourceListResponse)
 def list_paper_formulas(
     paper_id: str,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> PaperResourceListResponse:
+    request_id = _request_id(request)
     try:
-        return PaperAgentService(db).resources(paper_id, "formulas")
+        return PaperAgentService(db).resources(paper_id, "formulas", request_id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _error(status.HTTP_404_NOT_FOUND, "PAPER_NOT_FOUND", str(exc), request_id)
 
 
 @router.get("/{paper_id}", response_model=PaperDetailResponse)

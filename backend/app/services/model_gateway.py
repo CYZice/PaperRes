@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import mimetypes
 from dataclasses import dataclass
 from hashlib import sha256
@@ -10,6 +11,8 @@ from typing import Any
 import requests
 
 from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -161,13 +164,22 @@ class DashScopeModelGateway(ModelGateway):
             else:
                 body = response.json()
                 content = body["choices"][0]["message"]["content"]
+            logger.warning("DASHSCOPE_JSON_RAW content=%s", str(content)[:4000])
             parsed = self._parse_json_content(content)
         except ModelGatewayRequestError:
             raise
         except Exception as exc:
             raise self._request_error("JSON completion", exc) from exc
 
+        if isinstance(parsed, list):
+            logger.warning("DASHSCOPE_JSON_TOP_LEVEL_LIST_WRAPPED item_count=%s", len(parsed))
+            return {"items": parsed}
         if not isinstance(parsed, dict):
+            logger.warning(
+                "DASHSCOPE_JSON_INVALID_TOP_LEVEL type=%s raw=%s",
+                type(parsed).__name__,
+                str(content)[:1000],
+            )
             raise ModelGatewayRequestError(
                 "DashScope JSON completion failed while parsing response: "
                 "completion did not return an object."
@@ -229,7 +241,7 @@ class DashScopeModelGateway(ModelGateway):
             )
         return "".join(parts)
 
-    def _parse_json_content(self, content) -> dict[str, Any]:
+    def _parse_json_content(self, content) -> Any:
         if isinstance(content, dict):
             return content
         if not isinstance(content, str):

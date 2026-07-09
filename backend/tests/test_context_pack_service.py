@@ -78,6 +78,32 @@ class BatchJsonGateway(FakeModelGateway):
         }
 
 
+class ListJsonGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "items": [
+                {
+                    "evidence_id": "e1",
+                    "usable_summary": "summary from wrapped list",
+                    "support_type": "direct",
+                }
+            ]
+        }
+
+
+class EvidenceKeyJsonGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "evidence": [
+                {
+                    "evidence_id": "e1",
+                    "usable_summary": "summary from evidence key",
+                    "support_type": "direct",
+                }
+            ]
+        }
+
+
 def make_evidence(evidence_id: str, content: str) -> EvidenceUnit:
     return EvidenceUnit(
         evidence_id=evidence_id,
@@ -180,6 +206,40 @@ def test_context_pack_uses_single_batch_enrichment_call() -> None:
     assert response.context_pack[0].support_type == "background"
     assert response.context_pack[1].usable_summary == "summary two"
     assert response.context_pack[1].support_type == "contradictory"
+    system_prompt = gateway.calls[0][0]
+    assert 'key named "items"' in system_prompt
+    assert 'Do not use "evidence", "results", arrays at the top level' in system_prompt
+    assert "EXAMPLE INPUT" in system_prompt
+    assert "EXAMPLE JSON OUTPUT" in system_prompt
+    assert '"items"' in system_prompt
+
+
+def test_context_pack_validates_structured_items() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[paper])
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=ListJsonGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=1))
+
+    assert response.context_pack[0].usable_summary == "summary from wrapped list"
+    assert response.context_pack[0].support_type == "direct"
+
+
+def test_context_pack_accepts_evidence_key_from_model_output() -> None:
+    paper = Paper(paper_id="paper_1", title="Paper Title")
+    db = FakeSession(rows=[make_row("e1", "alpha", 0.0)], papers=[paper])
+
+    response = ContextPackService(
+        db,
+        make_settings(),
+        model_gateway=EvidenceKeyJsonGateway(make_settings()),
+    ).build(ContextPackRequest(query="alpha", top_k=1))
+
+    assert response.context_pack[0].usable_summary == "summary from evidence key"
+    assert response.context_pack[0].support_type == "direct"
 
 
 def test_context_pack_paper_reference_mode_deduplicates_paper() -> None:

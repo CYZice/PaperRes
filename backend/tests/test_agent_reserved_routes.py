@@ -79,21 +79,28 @@ def test_papers_reserved_agent_routes_return_stable_shapes() -> None:
     app.dependency_overrides[get_db] = override_db(db)
     try:
         client = TestClient(app)
-        meta = client.post("/papers/meta_search", json={"query": "Alpha"})
-        content = client.get("/papers/paper_1/content", params={"offset": 0, "limit": 20})
-        figures = client.get("/papers/paper_1/figures")
-        resource = client.get("/agent/resources/fig1")
+        meta = client.post("/api/v1/papers/meta_search", json={"query": "Alpha"})
+        content = client.get("/api/v1/papers/paper_1/content", params={"offset": 0, "limit": 20})
+        figures = client.get("/api/v1/papers/paper_1/figures")
+        resource = client.get("/api/v1/agent/resources/fig1")
     finally:
         app.dependency_overrides.clear()
 
     assert meta.status_code == 200
+    assert meta.json()["schema_version"] == "paper_meta_search.v1"
     assert meta.json()["capabilities"][0]["status"] == "partial"
     assert content.status_code == 200
+    assert content.json()["schema_version"] == "paper_offset_content.v1"
     assert "covered_evidence_ids" in content.json()
     assert figures.status_code == 200
+    assert figures.json()["schema_version"] == "paper_resource_list.v1"
     assert figures.json()["resources"][0]["source_location"]["evidence_id"] == "fig1"
     assert resource.status_code == 200
     assert resource.json()["file_name"] == "fig1.png"
+    assert resource.json()["download_url"] == "/api/v1/agent/resources/fig1/download"
+
+    assert client.post("/papers/meta_search", json={"query": "Alpha"}).status_code == 404
+    assert client.get("/agent/resources/fig1").status_code == 404
 
 
 def test_agent_resource_without_asset_path_returns_501() -> None:
@@ -103,8 +110,9 @@ def test_agent_resource_without_asset_path_returns_501() -> None:
     )
     app.dependency_overrides[get_db] = override_db(db)
     try:
-        response = TestClient(app).get("/agent/resources/txt1")
+        response = TestClient(app).get("/api/v1/agent/resources/txt1")
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 501
+    assert response.json()["error"]["code"] == "RESOURCE_NOT_READY"

@@ -44,6 +44,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(papers.router)
+    app.include_router(papers.v1_router)
     app.include_router(tasks.router)
     app.include_router(files.router)
     app.include_router(evidence.router)

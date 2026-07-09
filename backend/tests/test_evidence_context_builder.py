@@ -105,6 +105,26 @@ def test_builds_context_from_neighbors_and_reference_sentences() -> None:
     assert "Paper Title" in context["context_text"]
 
 
+def test_before_after_limits_and_reading_order() -> None:
+    evidence = [
+        make_evidence("b1", "text", "Older before.", 1),
+        make_evidence("b2", "text", "Nearest before.", 2),
+        make_evidence("cur", "text", "Current.", 3),
+        make_evidence("a1", "text", "First after.", 4),
+        make_evidence("a2", "text", "Second after.", 5),
+    ]
+    db = FakeSession(
+        paper=Paper(paper_id="p1", title="Paper Title"),
+        evidence=evidence,
+        representations=[],
+    )
+
+    context = EvidenceContextBuilder(db).build_for_evidence("cur", before_k=2, after_k=1)
+
+    assert [item["evidence_id"] for item in context["before_blocks"]] == ["b1", "b2"]
+    assert [item["evidence_id"] for item in context["after_blocks"]] == ["a1"]
+
+
 def test_builds_spatial_neighbors_and_truncates_context() -> None:
     long_text = "alpha " * 400
     evidence = [

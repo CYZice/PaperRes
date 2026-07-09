@@ -1,7 +1,9 @@
 import json
 import logging
 import re
+from typing import Literal
 
+from pydantic import BaseModel, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -29,6 +31,33 @@ SUPPORT_TYPES = {
     FALLBACK_SUPPORT_TYPE,
 }
 logger = logging.getLogger(__name__)
+
+
+class ContextPackModelItem(BaseModel):
+    evidence_id: str
+    usable_summary: str
+    support_type: Literal[
+        "direct",
+        "inferred",
+        "background",
+        "contradictory",
+        "unsupported",
+        "support_type_unverified",
+    ]
+
+
+class ContextPackModelOutput(BaseModel):
+    items: list[ContextPackModelItem]
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_common_item_keys(cls, data):
+        if isinstance(data, dict) and "items" not in data:
+            for key in ("evidence", "results"):
+                if isinstance(data.get(key), list):
+                    logger.warning("CONTEXT_PACK_MODEL_ITEMS_KEY_NORMALIZED from=%s", key)
+                    return {"items": data[key]}
+        return data
 
 
 def evidence_quote(content: str | None, limit: int = 600) -> str:
@@ -190,14 +219,44 @@ class ContextPackService:
             for evidence, _citation_key, _paper, quote in rows
         }
         if not need_summary or not rows:
+            logger.warning(
+                "CONTEXT_PACK_MODEL_SKIPPED query=%r need_summary=%s row_count=%s",
+                query,
+                need_summary,
+                len(rows),
+            )
             return fallback
 
         system = (
             "You label literature evidence for a research agent. "
-            "Return only JSON with items. "
-            "Each item must include evidence_id, usable_summary, and support_type. "
+            "Return only a JSON object. "
+            'The top-level object must have exactly one required key named "items". '
+            'Do not use "evidence", "results", arrays at the top level, markdown, or prose. '
+            'The value of "items" must be an array. '
+            "Each item in items must include evidence_id, usable_summary, and support_type. "
             "support_type must be one of direct, inferred, background, contradictory, "
-            "unsupported, support_type_unverified."
+            "unsupported, support_type_unverified.\n\n"
+            "EXAMPLE INPUT:\n"
+            "{\n"
+            '  "query": "What electrolyte enables lithium metal batteries?",\n'
+            '  "evidence": [\n'
+            "    {\n"
+            '      "evidence_id": "ev_001",\n'
+            '      "citation_key": "[1]",\n'
+            '      "quote": "A non-flammable electrolyte enables stable Li-metal cycling."\n'
+            "    }\n"
+            "  ]\n"
+            "}\n\n"
+            "EXAMPLE JSON OUTPUT:\n"
+            "{\n"
+            '  "items": [\n'
+            "    {\n"
+            '      "evidence_id": "ev_001",\n'
+            '      "usable_summary": "A non-flammable electrolyte supports Li-metal cycling.",\n'
+            '      "support_type": "direct"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
         )
         user = json.dumps(
             {
@@ -214,33 +273,59 @@ class ContextPackService:
             ensure_ascii=False,
         )
         try:
+            logger.warning(
+                "CONTEXT_PACK_MODEL_CALL provider=%s query=%r evidence_ids=%s",
+                self.settings.model_provider,
+                query,
+                [evidence.evidence_id for evidence, _citation_key, _paper, _quote in rows],
+            )
             data = self.model_gateway.complete_json(system, user)
         except (ModelGatewayError, NotImplementedError, ValueError, TypeError) as exc:
-            logger.warning("Context pack enrichment fell back: %s", exc)
+            logger.warning("CONTEXT_PACK_MODEL_FALLBACK reason=%s", exc)
             return fallback
 
-        items = data.get("items")
-        if not isinstance(items, list):
-            logger.warning("Context pack enrichment fell back: missing items list.")
+        logger.warning(
+            "CONTEXT_PACK_MODEL_OUTPUT query=%r raw=%s",
+            query,
+            json.dumps(data, ensure_ascii=False)[:4000],
+        )
+        try:
+            output = ContextPackModelOutput.model_validate(data)
+        except ValidationError as exc:
+            logger.warning(
+                "CONTEXT_PACK_MODEL_FALLBACK reason=validation_error errors=%s raw=%s",
+                exc.errors(),
+                json.dumps(data, ensure_ascii=False)[:4000],
+            )
             return fallback
 
         enriched = dict(fallback)
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            evidence_id = item.get("evidence_id")
+        for parsed_item in output.items:
+            item = parsed_item.model_dump()
+            evidence_id = parsed_item.evidence_id
             if evidence_id not in enriched:
-                continue
-            summary = item.get("usable_summary")
-            support_type = item.get("support_type")
-            if not isinstance(summary, str) or not summary.strip():
-                logger.warning("Context pack enrichment fell back for %s summary.", evidence_id)
-                summary = enriched[evidence_id]["usable_summary"]
-            if not isinstance(support_type, str) or support_type not in SUPPORT_TYPES:
                 logger.warning(
-                    "Context pack enrichment fell back for %s support_type.", evidence_id
+                    "CONTEXT_PACK_MODEL_ITEM_IGNORED reason=unknown_evidence_id raw=%r",
+                    item,
                 )
-                support_type = FALLBACK_SUPPORT_TYPE
+                continue
+            summary = parsed_item.usable_summary
+            support_type = parsed_item.support_type
+            if not summary.strip():
+                logger.warning(
+                    "CONTEXT_PACK_MODEL_FIELD_FALLBACK evidence_id=%s field=usable_summary raw=%r",
+                    evidence_id,
+                    summary,
+                )
+                summary = enriched[evidence_id]["usable_summary"]
+            logger.warning(
+                "CONTEXT_PACK_MODEL_ITEM evidence_id=%s model_support_type=%s "
+                "final_support_type=%s summary=%s",
+                evidence_id,
+                support_type,
+                support_type,
+                summary.strip()[:500],
+            )
             enriched[evidence_id] = {
                 "usable_summary": summary.strip(),
                 "support_type": support_type,

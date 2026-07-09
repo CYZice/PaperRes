@@ -20,7 +20,9 @@ class PaperAgentService:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def meta_search(self, request: PaperMetaSearchRequest) -> PaperMetaSearchResponse:
+    def meta_search(
+        self, request: PaperMetaSearchRequest, request_id: str
+    ) -> PaperMetaSearchResponse:
         statement = select(Paper)
         count_statement = select(func.count(Paper.paper_id))
         query = (request.query or "").strip()
@@ -60,6 +62,7 @@ class PaperAgentService:
         total = self.db.scalar(count_statement) or 0
         papers = self.db.scalars(statement.limit(request.limit).offset(request.offset)).all()
         return PaperMetaSearchResponse(
+            request_id=request_id,
             query=query or None,
             total=total,
             limit=request.limit,
@@ -92,7 +95,7 @@ class PaperAgentService:
         )
 
     def offset_content(
-        self, paper_id: str, offset: int, limit: int
+        self, paper_id: str, offset: int, limit: int, request_id: str
     ) -> PaperOffsetContentResponse:
         if self.db.get(Paper, paper_id) is None:
             raise ValueError("Paper not found.")
@@ -130,6 +133,7 @@ class PaperAgentService:
         ]
         next_offset = end if end < len(full_text) else None
         return PaperOffsetContentResponse(
+            request_id=request_id,
             paper_id=paper_id,
             offset=offset,
             limit=limit,
@@ -148,7 +152,7 @@ class PaperAgentService:
         )
 
     def resources(
-        self, paper_id: str, resource_type: str
+        self, paper_id: str, resource_type: str, request_id: str
     ) -> PaperResourceListResponse:
         if self.db.get(Paper, paper_id) is None:
             raise ValueError("Paper not found.")
@@ -186,6 +190,7 @@ class PaperAgentService:
             for evidence in rows
         ]
         return PaperResourceListResponse(
+            request_id=request_id,
             paper_id=paper_id,
             resource_type=resource_type,
             total=len(resources),

@@ -334,7 +334,7 @@ pytest
 
 ## 真实论文冒烟测试
 
-脚本不会保存密钥，只读取当前 PowerShell 进程里的环境变量。先启动 PostgreSQL 并完成迁移：
+脚本不会保存密钥，会先读取 `backend/.env`，也支持当前 PowerShell 进程里的环境变量覆盖。先启动 PostgreSQL 并完成迁移：
 
 ```powershell
 docker compose up -d postgres redis
@@ -357,4 +357,19 @@ $env:MINERU_API_TOKEN="你的 MinerU API Token"
 .\scripts\smoke_real_paper.ps1 -StartServer
 ```
 
-脚本会自动执行：上传 PDF -> MinerU 解析轮询 -> 构建 evidence -> 构建 embedding -> `/evidence/search` 检索。完整人工冒烟可继续执行：GROBID enrich -> multimodal enrich -> 重新构建 embedding -> search/context_pack/references。
+脚本会自动执行：
+
+```text
+上传 PDF
+-> MinerU 解析轮询
+-> 构建 evidence
+-> 构建 embedding
+-> /evidence/search legacy 检索
+-> /api/v1/agent/evidence/search
+-> /api/v1/agent/content
+-> /api/v1/agent/evidence_pack
+-> /api/v1/agent/source
+-> 可选 resource metadata 检查
+```
+
+脚本会把每次检索限制在本次上传的 `paper_id`，并打印 Evidence Pack 的 `warnings`、`coverage`、`usable_summary` 以及模型 support_type 诊断日志，方便判断 `unsupported` 是模型原样返回还是 fallback/归一化产生。完整人工冒烟可继续执行：GROBID enrich -> multimodal enrich -> 重新构建 embedding -> search/context_pack/references。

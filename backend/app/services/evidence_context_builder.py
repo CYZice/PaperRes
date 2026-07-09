@@ -41,7 +41,9 @@ class EvidenceContextBuilder:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def build_for_evidence(self, evidence_id: str) -> dict[str, Any]:
+    def build_for_evidence(
+        self, evidence_id: str, before_k: int = 2, after_k: int = 2
+    ) -> dict[str, Any]:
         evidence = self.db.get(EvidenceUnit, evidence_id)
         if evidence is None:
             raise ValueError("Evidence not found.")
@@ -71,7 +73,9 @@ class EvidenceContextBuilder:
 
         caption = weak_text.get(evidence.evidence_id) or evidence.content
         label = self.extract_label(evidence.modality, caption)
-        before_blocks, after_blocks = self.neighbor_blocks(evidence, all_evidence, active_text)
+        before_blocks, after_blocks = self.neighbor_blocks(
+            evidence, all_evidence, active_text, before_k=before_k, after_k=after_k
+        )
         reference_sentences = self.reference_sentences(
             evidence, label, all_evidence, active_text
         )
@@ -166,7 +170,10 @@ class EvidenceContextBuilder:
             key=lambda item: item.block_order or 0,
         )[:after_k]
         return (
-            [self.block_payload(item, active_text, evidence.block_order) for item in before],
+            [
+                self.block_payload(item, active_text, evidence.block_order)
+                for item in sorted(before, key=lambda item: item.block_order or 0)
+            ],
             [self.block_payload(item, active_text, evidence.block_order) for item in after],
         )
 

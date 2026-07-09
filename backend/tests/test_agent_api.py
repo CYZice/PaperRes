@@ -7,6 +7,9 @@ from app.main import app
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
+from app.schemas.agent import AgentEvidencePackRequest
+from app.services.agent_api_service import AgentApiService
+from app.services.model_gateway import FakeModelGateway
 
 
 def make_settings(**values) -> Settings:
@@ -62,27 +65,37 @@ def make_evidence(
     content: str = "alpha result text",
     modality: str = "text",
     asset_path: str | None = None,
+    paper_id: str = "paper_1",
+    section: str = "results",
+    block_type: str = "paragraph",
+    block_order: int = 7,
+    metadata: dict | None = None,
 ) -> EvidenceUnit:
     return EvidenceUnit(
         evidence_id=evidence_id,
-        paper_id="paper_1",
+        paper_id=paper_id,
         page=3,
-        section="results",
+        section=section,
         modality=modality,
-        block_type="paragraph",
-        block_order=7,
+        block_type=block_type,
+        block_order=block_order,
         content=content,
         bbox=[1, 2, 3, 4],
         asset_path=asset_path,
         exclude_from_retrieval=False,
         render_policy="visible",
-        evidence_metadata={"retrieval_scope": "scientific", "retrieval_policy": "default_include"},
+        evidence_metadata=metadata
+        or {"retrieval_scope": "scientific", "retrieval_policy": "default_include"},
     )
 
 
-def make_representation(evidence_id: str = "e1", text: str = "alpha result text"):
+def make_representation(
+    evidence_id: str = "e1",
+    text: str = "alpha result text",
+    representation_id: str | None = None,
+):
     return EvidenceRepresentation(
-        representation_id=f"{evidence_id}_weak",
+        representation_id=representation_id or f"{evidence_id}_weak",
         evidence_id=evidence_id,
         repr_type="weak",
         text=text,
@@ -91,6 +104,32 @@ def make_representation(evidence_id: str = "e1", text: str = "alpha result text"
         is_active=True,
         indexable=True,
     )
+
+
+class DirectGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "items": [
+                {
+                    "evidence_id": "e1",
+                    "usable_summary": "direct summary",
+                    "support_type": "direct",
+                }
+            ]
+        }
+
+
+class BackgroundGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "items": [
+                {
+                    "evidence_id": "e1",
+                    "usable_summary": "background summary",
+                    "support_type": "background",
+                }
+            ]
+        }
 
 
 def make_db():
@@ -117,18 +156,30 @@ def test_agent_search_returns_source_location(monkeypatch) -> None:
     app.dependency_overrides[get_db] = override_db(db)
     try:
         response = TestClient(app).post(
-            "/agent/evidence/search", json={"query": "alpha", "top_k": 1}
+            "/api/v1/agent/evidence/search",
+            json={"query": "alpha", "top_k": 1},
+            headers={"X-Request-ID": "req_test"},
         )
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
-    hit = response.json()["hits"][0]
+    body = response.json()
+    assert body["schema_version"] == "agent_search.v1"
+    assert body["request_id"] == "req_test"
+    hit = body["hits"][0]
+    assert hit["paper"]["paper_id"] == "paper_1"
     assert hit["evidence_id"] == "e1"
     assert hit["paper_title"] == "Paper Title"
     assert hit["source_location"]["page"] == 3
     assert hit["source_location"]["bbox"] == [1, 2, 3, 4]
-    assert hit["content_api"].startswith("/agent/content")
+    assert hit["content_url"].startswith("/api/v1/agent/content")
+    assert hit["source_url"] == "/api/v1/agent/source/e1"
+
+
+def test_old_agent_route_is_removed() -> None:
+    response = TestClient(app).post("/agent/evidence/search", json={"query": "alpha"})
+    assert response.status_code == 404
 
 
 def test_agent_content_pack_and_source(monkeypatch) -> None:
@@ -137,24 +188,32 @@ def test_agent_content_pack_and_source(monkeypatch) -> None:
     app.dependency_overrides[get_db] = override_db(db)
     try:
         client = TestClient(app)
-        content = client.get("/agent/content", params={"evidence_id": "e1"})
+        content = client.get("/api/v1/agent/content", params={"evidence_id": "e1"})
         pack = client.post(
-            "/agent/evidence_pack",
+            "/api/v1/agent/evidence_pack",
             json={"mode": "query", "query": "alpha", "top_k": 1},
         )
-        source = client.get("/agent/source/e1")
+        source = client.get("/api/v1/agent/source/e1")
     finally:
         app.dependency_overrides.clear()
 
     assert content.status_code == 200
-    assert content.json()["current"]["source_location"]["evidence_id"] == "e1"
+    content_body = content.json()
+    assert content_body["schema_version"] == "agent_content.v1"
+    assert content_body["current"]["source_location"]["evidence_id"] == "e1"
+    assert "alpha result text" in content_body["context_text"]
     assert pack.status_code == 200
     pack_body = pack.json()
-    assert pack_body["evidence_pack"][0]["confidence"] == 1.0
+    assert pack_body["schema_version"] == "evidence_pack.v2"
+    assert pack_body["items"][0]["confidence"] == 1.0
     assert "### [E1]" in pack_body["evidence_markdown"]
-    assert pack_body["evidence_pack"][0]["source_location"]["evidence_id"] == "e1"
+    assert pack_body["items"][0]["source_location"]["evidence_id"] == "e1"
+    assert pack_body["coverage"]["used_items"] == 1
     assert source.status_code == 200
-    assert source.json()["source_location"]["bbox"] == [1, 2, 3, 4]
+    source_body = source.json()
+    assert source_body["schema_version"] == "source.v1"
+    assert source_body["source_location"]["bbox"] == [1, 2, 3, 4]
+    assert source_body["highlight"]["bbox"] == [1, 2, 3, 4]
 
 
 def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
@@ -163,7 +222,7 @@ def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
     app.dependency_overrides[get_db] = override_db(db)
     try:
         response = TestClient(app).post(
-            "/agent/citation_grounding",
+            "/api/v1/agent/citation_grounding",
             json={
                 "draft_answer": "alpha result text. unsupported claim",
                 "top_k_per_claim": 1,
@@ -178,7 +237,7 @@ def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
     app.dependency_overrides[get_db] = override_db(db)
     try:
         response = TestClient(app).post(
-            "/agent/citation_grounding",
+            "/api/v1/agent/citation_grounding",
             json={
                 "draft_answer": "alpha result text. unsupported claim",
                 "top_k_per_claim": 1,
@@ -190,5 +249,255 @@ def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["citations"]
+    assert body["schema_version"] == "citation_grounding.v1"
+    assert body["claims"]
     assert "[E1]" in body["grounded_answer"]
+
+
+def test_agent_source_error_uses_contract() -> None:
+    db = make_db()
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).get("/api/v1/agent/source/missing")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["error"]["code"] == "EVIDENCE_NOT_FOUND"
+    assert body["error"]["request_id"].startswith("req_")
+
+
+def test_agent_search_deduplicates_representations_and_score_breakdown(monkeypatch) -> None:
+    evidence = make_evidence("e1")
+    rows = [
+        (evidence, make_representation("e1", "low", "e1_low"), 1.0),
+        (evidence, make_representation("e1", "high", "e1_high"), 0.0),
+    ]
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[row[1] for row in rows],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=rows,
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence/search",
+            json={
+                "query": "alpha",
+                "top_k": 2,
+                "include": {"score_breakdown": True, "paper_metadata": True, "assets": True},
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    hits = response.json()["hits"]
+    assert len(hits) == 1
+    assert hits[0]["representation_id"] == "e1_high"
+    assert hits[0]["score_breakdown"]["representation_id"] == "e1_high"
+
+
+def test_agent_search_diversifies_and_enforces_max_per_paper(monkeypatch) -> None:
+    evidence = [
+        make_evidence("p1_e1", paper_id="paper_1"),
+        make_evidence("p1_e2", paper_id="paper_1"),
+        make_evidence("p2_e1", paper_id="paper_2"),
+        make_evidence("p2_e2", paper_id="paper_2"),
+    ]
+    rows = [
+        (evidence[0], make_representation("p1_e1"), 0.0),
+        (evidence[1], make_representation("p1_e2"), 0.1),
+        (evidence[2], make_representation("p2_e1"), 0.2),
+        (evidence[3], make_representation("p2_e2"), 0.3),
+    ]
+    db = FakeSession(
+        evidence=evidence,
+        representations=[row[1] for row in rows],
+        papers=[Paper(paper_id="paper_1"), Paper(paper_id="paper_2")],
+        rows=rows,
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence/search",
+            json={"query": "alpha", "top_k": 4, "max_per_paper": 1},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [hit["paper_id"] for hit in body["hits"]] == ["paper_1", "paper_2"]
+    assert "PARTIAL_DIVERSITY" in body["warnings"]
+
+
+def test_agent_search_filters_back_matter_and_warns(monkeypatch) -> None:
+    ref = make_evidence("ref", section="references")
+    db = FakeSession(
+        evidence=[ref],
+        representations=[make_representation("ref")],
+        papers=[Paper(paper_id="paper_1")],
+        rows=[(ref, make_representation("ref"), 0.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence/search", json={"query": "main result", "top_k": 1}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["hits"] == []
+    assert "EMPTY_RESULTS_AFTER_FILTERING" in body["warnings"]
+
+
+def test_agent_search_warns_on_low_confidence(monkeypatch) -> None:
+    evidence = make_evidence("e1")
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[make_representation("e1")],
+        papers=[Paper(paper_id="paper_1")],
+        rows=[(evidence, make_representation("e1"), 2.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence/search", json={"query": "alpha", "top_k": 1}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert "LOW_CONFIDENCE_RESULTS" in response.json()["warnings"]
+
+
+def test_agent_content_uses_caption_quote_and_temporary_asset_ref(monkeypatch) -> None:
+    figure = make_evidence(
+        "fig1",
+        content='{"path":"figure.png","raw":"json"}',
+        modality="figure",
+        asset_path="figure.png",
+        block_type="image",
+    )
+    db = FakeSession(
+        evidence=[figure],
+        representations=[make_representation("fig1", "Figure 3. Accuracy improves.")],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=[(figure, make_representation("fig1"), 0.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).get(
+            "/api/v1/agent/content", params={"evidence_id": "fig1"}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["current"]["quote"] == "Figure 3. Accuracy improves."
+    assert "json" not in body["current"]["quote"]
+    assert body["current"]["quote"] in body["context_text"]
+    assert body["asset_refs"][0]["download_available"] is False
+
+
+def test_agent_table_quote_avoids_raw_json(monkeypatch) -> None:
+    table = make_evidence(
+        "tbl1",
+        content='{"headers":["Metric","Score"],"rows":[["A",1]]}',
+        modality="table",
+        block_type="table",
+    )
+    db = FakeSession(
+        evidence=[table],
+        representations=[],
+        papers=[Paper(paper_id="paper_1")],
+        rows=[(table, make_representation("tbl1"), 0.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).get(
+            "/api/v1/agent/content", params={"evidence_id": "tbl1"}
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    quote = response.json()["current"]["quote"]
+    assert quote == "Table columns: Metric, Score"
+    assert "headers" not in quote
+
+
+def test_evidence_pack_query_mode_uses_query_id_and_null_claim(monkeypatch) -> None:
+    db = make_db()
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence_pack",
+            json={"mode": "query", "query": "What is the main result?", "top_k": 1},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    item = body["items"][0]
+    assert body["schema_version"] == "evidence_pack.v2"
+    assert item["claim_id"] == "query_001"
+    assert item["claim"] is None
+    assert item["query"] == "What is the main result?"
+    assert "### [E1]" in body["evidence_markdown"]
+
+
+def test_evidence_pack_marks_background_as_weak_support() -> None:
+    db = make_db()
+    service = AgentApiService(
+        db,
+        make_settings(),
+        model_gateway=BackgroundGateway(make_settings()),
+    )
+
+    response = service.evidence_pack(
+        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1)
+    )
+
+    assert response.schema_version == "evidence_pack.v2"
+    assert response.items[0].support_type == "background"
+    assert response.items[0].verified is False
+    assert response.coverage.weakly_supported_claims == ["alpha claim"]
+    assert response.coverage.insufficient_evidence is True
+
+
+def test_evidence_pack_direct_below_verification_threshold_is_not_verified() -> None:
+    evidence = make_evidence("e1")
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[make_representation("e1")],
+        papers=[Paper(paper_id="paper_1")],
+        rows=[(evidence, make_representation("e1"), 2.0)],
+    )
+    service = AgentApiService(
+        db,
+        make_settings(),
+        model_gateway=DirectGateway(make_settings()),
+    )
+
+    response = service.evidence_pack(
+        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1)
+    )
+
+    assert response.items[0].support_type == "direct"
+    assert response.items[0].confidence < 0.5
+    assert response.items[0].verified is False

@@ -2,7 +2,7 @@
 
 ## 已实现
 
-当前已实现 Evidence API 底座，并已新增 Phase 9.5 Agent API 第一版。Evidence 内部调试链路为：
+当前已实现 Evidence API 底座，并已完成 Phase 9.5.1 Agent API Contract Freeze。Evidence 内部调试链路为：
 
 ```text
 /evidence/search
@@ -11,7 +11,7 @@
 → /citations/{evidence_id}
 ```
 
-Phase 9.5 已参考 Sciverse 的 `agentic-search -> content -> evidence markdown/resource` 形态，在不破坏现有接口的前提下新增 `/agent/*` 薄封装。详见本文末尾“Sciverse-style Agent API”。
+Phase 9.5.1 已参考 Sciverse 的 `agentic-search -> content -> evidence markdown/resource` 形态，将 Agent-facing 稳定入口冻结到 `/api/v1/agent/*` 与 `/api/v1/papers/*`。详见本文末尾“Sciverse-style Agent API”。
 
 ## 鉴权
 
@@ -454,11 +454,34 @@ Context Pack 的 references 会优先使用 `citation_contexts -> paper_referenc
 
 ## Sciverse-style Agent API
 
-以下接口已在 Phase 9.5 注册；其中 evidence search、content、evidence pack、citation grounding、source resolve 已可用，resource、offset content、meta search 和多模态枚举为第一版 partial 实现。设计原则参考 Sciverse 公开文档中的 `agentic-search -> content -> evidence markdown/resource` 工作流：Search 只找证据锚点，Content 负责读上下文，Evidence Pack 负责给 Agent 组织可引用证据，Source/Resource 负责回源。
+Phase 9.5.1 已冻结 Agent-facing 契约。稳定入口统一使用 `/api/v1/...`，旧 `/agent/*` 不再注册为稳定入口，旧 `/papers/meta_search` 不再作为 Agent-facing 稳定路径。
 
-### POST /agent/evidence/search
+所有 Agent-facing 成功响应包含：
 
-Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`，但返回字段必须显式包含 source location。参考 Sciverse `agentic-search`，它只返回可引用证据片段和定位线索，不生成最终回答。
+```json
+{
+  "schema_version": "xxx.v1",
+  "request_id": "req_xxx",
+  "warnings": []
+}
+```
+
+业务错误统一为：
+
+```json
+{
+  "error": {
+    "code": "EVIDENCE_NOT_FOUND",
+    "message": "Evidence not found.",
+    "details": {},
+    "request_id": "req_xxx"
+  }
+}
+```
+
+### POST /api/v1/agent/evidence/search
+
+Agent 专用证据检索接口。它只返回可引用证据片段和定位线索，不生成最终回答。
 
 请求：
 
@@ -466,17 +489,22 @@ Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`�
 {
   "query": "What is the main result?",
   "paper_ids": ["paper_xxx"],
+  "corpus_ids": [],
   "scope": "scientific",
   "intent": "main_result",
   "top_k": 10,
-  "sub_queries": 0,
-  "score_threshold": 0.65,
+  "score_threshold": null,
+  "max_per_paper": 3,
+  "diversify_by_paper": true,
   "filters": {
-    "section_types": ["abstract", "results", "discussion", "conclusion"],
-    "modalities": ["text", "figure", "table", "formula"],
-    "year_from": 2020,
-    "year_to": 2026,
-    "lang": "en"
+    "paper_ids": ["paper_xxx"],
+    "modality": ["text", "figure", "table", "formula"],
+    "section": ["results"]
+  },
+  "include": {
+    "paper_metadata": true,
+    "score_breakdown": false,
+    "assets": true
   }
 }
 ```
@@ -485,20 +513,28 @@ Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`�
 
 ```json
 {
+  "schema_version": "agent_search.v1",
+  "request_id": "req_xxx",
   "query": "What is the main result?",
+  "resolved_scope": "scientific",
   "resolved_intent": "main_result",
-  "scope": "scientific",
+  "retrieval_mode": "dense",
   "hits": [
     {
-      "paper_id": "paper_xxx",
-      "paper_title": "Paper Title",
+      "paper": {
+        "paper_id": "paper_xxx",
+        "title": "Paper Title",
+        "authors": [],
+        "year": 2024,
+        "doi": null,
+        "venue": null
+      },
       "evidence_id": "paper_xxx_p5_b128",
       "representation_id": "paper_xxx_p5_b128_weak",
       "chunk": "...",
       "quote": "...",
       "score": 0.87,
-      "section_type": "results",
-      "semantic_role": "main_body",
+      "confidence": "high",
       "retrieval_scope": "scientific",
       "modality": "text",
       "page": 5,
@@ -506,137 +542,58 @@ Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`�
       "source_location": {
         "paper_id": "paper_xxx",
         "evidence_id": "paper_xxx_p5_b128",
+        "representation_id": "paper_xxx_p5_b128_weak",
         "page": 5,
-        "bbox": [80, 120, 520, 300]
+        "bbox": [80, 120, 520, 300],
+        "block_order": 128,
+        "char_start": null,
+        "char_end": null,
+        "asset_id": null
       },
-      "content_api": "/agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2"
-    }
-  ]
-}
-```
-
-### GET /agent/content
-
-根据 evidence anchor 读取上下文。短期可封装 `/evidence/{evidence_id}/context`。参考 Sciverse `content(doc_id, offset, limit)` 的理念：Search 不返回大段全文，Content 专门用于核验与扩展上下文。
-
-```http
-GET /agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2
-```
-
-返回建议：
-
-```json
-{
-  "paper_id": "paper_xxx",
-  "evidence_id": "paper_xxx_p5_b128",
-  "current": {
-    "quote": "...",
-    "representation_text": "...",
-    "section_type": "results",
-    "page": 5,
-    "bbox": [80, 120, 520, 300]
-  },
-  "before_blocks": [],
-  "after_blocks": [],
-  "reference_sentences": [],
-  "asset_refs": [
-    {
-      "asset_id": "asset_fig3",
-      "asset_type": "figure",
-      "label": "Figure 3",
-      "resource_api": "/agent/resources/asset_fig3"
+      "content_url": "/api/v1/agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2",
+      "source_url": "/api/v1/agent/source/paper_xxx_p5_b128",
+      "asset_refs": []
     }
   ],
-  "context_text": "...",
-  "context_hash": "sha256..."
+  "warnings": []
 }
 ```
 
-中期可新增 Sciverse-style offset 版本：
+### GET /api/v1/agent/content
+
+根据 evidence anchor 读取 block-level 上下文。
 
 ```http
-GET /papers/{paper_id}/content?offset=24000&limit=2000
+GET /api/v1/agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2&include_assets=true
 ```
 
-返回：
+`before` / `after` 会传入 context builder 生效；`before_blocks` 先取当前块前最近的 N 个 block，再按 `block_order` 升序返回，便于 Agent 按阅读顺序拼接上下文。`current.quote` 通过 evidence modality 生成：text 使用原文，figure/table 优先 caption/表头摘要，formula 优先 LaTeX/content；`context_text` 必须包含完整 `current.quote`。
+
+多模态 evidence 有 `asset_path` 时会返回临时 `asset_refs`。当前资源仍是 metadata resource，`download_available=false`，正式二进制下载留到 Resource API 实体化阶段。
+
+### POST /api/v1/agent/evidence_pack
+
+生成主 Agent 可直接使用的证据包。主数据字段是 `items`，`evidence_markdown` 只是 prompt 友好格式。
 
 ```json
 {
-  "paper_id": "paper_xxx",
-  "offset": 24000,
-  "text": "...",
-  "chars_returned": 2000,
-  "next_offset": 26000,
-  "more": true,
-  "covered_evidence_ids": ["paper_xxx_p5_b128"]
-}
-```
-
-### POST /agent/evidence_pack
-
-生成 Agent 可直接注入 prompt 的证据包。短期可封装 `/evidence/context_pack` 并补充 `claim`、`confidence`、`verified`、`evidence_markdown`、`source_location`、`context`。
-
-参考 Sciverse Evidence Pack cookbook，Evidence Pack 至少要标准化：
-
-```text
-claim
-quote
-doc_id/paper_id
-chunk_id/evidence_id
-offset 或 page/bbox
-title
-year
-confidence
-```
-
-请求：
-
-```json
-{
+  "schema_version": "evidence_pack.v2",
+  "pack_id": "pack_xxx",
+  "request_id": "req_xxx",
   "mode": "query",
   "query": "What is the main result?",
-  "claims": [],
-  "paper_ids": ["paper_xxx"],
-  "top_k": 8,
-  "score_threshold": 0.65,
-  "need_content": true,
-  "need_verification": true,
-  "need_multimodal_assets": true,
-  "max_tokens": 6000
-}
-```
-
-`mode` 支持：
-
-```text
-query   先按问题检索，再打包 top evidence。
-claims  对 claims 中每条 claim 分别检索、核验、打包。
-```
-
-返回建议：
-
-```json
-{
-  "query": "What is the main result?",
-  "evidence_pack": [
+  "items": [
     {
       "citation_key": "[E1]",
-      "claim": "What is the main result?",
+      "claim_id": "query_001",
+      "claim": null,
+      "query": "What is the main result?",
       "quote": "...",
       "paper_id": "paper_xxx",
       "evidence_id": "paper_xxx_p5_b128",
       "representation_id": "paper_xxx_p5_b128_weak",
-      "title": "Paper Title",
-      "year": 2024,
-      "section_type": "results",
-      "modality": "text",
       "support_type": "direct",
-      "verified": true,
       "confidence": 0.86,
-      "usable_summary": "...",
-      "context": "...",
-      "page": 5,
-      "bbox": [80, 120, 520, 300],
       "source_location": {
         "paper_id": "paper_xxx",
         "evidence_id": "paper_xxx_p5_b128",
@@ -647,130 +604,104 @@ claims  对 claims 中每条 claim 分别检索、核验、打包。
     }
   ],
   "evidence_markdown": "### [E1] ...",
-  "citations": [],
-  "unverified_claims": [],
-  "insufficient_evidence": false
+  "coverage": {
+    "total_hits": 8,
+    "used_items": 4,
+    "insufficient_evidence": false,
+    "unsupported_claims": [],
+    "weakly_supported_claims": []
+  },
+  "warnings": []
 }
 ```
 
-约束：
+Evidence Pack v2 规则：
 
-- `quote` 必须来自原文 evidence/content，不允许由 LLM 改写。
-- `confidence` 可先用 search score，后续叠加来源权威性、content 验证、NLI 支持度。
-- 证据不足时设置 `insufficient_evidence=true`，不要强行拼 evidence。
+- query mode 使用 `claim_id=query_001`、`claim=null`、`query=<原问题>`，不把问题句伪装成 claim。
+- claims mode 每个 claim 独立检索，一个 claim 可对应多条 evidence。
+- `citation_key` 在 token 预算裁剪后按最终 items 重新编号，`evidence_markdown` 只从最终 JSON items 生成。
+- `support_type` 在 Agent 层归一化为 `direct`、`background`、`unsupported`；`direct` 且分数不低于内部 verification threshold 时才 `verified=true`。
+- Context Pack LLM 请求使用 `response_format={"type":"json_object"}`，提示词要求顶层 `items`，并给出 EXAMPLE INPUT / EXAMPLE JSON OUTPUT；后端仍兼容模型返回顶层 array、`evidence` 或 `results` key，并通过 Pydantic 校验 `items`。
 
-### POST /agent/citation_grounding
+### POST /api/v1/agent/citation_grounding
 
-给主 Agent 草稿答案逐句补引用。参考 Sciverse Citation Grounding cookbook：草稿拆 claim，逐条 search，读取 content 验证，无法验证标 `unverified`。
-
-请求：
-
-```json
-{
-  "draft_answer": "本文方法在强光下误差显著下降。该方法使用 APD 接收器。",
-  "paper_ids": ["paper_xxx"],
-  "top_k_per_claim": 5,
-  "score_threshold": 0.65,
-  "verification": {
-    "method": "llm_nli",
-    "strictness": "normal"
-  }
-}
-```
-
-返回建议：
+给主 Agent 草稿答案逐 claim 补引用。主字段是 `claims`。
 
 ```json
 {
-  "grounded_answer": "本文方法在强光下误差显著下降 [E1]。该方法使用 APD 接收器 [unverified]。",
-  "citations": [
+  "schema_version": "citation_grounding.v1",
+  "request_id": "req_xxx",
+  "grounded_answer": "本文方法在强光下误差显著下降 [E1]。",
+  "claims": [
     {
-      "citation_key": "[E1]",
-      "claim": "本文方法在强光下误差显著下降",
-      "evidence_id": "paper_xxx_p6_b18",
-      "quote": "...",
-      "verified": true,
+      "claim_id": "claim_001",
+      "claim_text": "本文方法在强光下误差显著下降",
+      "verdict": "verified",
       "support_type": "direct",
-      "confidence": 0.82,
-      "source_location": {
-        "paper_id": "paper_xxx",
-        "page": 6,
-        "bbox": [100, 200, 500, 260]
-      }
+      "citation_keys": ["[E1]"],
+      "evidence": []
     }
   ],
-  "unverified_claims": [
-    {
-      "claim": "该方法使用 APD 接收器",
-      "reason": "No supporting evidence above threshold."
-    }
-  ]
+  "warnings": []
 }
 ```
 
-### GET /agent/source/{evidence_id}
-
-根据 evidence_id 回源 PDF、页码、bbox、quote、page image 和 asset。短期可封装 `/citations/{evidence_id}`。
-
-### GET /agent/resources/{asset_id}
-
-读取 figure/table/formula/PDF page image 等资源。参考 Sciverse `resource(file_name=...)`：该接口只返回二进制资源，不负责解释图片；图表理解由上层多模态模型或 EnrichmentService 完成。
-
-安全规则：
+`verdict` 固定为：
 
 ```text
-asset_id 必须来自系统记录；
-不接受任意绝对路径；
-不接受 ..；
-不接受反斜杠；
-不接受外部 URL；
-校验 MIME type；
-404 时允许降级为 PDF page/bbox 回源。
+verified
+partially_supported
+contradicted
+unverified
 ```
 
-响应：
+### GET /api/v1/agent/source/{evidence_id}
 
-```text
-Content-Type: image/png | image/jpeg | application/pdf
-Content-Disposition: inline; filename="fig3.png"
-body: binary
-```
+根据 evidence_id 回源 PDF、页码、bbox、quote 和高亮信息。
 
-### GET /papers/{paper_id}/figures
+### GET /api/v1/agent/resources/{asset_id}
+
+当前返回 resource metadata 和预留 `download_url`，不直接传输二进制。二进制下载、安全路径校验、MIME 白名单属于后续 Source / Resource 实体化阶段。
+
+### POST /api/v1/papers/meta_search
+
+论文级检索接口，只用于找论文，不用于回答论文内容。内容型问题必须继续走 `/api/v1/agent/evidence/search` 和 `/api/v1/agent/evidence_pack`。
+
+### GET /api/v1/papers/{paper_id}/content
+
+Sciverse-style offset content 预留接口。当前使用 evidence block 拼接近似全文 offset，后续替换为 `PaperContentSpan`。
+
+### GET /api/v1/papers/{paper_id}/figures
 
 列出论文图资源和对应 evidence。
 
-### GET /papers/{paper_id}/tables
+### GET /api/v1/papers/{paper_id}/tables
 
 列出论文表格资源和对应 evidence。
 
-### GET /papers/{paper_id}/formulas
+### GET /api/v1/papers/{paper_id}/formulas
 
 列出论文公式资源和对应 evidence。
-
-### POST /papers/meta_search
-
-论文级检索接口，只用于找论文，不用于回答论文内容。内容型问题必须继续走 `/agent/evidence/search` 和 `/agent/evidence_pack`。
 
 ## Phase 9.5 当前实现状态
 
 更新时间：2026-07-09。
 
-当前 Agent API 已完成第一版注册与实现：
+当前 Agent API 已完成契约冻结：
 
-- `/agent/evidence/search`：可用，封装 dense evidence search，并补 `source_location`、`content_api`、`asset_refs`。
-- `/agent/content`：可用，封装 block-level evidence context，并返回 current、before/after blocks、reference_sentences、spatial_neighbors、context_text。
-- `/agent/evidence_pack`：可用，支持 `query` 模式；`claims` 模式已预留并以逐 claim 聚合方式实现。
-- `/agent/citation_grounding`：可用，当前为规则版 claim splitting + search + score threshold 验证。
-- `/agent/source/{evidence_id}`：可用，封装 citation resolve，并补标准 `source_location`。
-- `/agent/resources/{asset_id}`：已注册，当前返回已登记 `asset_path` 的资源定位信息，不直接传输二进制。
-- `/papers/meta_search`：已注册，当前为本地 metadata 检索。
-- `/papers/{paper_id}/content`：已注册，当前用 evidence block 拼接近似全文 offset。
-- `/papers/{paper_id}/figures`、`/tables`、`/formulas`：已注册，当前按 `EvidenceUnit.modality` 枚举资源 evidence。
+- `/api/v1/agent/evidence/search`：可用，封装 dense evidence search，并补 `source_location`、`content_url`、`source_url`、`asset_refs`。
+- `/api/v1/agent/content`：可用，封装 block-level evidence context，并返回 current、before/after blocks、reference_sentences、spatial_neighbors、context_text。
+- `/api/v1/agent/evidence_pack`：可用，主字段为 `items`，支持 `query` 与 `claims` 模式。
+- `/api/v1/agent/citation_grounding`：可用，主字段为 `claims`，当前为规则版 claim splitting + search + score threshold 验证。
+- `/api/v1/agent/source/{evidence_id}`：可用，封装 citation resolve，并补 `highlight`。
+- `/api/v1/agent/resources/{asset_id}`：已注册，当前返回已登记 `asset_path` 的资源定位信息和预留 `download_url`。
+- `/api/v1/papers/meta_search`：已注册，当前为本地 metadata 检索。
+- `/api/v1/papers/{paper_id}/content`：已注册，当前用 evidence block 拼接近似全文 offset。
+- `/api/v1/papers/{paper_id}/figures`、`/tables`、`/formulas`：已注册，当前按 `EvidenceUnit.modality` 枚举资源 evidence。
 
 后端验证：
 
 ```text
 ruff check .        passed
-pytest              119 passed, 1 skipped
+pytest              121 passed, 1 skipped
 ```

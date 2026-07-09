@@ -13,13 +13,29 @@ from app.schemas.evidence import (
 )
 
 
+class AgentApiMeta(BaseModel):
+    schema_version: str
+    request_id: str
+
+
+class AgentError(BaseModel):
+    code: str
+    message: str
+    details: dict = Field(default_factory=dict)
+    request_id: str
+
+
+class AgentErrorResponse(BaseModel):
+    error: AgentError
+
+
 class AgentCapabilityInfo(BaseModel):
     name: str
     status: Literal["implemented", "partial", "reserved"]
     detail: str | None = None
 
 
-class AgentSourceLocation(BaseModel):
+class SourceLocation(BaseModel):
     paper_id: str
     evidence_id: str
     representation_id: str | None = None
@@ -27,28 +43,59 @@ class AgentSourceLocation(BaseModel):
     bbox: list[float] | None = None
     bbox_normalized: list[float] | None = None
     block_order: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
+    asset_id: str | None = None
     asset_path: str | None = None
 
 
-class AgentAssetRef(BaseModel):
+AgentSourceLocation = SourceLocation
+
+
+class PaperBrief(BaseModel):
+    paper_id: str
+    title: str | None = None
+    authors: list[dict] | list[str] | None = None
+    year: int | None = None
+    doi: str | None = None
+    venue: str | None = None
+
+
+class AssetRef(BaseModel):
     asset_id: str
     asset_type: str
     label: str | None = None
     file_name: str | None = None
     evidence_id: str
     resource_api: str
+    download_available: bool = False
+
+
+AgentAssetRef = AssetRef
+
+
+class AgentIncludeOptions(BaseModel):
+    paper_metadata: bool = True
+    score_breakdown: bool = False
+    assets: bool = True
 
 
 class AgentEvidenceSearchRequest(BaseModel):
     query: str = Field(min_length=1)
+    paper_ids: list[str] = Field(default_factory=list)
+    corpus_ids: list[str] = Field(default_factory=list)
     top_k: int = Field(default=10, ge=1, le=50)
     filters: EvidenceFilters | None = None
-    scope: SearchScope | None = None
+    scope: SearchScope | None = "scientific"
     intent: SearchIntent = "auto"
-    score_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_per_paper: int | None = Field(default=3, ge=1, le=50)
+    diversify_by_paper: bool = True
+    include: AgentIncludeOptions = Field(default_factory=AgentIncludeOptions)
 
 
-class AgentEvidenceHit(BaseModel):
+class EvidenceHit(BaseModel):
+    paper: PaperBrief
     paper_id: str
     paper_title: str | None = None
     evidence_id: str
@@ -67,11 +114,18 @@ class AgentEvidenceHit(BaseModel):
     bbox: list[float] | None = None
     block_order: int | None = None
     source_location: AgentSourceLocation
-    content_api: str
+    confidence: Literal["high", "medium", "low"] = "low"
+    score_breakdown: dict | None = None
+    content_url: str
+    source_url: str
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
 
 
-class AgentEvidenceSearchResponse(BaseModel):
+AgentEvidenceHit = EvidenceHit
+
+
+class AgentEvidenceSearchResponse(AgentApiMeta):
+    schema_version: str = "agent_search.v1"
     query: str
     embedding_model: str
     resolved_scope: str | None = None
@@ -79,12 +133,15 @@ class AgentEvidenceSearchResponse(BaseModel):
     retrieval_mode: str = "dense"
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     hits: list[AgentEvidenceHit]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class AgentCurrentEvidence(BaseModel):
     evidence_id: str
+    representation_id: str | None = None
     quote: str
     section: str | None = None
+    section_path: list[str] = Field(default_factory=list)
     label: str | None = None
     caption: str | None = None
     page: int | None = None
@@ -93,7 +150,9 @@ class AgentCurrentEvidence(BaseModel):
     source_location: AgentSourceLocation
 
 
-class AgentContentResponse(BaseModel):
+class AgentContentResponse(AgentApiMeta):
+    schema_version: str = "agent_content.v1"
+    paper: PaperBrief
     paper_id: str
     paper_title: str | None = None
     evidence_id: str
@@ -107,6 +166,7 @@ class AgentContentResponse(BaseModel):
     context_text: str
     context_hash: str
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class AgentEvidencePackRequest(BaseModel):
@@ -116,7 +176,7 @@ class AgentEvidencePackRequest(BaseModel):
     top_k: int = Field(default=8, ge=1, le=50)
     score_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
     filters: EvidenceFilters | None = None
-    scope: SearchScope | None = None
+    scope: SearchScope | None = "scientific"
     intent: SearchIntent = "auto"
     need_summary: bool = True
     need_references: bool = True
@@ -125,7 +185,9 @@ class AgentEvidencePackRequest(BaseModel):
 
 
 class AgentEvidencePackItem(BaseModel):
-    claim: str
+    claim_id: str | None = None
+    claim: str | None = None
+    query: str | None = None
     citation_key: str
     paper_id: str
     paper_title: str | None = None
@@ -145,14 +207,24 @@ class AgentEvidencePackItem(BaseModel):
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
 
 
-class AgentEvidencePackResponse(BaseModel):
+class AgentEvidencePackCoverage(BaseModel):
+    total_hits: int
+    used_items: int
+    insufficient_evidence: bool
+    unsupported_claims: list[str] = Field(default_factory=list)
+    weakly_supported_claims: list[str] = Field(default_factory=list)
+
+
+class AgentEvidencePackResponse(AgentApiMeta):
+    schema_version: str = "evidence_pack.v2"
+    pack_id: str
     mode: Literal["query", "claims"]
     query: str | None = None
     embedding_model: str | None = None
-    evidence_pack: list[AgentEvidencePackItem]
+    items: list[AgentEvidencePackItem]
     evidence_markdown: str
     references: list[ContextPackReference] = Field(default_factory=list)
-    insufficient_evidence: bool
+    coverage: AgentEvidencePackCoverage
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -179,22 +251,43 @@ class AgentGroundedCitation(BaseModel):
     source_location: AgentSourceLocation
 
 
-class AgentUnverifiedClaim(BaseModel):
-    claim: str
+class AgentClaimEvidence(BaseModel):
+    citation_key: str
+    evidence_id: str
+    representation_id: str | None = None
+    quote: str
+    source_location: AgentSourceLocation
+
+
+class AgentGroundedClaim(BaseModel):
+    claim_id: str
+    claim_text: str
+    verdict: Literal["verified", "partially_supported", "contradicted", "unverified"]
+    support_type: str
+    citation_keys: list[str] = Field(default_factory=list)
+    evidence: list[AgentClaimEvidence] = Field(default_factory=list)
     reason: str
     best_score: float | None = None
 
 
-class AgentCitationGroundingResponse(BaseModel):
+class AgentCitationGroundingResponse(AgentApiMeta):
+    schema_version: str = "citation_grounding.v1"
     grounded_answer: str
-    citations: list[AgentGroundedCitation] = Field(default_factory=list)
-    unverified_claims: list[AgentUnverifiedClaim] = Field(default_factory=list)
+    claims: list[AgentGroundedClaim] = Field(default_factory=list)
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
-class AgentSourceResponse(BaseModel):
+class AgentSourceHighlight(BaseModel):
+    page: int | None = None
+    bbox: list[float] | None = None
+
+
+class AgentSourceResponse(AgentApiMeta):
+    schema_version: str = "source.v1"
     evidence_id: str
     paper_id: str
+    paper_title: str | None = None
     pdf_path: str | None = None
     pdf_url: str | None = None
     page: int | None = None
@@ -205,14 +298,21 @@ class AgentSourceResponse(BaseModel):
     page_size: list[float] | None = None
     quote: str
     source_location: AgentSourceLocation
+    asset_refs: list[AgentAssetRef] = Field(default_factory=list)
+    highlight: AgentSourceHighlight
+    warnings: list[str] = Field(default_factory=list)
 
 
-class AgentResourceResponse(BaseModel):
+class AgentResourceResponse(AgentApiMeta):
+    schema_version: str = "resource.v1"
     asset_id: str
     asset_type: str | None = None
     evidence_id: str | None = None
     paper_id: str | None = None
+    label: str | None = None
+    mime_type: str | None = None
     file_name: str | None = None
+    download_url: str | None = None
     source_location: AgentSourceLocation | None = None
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -238,7 +338,8 @@ class PaperMetaSearchItem(BaseModel):
     score: float | None = None
 
 
-class PaperMetaSearchResponse(BaseModel):
+class PaperMetaSearchResponse(AgentApiMeta):
+    schema_version: str = "paper_meta_search.v1"
     query: str | None = None
     total: int
     limit: int
@@ -248,7 +349,8 @@ class PaperMetaSearchResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class PaperOffsetContentResponse(BaseModel):
+class PaperOffsetContentResponse(AgentApiMeta):
+    schema_version: str = "paper_offset_content.v1"
     paper_id: str
     offset: int
     limit: int
@@ -270,7 +372,8 @@ class PaperResourceItem(BaseModel):
     source_location: AgentSourceLocation
 
 
-class PaperResourceListResponse(BaseModel):
+class PaperResourceListResponse(AgentApiMeta):
+    schema_version: str = "paper_resource_list.v1"
     paper_id: str
     resource_type: Literal["figures", "tables", "formulas"]
     total: int

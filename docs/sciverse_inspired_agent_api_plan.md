@@ -5,27 +5,28 @@
 
 ## 1. 结论
 
-当前项目已经越过最小 RAG 闭环，正处在：
+当前项目已经越过最小 RAG 闭环，并且 Phase 9.5.1 Agent API Contract Freeze 已落地，正处在：
 
 ```text
 结构化 Evidence IR 已经落地
 → Representation 重构已落地
 → retrieval_scope / retrieval_policy 已开始生效
-→ 还缺 Sciverse-style Agent API 产品化封装
+→ /api/v1 Agent-facing API 契约已冻结
+→ 下一步进入 Agent 检索/上下文/证据包 hardening
 ```
 
-因此下一阶段不应该直接把主线放到“完整 GROBID P2 bbox overlap 对齐”或“完整 P3 hybrid/rerank”，而应该先做：
+因此下一阶段不应该直接把主线放到“完整 GROBID P2 bbox overlap 对齐”或“完整 P3 hybrid/rerank”，而应该按四条并行但有优先级的主线推进：
 
 ```text
-1. 稳定新 IR / EvidenceUnit / Representation / retrieval_scope
-2. 把现有 /evidence/search、/evidence/{id}/context、/evidence/context_pack 封装成 /agent/* API
-3. 并行推进 GROBID P2-L1/L2 结构增强
-4. 再进入 P3 hybrid/rerank、figure-level/panel-level 和 query intent 扩展
+1. Agent API hardening：Search、Content、Evidence Pack、Citation Grounding。
+2. 导入解析增强：MinerU/GROBID、P2-L1/L2、解析质量和 artifact 管理。
+3. 向量化增量更新：按 representation/text_hash 判断是否重建 embedding。
+4. Resource 多模态实体化：asset registry、安全下载、page image、figure/table/formula 资源。
 ```
 
 一句话：
 
-> P2 和 P3 都还需要做，但“完整 P2”不应该成为模仿 Sciverse Agent API 的前置条件。
+> P2、P3 和 Resource 都还需要做，但“完整 P2-L3 bbox overlap”不应该成为 Agent API hardening 的前置条件。
 
 ## 2. Sciverse 公开文档里最值得参考的模式
 
@@ -1513,20 +1514,20 @@ modality intent routing
 
 ### 16.1 已完成
 
-Phase 9.5 第一版已经按“薄封装 + 稳定 Agent 协议 + 后续能力预留”的方式落地：
+Phase 9.5.1 已经按“直接替换旧 Agent 路径 + 冻结稳定契约 + 后续能力预留”的方式落地：
 
 ```text
-/agent/evidence/search
-/agent/content
-/agent/evidence_pack
-/agent/citation_grounding
-/agent/source/{evidence_id}
-/agent/resources/{asset_id}
-/papers/meta_search
-/papers/{paper_id}/content
-/papers/{paper_id}/figures
-/papers/{paper_id}/tables
-/papers/{paper_id}/formulas
+POST /api/v1/agent/evidence/search
+GET  /api/v1/agent/content
+POST /api/v1/agent/evidence_pack
+POST /api/v1/agent/citation_grounding
+GET  /api/v1/agent/source/{evidence_id}
+GET  /api/v1/agent/resources/{asset_id}
+POST /api/v1/papers/meta_search
+GET  /api/v1/papers/{paper_id}/content
+GET  /api/v1/papers/{paper_id}/figures
+GET  /api/v1/papers/{paper_id}/tables
+GET  /api/v1/papers/{paper_id}/formulas
 ```
 
 新增实现文件：
@@ -1551,13 +1552,34 @@ search
 
 并且每个 Agent-facing evidence hit / pack item 都有稳定的 `source_location`，可回到 `paper_id`、`evidence_id`、`page`、`bbox`、`block_order` 和 `asset_path`。
 
+Phase 9.5.1 已冻结的契约包括：
+
+```text
+schema_version
+request_id
+统一 Agent-facing 业务错误格式
+paper / source_location / asset_refs
+content_url / source_url 使用 /api/v1 路径
+Evidence Pack 主字段 items
+Citation Grounding 主字段 claims
+Source highlight
+Resource metadata + download_url 预留
+```
+
+旧的 `/agent/*` 不再注册为稳定入口；旧的 `/papers/meta_search` 也不再作为 Agent-facing 稳定路径。
+
 ### 16.2 已预留但仍是 partial 的能力
 
-- `/agent/resources/{asset_id}`：当前返回 evidence asset 定位信息，不直接传输二进制资源；安全下载、MIME 校验、page image、panel crop 后续实现。
-- `/papers/{paper_id}/content`：当前用 evidence block 拼接近似全文 offset；后续替换为 `PaperContentSpan` 或稳定 char span。
-- `/papers/meta_search`：当前只做本地 metadata 检索；facets、freshness、Crossref/OpenAlex/Semantic Scholar 接入后续实现。
-- `/agent/citation_grounding`：当前使用规则拆句和 `score_threshold` 验证；后续接入 LLM/NLI、rerank 和 claim graph。
+- `/api/v1/agent/evidence/search`：已有 `score_threshold`、去重、`max_per_paper` 和 `confidence`；`diversify_by_paper` 仍是协议字段，后续需要做真正的多论文 round-robin / quota 分散召回。
+- `/api/v1/agent/content`：当前仍复用 `EvidenceContextBuilder` 的默认 block window；`before/after` 参数已保留但底层尚未完全按请求窗口裁剪。
+- `/api/v1/agent/evidence_pack`：已切换为 `items`、`pack_id`、`coverage`；quote/content 原文核验、多证据支持一个 claim 仍需增强。
+- `/api/v1/agent/citation_grounding`：当前使用规则拆句和 `score_threshold` 验证；后续接入 LLM/NLI、rerank 和 claim graph。
+- `/api/v1/agent/resources/{asset_id}`：当前返回 evidence asset 定位信息和预留 `download_url`，不直接传输二进制资源；安全下载、MIME 校验、page image、panel crop 后续实现。
+- `/api/v1/papers/{paper_id}/content`：当前用 evidence block 拼接近似全文 offset；后续替换为 `PaperContentSpan` 或稳定 char span。
+- `/api/v1/papers/meta_search`：当前只做本地 metadata 检索；facets、freshness、Crossref/OpenAlex/Semantic Scholar 接入后续实现。
 - `claims` 模式 evidence pack：当前按 claim 逐条检索聚合；后续可升级为并发构建、多证据合并和 claim-level citation graph。
+- Embedding 增量更新：当前支持按 paper 重建和按 `representation_ids` 重建，重建时会替换目标 representation 的当前 embedding；后续需要按 `text_hash` 判断未变化 representation 并跳过。
+- 导入解析链路：MinerU zip 已有安全解压，GROBID fusion 已有轻量传播；后续需要补 parse quality、artifact registry、失败恢复和 P2-L1/L2 对齐。
 
 ### 16.3 验证状态
 
@@ -1572,16 +1594,234 @@ backend/tests/test_agent_reserved_routes.py
 
 ```text
 ruff check .        passed
-pytest              119 passed, 1 skipped
+pytest              121 passed, 1 skipped
 ```
 
 ### 16.4 下一步建议
 
-Phase 9.5 已可作为 Agent 工具层第一版使用。下一步建议进入：
+Phase 9.5.1 已可作为 Agent 工具层契约版使用。下一步建议进入：
 
 ```text
-1. P2-L1/L2：继续加强 GROBID body/back/listBibl、section_path、citation marker 对齐。
-2. Phase 10：hybrid search、rerank、score fusion、evidence dedup。
-3. Resource API 实体化：安全读取 figure/table/formula/page image 二进制资源。
-4. PaperContentSpan：把当前 block 拼接 offset content 升级为稳定全文 char span。
+1. Phase 9.5.2：Agent Evidence Search Hardening。
+2. Phase 9.5.3：Agent Content Hardening。
+3. Phase 9.5.4：Evidence Pack v2。
+4. Phase 9.7：向量化增量更新，先避免后续解析/多模态迭代反复全量重算 embedding。
+5. Phase 9.6：导入解析增强，补 P2-L1/L2、parse quality、artifact registry。
+6. Phase 9.5.6：Resource API 实体化，安全读取 figure/table/formula/page image 二进制资源。
+7. Phase 9.5.5：Citation Grounding v2，在 Search/Content/Evidence Pack 更稳后再增强逐句引用。
+8. Phase 10：Hybrid Search + Rerank。
+9. Phase 10.5：Evidence Evaluation。
+10. Phase 11：Resource + Multimodal Evidence。
+11. Phase 12：Scientific Semantic Layer。
+```
+
+## 17. 后续 Phase 总计划
+
+### Phase 9.5.2：Agent Evidence Search Hardening
+
+目标：把 `/api/v1/agent/evidence/search` 从“契约稳定”升级为“主 Agent 可稳定依赖的检索入口”。
+
+当前实现：
+
+```text
+1. score_threshold 默认 0.0，仅用于 search hit filtering。
+2. confidence high / medium / low 阈值固定为 0.8 / 0.5。
+3. 默认 evidence_id 去重；同一 evidence 多 representation 只保留最高分结果。
+4. max_per_paper 在最终 hits enforce。
+5. diversify_by_paper=true 时做 paper bucket round-robin。
+6. scientific scope 默认强过滤 references、author_contributions、acknowledgements、funding、competing_interests、additional_information、header_footer。
+7. paper metadata、source_location、content_url、source_url 稳定返回。
+8. warnings 规范化：LOW_CONFIDENCE_RESULTS、EMPTY_RESULTS_AFTER_FILTERING、PARTIAL_DIVERSITY。
+9. include.score_breakdown=true 时返回 dense_score/final_score/confidence/representation_id。
+```
+
+验收：
+
+```text
+What is the main result? 不返回 references / author contributions。
+同一个 evidence_id 不重复出现。
+max_per_paper=1 时每篇论文最多 1 条。
+diversify_by_paper=true 时结果不会被单篇论文刷屏。
+每个 hit 都有 paper、source_location、content_url、source_url。
+```
+
+### Phase 9.5.3：Agent Content Hardening
+
+目标：让 search hit 可以被上下文核验。
+
+当前实现：
+
+```text
+1. current.quote 使用 build_source_quote(evidence)，按 modality 避免 figure/table 裸 JSON。
+2. before_blocks / after_blocks 严格按请求 before/after 返回；before 输出按 block_order 升序。
+3. context_text 必须包含完整 quote；预算优先裁剪邻近上下文。
+4. asset_refs 从 asset_path 生成临时 metadata resource，download_available=false。
+5. caption / figure / table / formula quote fallback 稳定。
+6. section_path fallback：section_path -> section_title -> section_type -> section -> []。
+7. 不引入 PaperContentSpan，保留后续 offset-level 替换空间。
+```
+
+验收：
+
+```text
+每个 search hit 的 content_url 都能成功返回。
+current.quote 必须来自 EvidenceUnit.content。
+before_blocks / after_blocks 顺序稳定。
+figure/table/formula evidence 能返回 asset_refs。
+context_text 必须包含 current.quote。
+```
+
+### Phase 9.5.4：Evidence Pack v2
+
+目标：让主 Agent 拿到标准证据包，而不是散乱 hits。
+
+当前实现：
+
+```text
+1. schema_version=evidence_pack.v2。
+2. query mode 输出 claim_id=query_001、claim=null、query=<原问题>。
+3. claims mode 每个 claim 独立检索，一个 claim 可有多条 evidence。
+4. citation_key 在最终裁剪后重编号，evidence_markdown 与 JSON items 一致。
+5. quote 使用 source quote helper，不信任 LLM 生成 quote。
+6. support_type 归一化为 direct / background / unsupported。
+7. verified=true 仅限 direct 且 score 达到 verification threshold。
+8. coverage 区分 unsupported_claims 与 weakly_supported_claims。
+9. Context Pack LLM JSON 输出采用 response_format={"type":"json_object"}、items 示例 prompt、Pydantic 校验，并兼容顶层 array/evidence/results。
+```
+
+### Phase 9.7：向量化增量更新优化
+
+目标：避免每次 evidence rebuild 后无差别重算 embedding。
+
+当前状态：
+
+```text
+EvidenceRepresentation 已有 text_hash。
+EvidenceEmbedding 已记录 representation_id、embedding_model、text_hash。
+EmbeddingIndexService 支持按 paper 重建和按 representation_ids 重建。
+当前 replace=True 会删除目标 representation 当前模型 embedding 后重建。
+```
+
+要做：
+
+```text
+1. build_for_paper 默认跳过 embedding_model + representation_id + text_hash 未变化的 embedding。
+2. 提供 force_rebuild 参数，显式全量重建。
+3. 清理 inactive/indexable=false 或 text_hash 已变化的 stale embedding。
+4. 返回 embedded_count、skipped_unchanged_count、skipped_not_indexable_count、deleted_stale_count。
+5. representation_ids 增量入口用于 enrichment 后只重建变化项。
+6. 为真实 PostgreSQL/pgvector 增加集成验证。
+```
+
+### Phase 9.6：导入解析与 P2-L1/L2 Structure Fusion
+
+目标：提升解析可复现性和结构干净度。
+
+要做：
+
+```text
+1. MinerU parsed artifact registry：记录 content_list、layout、zip、assets、mineru_result。
+2. parse quality 标记：pages、evidence_count、asset_count、ocr_enabled、fallback_reason。
+3. pdf_sha256 去重和重复入库处理。
+4. 解析失败恢复：保留 task error、允许 poll/resume/rebuild。
+5. GROBID body / back / listBibl 粗边界增强。
+6. references / acknowledgements / funding / competing interests / author contributions 修正。
+7. section_path 稳定化。
+8. citation marker 与 reference item 对齐。
+9. exact / substring / fuzzy text alignment。
+```
+
+暂时不做完整 P2-L3 bbox overlap alignment。
+
+### Phase 9.5.6：Source / Resource 实体化
+
+目标：让 PDF、图、表、公式资源真正可下载、可引用、可回源。
+
+要做：
+
+```text
+1. asset registry 正式化。
+2. GET /api/v1/agent/resources/{asset_id}/download。
+3. MIME 白名单。
+4. storage root 内安全路径校验。
+5. page image 支持。
+6. figure crop 支持。
+7. table html / markdown 支持。
+8. formula latex / crop 支持。
+9. source.highlight 与前端 PDF 高亮对齐。
+```
+
+### Phase 9.5.5：Citation Grounding v2
+
+目标：给草稿答案逐 claim 补引用，无法验证的内容明确标 `unverified`。
+
+要做：
+
+```text
+claim splitter 可替换。
+claim -> search -> content。
+verdict 支持 verified / partially_supported / contradicted / unverified。
+一个 claim 支持多个 evidence。
+grounded_answer 引用插入稳定。
+unsupported claim 不强行贴引用。
+```
+
+### Phase 10：Hybrid Search + Rerank
+
+目标：提升 evidence search 召回和排序质量。
+
+推荐流程：
+
+```text
+query
+→ intent detection
+→ scope / section / modality filter
+→ dense top N
+→ BM25/FTS top N
+→ RRF fusion
+→ rerank
+→ dedup
+→ max_per_paper / diversify_by_paper
+→ top_k
+```
+
+### Phase 10.5：Evidence Evaluation
+
+目标：建立小型评测集，让检索质量可测。
+
+指标：
+
+```text
+Recall@5 / Recall@10 / MRR
+references pollution rate
+back matter pollution rate
+citation grounding verified rate
+EvidencePack quote hit rate
+multi-paper diversity
+```
+
+### Phase 11：Resource + Multimodal Evidence
+
+目标：让图、表、公式成为一等 evidence。
+
+要做：
+
+```text
+Figure：caption weak representation、VLM representation、figure_type、key_observations、axis_info。
+Table：markdown/html、structured summary、metrics、methods、datasets、best_results。
+Formula：latex、formula_type、variables、role_in_paper、keywords。
+预留：panel-level evidence、table-cell evidence、formula sub-expression evidence。
+```
+
+### Phase 12：Scientific Semantic Layer
+
+目标：支持 AI Scientist 的高阶科研任务。
+
+要做：
+
+```text
+limitation / future_work / research_gap
+method / dataset / metric / baseline
+多论文对比矩阵
+evidence-backed hypothesis candidates
 ```

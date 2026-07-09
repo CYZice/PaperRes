@@ -244,3 +244,38 @@ def test_dashscope_complete_json_non_stream_request_shape() -> None:
     assert parsed == {"support_type": "direct"}
     assert "stream" not in http.calls[0][2]
     assert http.calls[0][4] is False
+
+
+def test_dashscope_complete_json_wraps_top_level_list() -> None:
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '[{"evidence_id":"e1","support_type":"direct"}]'
+                        }
+                    }
+                ]
+            }
+
+    class Http:
+        def post(self, url, headers, json, timeout, stream=False):
+            return Response()
+
+    gateway = DashScopeModelGateway(
+        make_settings(
+            model_provider="dashscope",
+            model_api_key="key",
+            model_base_url="https://example.test/v1/",
+            llm_stream=False,
+        ),
+        http_client=Http(),
+    )
+
+    parsed = gateway.complete_json("system", "user")
+
+    assert parsed == {"items": [{"evidence_id": "e1", "support_type": "direct"}]}

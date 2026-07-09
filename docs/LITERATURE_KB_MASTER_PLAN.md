@@ -1036,18 +1036,33 @@ agentic-search
 
 1. 新增 `/agent/evidence/search`，薄封装现有 `/evidence/search`，但返回稳定的 `source_location`。
 2. 新增 `/agent/content`，薄封装现有 `/evidence/{evidence_id}/context`，返回 current、before/after blocks、reference_sentences、assets、context_text。
-3. 新增 `/agent/evidence_pack`，薄封装 `/evidence/context_pack`，补充 `evidence_markdown`、`source_location`、可压缩上下文。
-4. 新增 `/agent/source/{evidence_id}`，薄封装 `/citations/{evidence_id}`。
-5. 预留 `/agent/resources/{asset_id}`，对 figure/table/formula/PDF page image 资源做统一回源。
-6. 新增或预留 `/papers/meta_search`，把论文级检索和证据级检索分开。
-7. 编写 Agent 使用约束：回答科研问题前先 search，高分证据再 content，最终只基于 evidence_pack 回答，每个 claim 必须绑定 evidence_id。
+3. 新增 `/agent/evidence_pack`，薄封装 `/evidence/context_pack`，补充 `claim`、`confidence`、`verified`、`evidence_markdown`、`source_location`、可压缩上下文。
+4. 新增 `/agent/citation_grounding`，支持草稿答案拆 claim、逐条检索、content 核验、verified/unverified 标注。
+5. 新增 `/agent/source/{evidence_id}`，薄封装 `/citations/{evidence_id}`。
+6. 预留 `/agent/resources/{asset_id}`，对 figure/table/formula/PDF page image 资源做统一回源。
+7. 新增或预留 `/papers/meta_search`，把论文级检索和证据级检索分开。
+8. 新增或预留 `/papers/{paper_id}/content?offset=&limit=`，中期支持 Sciverse-style 全文 offset 分段读取。
+9. 新增或预留 `/papers/{paper_id}/figures`、`/tables`、`/formulas`，让多模态资源可枚举。
+10. 编写 Agent 使用约束：回答科研问题前先 search，高分证据再 content，最终只基于 evidence_pack 回答，每个 claim 必须绑定 evidence_id。
 
 验收：
 
 - Agent 只调用 `/agent/*` 就能完成 `search -> content -> evidence_pack -> source resolve`。
 - 每个 search hit 至少包含 `paper_id`、`evidence_id`、`representation_id`、`page`、`bbox`、`score`、`retrieval_scope`。
-- 每个 evidence pack item 至少包含 `citation_key`、`quote`、`usable_summary`、`support_type`、`source_location`。
+- 每个 evidence pack item 至少包含 `claim`、`citation_key`、`quote`、`usable_summary`、`support_type`、`confidence`、`source_location`。
+- Citation Grounding 对无法验证的 claim 输出 `unverified_claims`，不能强行附会引用。
 - 引用点击可回到 PDF page/bbox 或 asset。
+- 多模态 evidence pack item 可带 `asset_refs`，资源通过 `/agent/resources/{asset_id}` 获取。
+
+当前实现状态（2026-07-09）：
+
+- Phase 9.5 第一版已落地，新增 `backend/app/api/routes/agent.py`、`backend/app/schemas/agent.py`、`backend/app/services/agent_api_service.py` 和 `backend/app/services/paper_agent_service.py`。
+- 已注册并实现 `/agent/evidence/search`、`/agent/content`、`/agent/evidence_pack`、`/agent/citation_grounding`、`/agent/source/{evidence_id}`。
+- 已注册 `/agent/resources/{asset_id}`，第一版返回已登记 `asset_path` 的资源定位信息；正式安全下载、MIME 校验、page image / panel crop 后续补齐。
+- 已注册并部分实现 `/papers/meta_search`、`/papers/{paper_id}/content`、`/papers/{paper_id}/figures`、`/papers/{paper_id}/tables`、`/papers/{paper_id}/formulas`。
+- 当前 `/papers/{paper_id}/content` 使用 evidence block 拼接近似全文 offset，后续可替换为 `PaperContentSpan`。
+- Citation Grounding 当前为规则版：拆 claim、检索、读取 content、按 `score_threshold` 标注 verified/unverified；LLM/NLI 验证后续接入。
+- 已新增 `test_agent_api.py` 和 `test_agent_reserved_routes.py`；后端全量测试通过：`119 passed, 1 skipped`。
 
 详细路线见 [`sciverse_inspired_agent_api_plan.md`](sciverse_inspired_agent_api_plan.md)。
 

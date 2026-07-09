@@ -2,7 +2,7 @@
 
 ## 已实现
 
-当前已实现的是 Evidence API 底座，不是最终 Agent API。核心链路为：
+当前已实现 Evidence API 底座，并已新增 Phase 9.5 Agent API 第一版。Evidence 内部调试链路为：
 
 ```text
 /evidence/search
@@ -11,7 +11,7 @@
 → /citations/{evidence_id}
 ```
 
-下一阶段会参考 Sciverse 的 `agentic-search -> content -> evidence markdown/resource` 形态，在不破坏现有接口的前提下新增 `/agent/*` 薄封装。详见本文末尾“下一阶段：Sciverse-style Agent API 草案”。
+Phase 9.5 已参考 Sciverse 的 `agentic-search -> content -> evidence markdown/resource` 形态，在不破坏现有接口的前提下新增 `/agent/*` 薄封装。详见本文末尾“Sciverse-style Agent API”。
 
 ## 鉴权
 
@@ -452,13 +452,13 @@ Context Pack 的 references 会优先使用 `citation_contexts -> paper_referenc
 
 - `POST /papers/batch_ingest`
 
-## 下一阶段：Sciverse-style Agent API 草案
+## Sciverse-style Agent API
 
-以下接口尚未实现，是下一阶段文档化目标。设计原则参考 Sciverse 公开文档中的 `agentic-search -> content -> evidence markdown/resource` 工作流：Search 只找证据锚点，Content 负责读上下文，Evidence Pack 负责给 Agent 组织可引用证据，Source/Resource 负责回源。
+以下接口已在 Phase 9.5 注册；其中 evidence search、content、evidence pack、citation grounding、source resolve 已可用，resource、offset content、meta search 和多模态枚举为第一版 partial 实现。设计原则参考 Sciverse 公开文档中的 `agentic-search -> content -> evidence markdown/resource` 工作流：Search 只找证据锚点，Content 负责读上下文，Evidence Pack 负责给 Agent 组织可引用证据，Source/Resource 负责回源。
 
 ### POST /agent/evidence/search
 
-Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`，但返回字段必须显式包含 source location。
+Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`，但返回字段必须显式包含 source location。参考 Sciverse `agentic-search`，它只返回可引用证据片段和定位线索，不生成最终回答。
 
 请求：
 
@@ -469,9 +469,14 @@ Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`�
   "scope": "scientific",
   "intent": "main_result",
   "top_k": 10,
+  "sub_queries": 0,
+  "score_threshold": 0.65,
   "filters": {
     "section_types": ["abstract", "results", "discussion", "conclusion"],
-    "modalities": ["text", "figure", "table", "formula"]
+    "modalities": ["text", "figure", "table", "formula"],
+    "year_from": 2020,
+    "year_to": 2026,
+    "lang": "en"
   }
 }
 ```
@@ -512,15 +517,196 @@ Agent 专用证据检索接口。它可以先薄封装当前 `/evidence/search`�
 
 ### GET /agent/content
 
-根据 evidence anchor 读取上下文。短期可封装 `/evidence/{evidence_id}/context`。
+根据 evidence anchor 读取上下文。短期可封装 `/evidence/{evidence_id}/context`。参考 Sciverse `content(doc_id, offset, limit)` 的理念：Search 不返回大段全文，Content 专门用于核验与扩展上下文。
 
 ```http
 GET /agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2
 ```
 
+返回建议：
+
+```json
+{
+  "paper_id": "paper_xxx",
+  "evidence_id": "paper_xxx_p5_b128",
+  "current": {
+    "quote": "...",
+    "representation_text": "...",
+    "section_type": "results",
+    "page": 5,
+    "bbox": [80, 120, 520, 300]
+  },
+  "before_blocks": [],
+  "after_blocks": [],
+  "reference_sentences": [],
+  "asset_refs": [
+    {
+      "asset_id": "asset_fig3",
+      "asset_type": "figure",
+      "label": "Figure 3",
+      "resource_api": "/agent/resources/asset_fig3"
+    }
+  ],
+  "context_text": "...",
+  "context_hash": "sha256..."
+}
+```
+
+中期可新增 Sciverse-style offset 版本：
+
+```http
+GET /papers/{paper_id}/content?offset=24000&limit=2000
+```
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxx",
+  "offset": 24000,
+  "text": "...",
+  "chars_returned": 2000,
+  "next_offset": 26000,
+  "more": true,
+  "covered_evidence_ids": ["paper_xxx_p5_b128"]
+}
+```
+
 ### POST /agent/evidence_pack
 
-生成 Agent 可直接注入 prompt 的证据包。短期可封装 `/evidence/context_pack` 并补充 `evidence_markdown`、`source_location`、`context`。
+生成 Agent 可直接注入 prompt 的证据包。短期可封装 `/evidence/context_pack` 并补充 `claim`、`confidence`、`verified`、`evidence_markdown`、`source_location`、`context`。
+
+参考 Sciverse Evidence Pack cookbook，Evidence Pack 至少要标准化：
+
+```text
+claim
+quote
+doc_id/paper_id
+chunk_id/evidence_id
+offset 或 page/bbox
+title
+year
+confidence
+```
+
+请求：
+
+```json
+{
+  "mode": "query",
+  "query": "What is the main result?",
+  "claims": [],
+  "paper_ids": ["paper_xxx"],
+  "top_k": 8,
+  "score_threshold": 0.65,
+  "need_content": true,
+  "need_verification": true,
+  "need_multimodal_assets": true,
+  "max_tokens": 6000
+}
+```
+
+`mode` 支持：
+
+```text
+query   先按问题检索，再打包 top evidence。
+claims  对 claims 中每条 claim 分别检索、核验、打包。
+```
+
+返回建议：
+
+```json
+{
+  "query": "What is the main result?",
+  "evidence_pack": [
+    {
+      "citation_key": "[E1]",
+      "claim": "What is the main result?",
+      "quote": "...",
+      "paper_id": "paper_xxx",
+      "evidence_id": "paper_xxx_p5_b128",
+      "representation_id": "paper_xxx_p5_b128_weak",
+      "title": "Paper Title",
+      "year": 2024,
+      "section_type": "results",
+      "modality": "text",
+      "support_type": "direct",
+      "verified": true,
+      "confidence": 0.86,
+      "usable_summary": "...",
+      "context": "...",
+      "page": 5,
+      "bbox": [80, 120, 520, 300],
+      "source_location": {
+        "paper_id": "paper_xxx",
+        "evidence_id": "paper_xxx_p5_b128",
+        "page": 5,
+        "bbox": [80, 120, 520, 300]
+      },
+      "asset_refs": []
+    }
+  ],
+  "evidence_markdown": "### [E1] ...",
+  "citations": [],
+  "unverified_claims": [],
+  "insufficient_evidence": false
+}
+```
+
+约束：
+
+- `quote` 必须来自原文 evidence/content，不允许由 LLM 改写。
+- `confidence` 可先用 search score，后续叠加来源权威性、content 验证、NLI 支持度。
+- 证据不足时设置 `insufficient_evidence=true`，不要强行拼 evidence。
+
+### POST /agent/citation_grounding
+
+给主 Agent 草稿答案逐句补引用。参考 Sciverse Citation Grounding cookbook：草稿拆 claim，逐条 search，读取 content 验证，无法验证标 `unverified`。
+
+请求：
+
+```json
+{
+  "draft_answer": "本文方法在强光下误差显著下降。该方法使用 APD 接收器。",
+  "paper_ids": ["paper_xxx"],
+  "top_k_per_claim": 5,
+  "score_threshold": 0.65,
+  "verification": {
+    "method": "llm_nli",
+    "strictness": "normal"
+  }
+}
+```
+
+返回建议：
+
+```json
+{
+  "grounded_answer": "本文方法在强光下误差显著下降 [E1]。该方法使用 APD 接收器 [unverified]。",
+  "citations": [
+    {
+      "citation_key": "[E1]",
+      "claim": "本文方法在强光下误差显著下降",
+      "evidence_id": "paper_xxx_p6_b18",
+      "quote": "...",
+      "verified": true,
+      "support_type": "direct",
+      "confidence": 0.82,
+      "source_location": {
+        "paper_id": "paper_xxx",
+        "page": 6,
+        "bbox": [100, 200, 500, 260]
+      }
+    }
+  ],
+  "unverified_claims": [
+    {
+      "claim": "该方法使用 APD 接收器",
+      "reason": "No supporting evidence above threshold."
+    }
+  ]
+}
+```
 
 ### GET /agent/source/{evidence_id}
 
@@ -528,8 +714,63 @@ GET /agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2
 
 ### GET /agent/resources/{asset_id}
 
-读取 figure/table/formula 等资源。短期可以先用 `asset_path` 和静态文件服务替代正式 `asset_id`。
+读取 figure/table/formula/PDF page image 等资源。参考 Sciverse `resource(file_name=...)`：该接口只返回二进制资源，不负责解释图片；图表理解由上层多模态模型或 EnrichmentService 完成。
+
+安全规则：
+
+```text
+asset_id 必须来自系统记录；
+不接受任意绝对路径；
+不接受 ..；
+不接受反斜杠；
+不接受外部 URL；
+校验 MIME type；
+404 时允许降级为 PDF page/bbox 回源。
+```
+
+响应：
+
+```text
+Content-Type: image/png | image/jpeg | application/pdf
+Content-Disposition: inline; filename="fig3.png"
+body: binary
+```
+
+### GET /papers/{paper_id}/figures
+
+列出论文图资源和对应 evidence。
+
+### GET /papers/{paper_id}/tables
+
+列出论文表格资源和对应 evidence。
+
+### GET /papers/{paper_id}/formulas
+
+列出论文公式资源和对应 evidence。
 
 ### POST /papers/meta_search
 
 论文级检索接口，只用于找论文，不用于回答论文内容。内容型问题必须继续走 `/agent/evidence/search` 和 `/agent/evidence_pack`。
+
+## Phase 9.5 当前实现状态
+
+更新时间：2026-07-09。
+
+当前 Agent API 已完成第一版注册与实现：
+
+- `/agent/evidence/search`：可用，封装 dense evidence search，并补 `source_location`、`content_api`、`asset_refs`。
+- `/agent/content`：可用，封装 block-level evidence context，并返回 current、before/after blocks、reference_sentences、spatial_neighbors、context_text。
+- `/agent/evidence_pack`：可用，支持 `query` 模式；`claims` 模式已预留并以逐 claim 聚合方式实现。
+- `/agent/citation_grounding`：可用，当前为规则版 claim splitting + search + score threshold 验证。
+- `/agent/source/{evidence_id}`：可用，封装 citation resolve，并补标准 `source_location`。
+- `/agent/resources/{asset_id}`：已注册，当前返回已登记 `asset_path` 的资源定位信息，不直接传输二进制。
+- `/papers/meta_search`：已注册，当前为本地 metadata 检索。
+- `/papers/{paper_id}/content`：已注册，当前用 evidence block 拼接近似全文 offset。
+- `/papers/{paper_id}/figures`、`/tables`、`/formulas`：已注册，当前按 `EvidenceUnit.modality` 枚举资源 evidence。
+
+后端验证：
+
+```text
+ruff check .        passed
+pytest              119 passed, 1 skipped
+```

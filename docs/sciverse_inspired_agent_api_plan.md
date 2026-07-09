@@ -712,3 +712,876 @@ GET /agent/source/{evidence_id}
 > 科研智能体的本地文献证据 API 层，负责 search、content、resource、evidence_pack、citation source resolve，而不是直接负责最终回答生成。
 
 Sciverse 最值得参考的就是这个边界：让文献库成为 Agent 的可信证据后端，而不是普通向量库。
+
+## 13. 指定 Sciverse 能力深度调研与本项目映射
+
+本节基于以下 Sciverse 公开页面整理：
+
+- [agentic-search API](https://sciverse.opendatalab.com/docs/sciverse/api/agentic-search)
+- [content API](https://sciverse.opendatalab.com/docs/sciverse/api/content)
+- [resource API](https://sciverse.opendatalab.com/docs/sciverse/api/resource)
+- [Evidence Pack cookbook](https://sciverse.opendatalab.com/docs/cookbook/evidence-pack)
+- [Citation Grounding cookbook](https://sciverse.opendatalab.com/docs/cookbook/citation-grounding)
+- [Scientific RAG cookbook](https://sciverse.opendatalab.com/docs/cookbook/scientific-rag)
+- [Full-text Evidence cookbook](https://sciverse.opendatalab.com/docs/cookbook/fulltext-evidence)
+- [Multimodal Figure Retrieval cookbook](https://sciverse.opendatalab.com/docs/cookbook/multimodal-figure-retrieval)
+
+### 13.1 agentic-search：RAG 数据源入口
+
+Sciverse 的 `POST /agentic-search` 定位很清楚：
+
+```text
+自然语言问题
+→ 返回可引用文献段落
+→ 每条 hit 带 doc_id / chunk_id / offset / page_no / metadata
+→ 不生成最终回答
+→ 需要更多上下文时继续调用 content
+→ 需要图表资源时继续调用 resource
+```
+
+公开文档中的核心请求字段：
+
+```json
+{
+  "query": "graphene battery cycle stability",
+  "top_k": 10,
+  "sub_queries": 0,
+  "filters": {
+    "lang": "en",
+    "publication_published_year": {"gte": 2020},
+    "topics": {
+      "logic": "and",
+      "dimensions": {
+        "primary_topic_domain": "Physical Sciences"
+      }
+    }
+  }
+}
+```
+
+核心响应字段：
+
+```text
+chunk_id
+chunk
+doc_id
+title
+abstract
+score
+source_type
+offset
+page_no
+model_name
+model_version
+lang
+metadata_type
+author
+publication_venue_name_unified
+publication_venue_type
+publication_published_date
+publication_published_year
+citation_count
+influential_citation_count
+primary_topic
+primary_topic_domain
+```
+
+对本项目的映射：
+
+| Sciverse 字段 | 本项目字段 |
+| --- | --- |
+| `doc_id` | `paper_id` |
+| `chunk_id` | `evidence_id` 或 `representation_id` |
+| `chunk` | `representation_text` / `quote` |
+| `offset` | 短期无；中期补 `char_start` / `char_end` 或 `PaperContentSpan` |
+| `page_no` | `page` |
+| `title` | `paper.title` |
+| `author` | `paper.authors` |
+| `publication_published_year` | `paper.year` |
+| `score` | dense/hybrid/rerank 后得分 |
+| `source_type` | `pdf` / `local_pdf` / `asset` |
+| `model_name` / `model_version` | `embedding_model` / `rerank_model` / `repr.model_name` |
+
+本项目应该实现的 Agent 搜索响应，必须比 Sciverse 更适合 PDF：
+
+```json
+{
+  "hits": [
+    {
+      "evidence_id": "paper_xxx_p5_b128",
+      "representation_id": "paper_xxx_p5_b128_weak",
+      "paper_id": "paper_xxx",
+      "chunk": "...",
+      "quote": "...",
+      "score": 0.87,
+      "page": 5,
+      "bbox": [80, 120, 520, 300],
+      "block_order": 128,
+      "section_type": "results",
+      "retrieval_scope": "scientific",
+      "semantic_role": "main_body",
+      "source_location": {
+        "paper_id": "paper_xxx",
+        "evidence_id": "paper_xxx_p5_b128",
+        "page": 5,
+        "bbox": [80, 120, 520, 300]
+      },
+      "content_api": "/agent/content?evidence_id=paper_xxx_p5_b128"
+    }
+  ]
+}
+```
+
+关键原则：
+
+```text
+/agent/evidence/search 只做证据召回，不写答案。
+低分证据要按阈值过滤，默认建议 0.6-0.7。
+医学等高风险场景可提高到 0.8+。
+返回字段要容忍缺失，但 evidence_id / paper_id / quote / score / source_location 必须稳定。
+```
+
+### 13.2 content：全文证据与上下文核验
+
+Sciverse 的 `GET /content` 用 `doc_id + offset + limit` 分段读取全文，响应包含：
+
+```text
+text
+chars_returned
+next_offset
+more
+```
+
+典型调用链：
+
+```text
+agentic-search
+→ doc_id + offset
+→ content(offset, limit)
+→ 读取 quote 前后文
+→ 判断证据是否真的支持 claim
+```
+
+Sciverse 文档强调：
+
+```text
+content 不用于主题搜索；
+content 不用于下载图片；
+content 不生成最终答案；
+返回文本应作为引用核验来源；
+长文建议用 next_offset / more 分段读取。
+```
+
+本项目应该同时提供两类 content：
+
+#### A. block-level content：优先实现
+
+适合 PDF evidence、图表、公式、表格：
+
+```http
+GET /agent/content?evidence_id=paper_xxx_p5_b128&before=2&after=2
+```
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxx",
+  "evidence_id": "paper_xxx_p5_b128",
+  "current": {
+    "quote": "...",
+    "representation_text": "...",
+    "section_type": "results",
+    "page": 5,
+    "bbox": [80, 120, 520, 300]
+  },
+  "before_blocks": [],
+  "after_blocks": [],
+  "reference_sentences": [],
+  "assets": [],
+  "context_text": "..."
+}
+```
+
+当前已有 `/evidence/{evidence_id}/context`，可以直接作为 `/agent/content` 的底座。
+
+#### B. offset-level content：中期补齐
+
+用于模仿 Sciverse 的全文读取和长上下文分页：
+
+```http
+GET /papers/{paper_id}/content?offset=24000&limit=2000
+```
+
+返回：
+
+```json
+{
+  "paper_id": "paper_xxx",
+  "offset": 24000,
+  "text": "...",
+  "chars_returned": 2000,
+  "next_offset": 26000,
+  "more": true,
+  "covered_evidence_ids": ["paper_xxx_p5_b128", "paper_xxx_p5_b129"]
+}
+```
+
+需要新增或补强：
+
+```text
+PaperContentSpan:
+  paper_id
+  offset_start
+  offset_end
+  evidence_id
+  text
+  section_type
+  page
+  bbox
+```
+
+短期不必阻塞 Agent API；先用 block-level content。
+
+### 13.3 Evidence Pack：主 Agent 的核心输入格式
+
+Sciverse 的 Evidence Pack cookbook 把它定义成所有 RAG/Agent 案例的底层模板。核心思想：
+
+```text
+claim 列表
+→ agentic-search 逐条检索
+→ content 定位原文 quote
+→ 标准化 evidence_pack
+```
+
+Sciverse 标准字段包括：
+
+```text
+claim
+quote
+doc_id
+chunk_id
+offset
+page_no
+title
+venue
+year
+confidence
+```
+
+关键规则：
+
+```text
+quote 应从 content 返回的 text 中截取，不应由 LLM 改写。
+confidence 可基于 search score、语义匹配度、来源权威性计算。
+Evidence Pack 是可追溯、可复核、可复用的引用包。
+生产环境应支持对多个 claim 并发构建。
+```
+
+本项目的 Evidence Pack 应该更强，字段分三层：
+
+#### 1）最小必需字段
+
+```json
+{
+  "citation_key": "[E1]",
+  "claim": "论文主结果是什么",
+  "quote": "原文 quote，不能由 LLM 改写",
+  "paper_id": "paper_xxx",
+  "evidence_id": "paper_xxx_p5_b128",
+  "representation_id": "paper_xxx_p5_b128_weak",
+  "page": 5,
+  "bbox": [80, 120, 520, 300],
+  "title": "Paper Title",
+  "year": 2024,
+  "confidence": 0.86
+}
+```
+
+#### 2）科研 Agent 推荐字段
+
+```json
+{
+  "section_type": "results",
+  "section_title": "Results",
+  "retrieval_scope": "scientific",
+  "semantic_role": "main_body",
+  "modality": "text",
+  "support_type": "direct",
+  "verified": true,
+  "verification_method": "content_context",
+  "usable_summary": "这段结果说明...",
+  "context": "...",
+  "source_location": {
+    "paper_id": "paper_xxx",
+    "evidence_id": "paper_xxx_p5_b128",
+    "page": 5,
+    "bbox": [80, 120, 520, 300]
+  }
+}
+```
+
+#### 3）多模态推荐字段
+
+```json
+{
+  "asset_refs": [
+    {
+      "asset_id": "asset_fig3",
+      "asset_type": "figure",
+      "label": "Figure 3",
+      "file_name": "figures/fig3.png",
+      "resource_api": "/agent/resources/asset_fig3"
+    }
+  ],
+  "figure_analysis": {
+    "figure_type": "line_chart",
+    "key_observations": [],
+    "limitations": "部分坐标轴文字不清晰"
+  }
+}
+```
+
+建议支持两种 Evidence Pack 构建模式：
+
+```text
+query 模式：
+  用户问题 → search → content → pack
+
+claims 模式：
+  claim 列表 → 每条 claim search/content/verify → pack
+```
+
+接口建议：
+
+```http
+POST /agent/evidence_pack
+```
+
+请求：
+
+```json
+{
+  "mode": "query",
+  "query": "What is the main result?",
+  "claims": [],
+  "top_k": 8,
+  "score_threshold": 0.65,
+  "need_content": true,
+  "need_verification": true,
+  "need_multimodal_assets": true,
+  "max_tokens": 6000
+}
+```
+
+响应：
+
+```json
+{
+  "query": "What is the main result?",
+  "evidence_pack": [],
+  "evidence_markdown": "### [E1] ...",
+  "citations": [],
+  "unverified_claims": [],
+  "insufficient_evidence": false
+}
+```
+
+### 13.4 Citation Grounding：逐句引用来源能力
+
+Sciverse 的 Citation Grounding cookbook 流程：
+
+```text
+LLM 生成草稿
+→ 拆成独立 claim / sentence
+→ 每个 claim 调 agentic-search
+→ 对高分 hit 调 content
+→ 验证原文是否支持 claim
+→ 给每句话标注引用
+→ 无法验证则标记 unverified
+```
+
+它特别强调：
+
+```text
+不能只靠 score 判定 verified。
+需要 content 原文验证。
+关键词 match_ratio 只是示例。
+生产环境建议使用 LLM/NLI 判断原文是否支持论点。
+不支持的 claim 应标记 unverified，而不是强行附会引用。
+```
+
+本项目应该新增一个 Citation Grounding 能力，既可作为独立接口，也可作为 Evidence Pack 的内部步骤。
+
+接口建议：
+
+```http
+POST /agent/citation_grounding
+```
+
+请求：
+
+```json
+{
+  "draft_answer": "本文方法在强光下误差显著下降。该方法使用 APD 接收器。",
+  "paper_ids": ["paper_xxx"],
+  "top_k_per_claim": 5,
+  "score_threshold": 0.65,
+  "verification": {
+    "method": "llm_nli",
+    "strictness": "normal"
+  }
+}
+```
+
+返回：
+
+```json
+{
+  "grounded_answer": "本文方法在强光下误差显著下降 [E1]。该方法使用 APD 接收器 [unverified]。",
+  "citations": [
+    {
+      "citation_key": "[E1]",
+      "claim": "本文方法在强光下误差显著下降",
+      "evidence_id": "paper_xxx_p6_b18",
+      "quote": "...",
+      "verified": true,
+      "support_type": "direct",
+      "confidence": 0.82,
+      "source_location": {
+        "paper_id": "paper_xxx",
+        "page": 6,
+        "bbox": [100, 200, 500, 260]
+      }
+    }
+  ],
+  "unverified_claims": [
+    {
+      "claim": "该方法使用 APD 接收器",
+      "reason": "No supporting evidence above threshold."
+    }
+  ]
+}
+```
+
+实现优先级：
+
+```text
+第一版：
+  句号/分号拆 claim
+  search top_k_per_claim
+  content 读取上下文
+  support_type 使用现有 ContextPackService 标注
+
+第二版：
+  LLM/NLI 判断 claim 是否被 quote/context 支持
+  输出 direct / inferred / background / contradictory / unsupported
+
+第三版：
+  claim-level citation graph
+  多证据合并支持一个 claim
+  一个证据支持多个 claim
+```
+
+### 13.5 Scientific RAG：把文献库作为主 Agent 的 RAG 数据源
+
+Sciverse Scientific RAG cookbook 的模式：
+
+```text
+用户问题
+→ agentic-search
+→ chunks + scores
+→ score 阈值过滤
+→ LLM grounded answer
+```
+
+关键规则：
+
+```text
+Sciverse 负责可信科学证据检索和全文上下文。
+Sciverse 不负责编排向量库或最终回答生成。
+证据不足时要明确说“当前检索结果不足以回答该问题”。
+RAG 输出要保留 doc_id、title、quote、offset、year 和 retrieval query。
+```
+
+本项目对应定位：
+
+```text
+主 Agent = 负责理解用户任务、规划、最终回答
+Literature KB = 负责 RAG 数据源、证据检索、上下文、回源、证据包
+```
+
+主 Agent 调用流程应该固定为：
+
+```text
+1. /agent/evidence/search
+2. 根据 score_threshold 过滤
+3. 对 top evidence 调 /agent/content
+4. /agent/evidence_pack 生成 evidence_markdown
+5. 主 Agent 只基于 evidence_pack 写回答
+6. 引用必须来自 evidence_pack.citation_key
+7. 证据不足时返回 insufficient_evidence
+```
+
+主 Agent prompt 约束：
+
+```text
+你只能基于 evidence_pack 回答科研事实问题。
+每个关键结论必须带 citation_key。
+不得引用 evidence_pack 外的论文、数字、方法或实验结果。
+如果 evidence_pack.insufficient_evidence=true，必须说明证据不足并建议下一步检索。
+quote 是原文，不允许改写后当作 quote。
+```
+
+### 13.6 Full-text Evidence：从片段到全文证据
+
+Sciverse Full-text Evidence cookbook 的本质是解决“检索片段不够判断”的问题：
+
+```text
+agentic-search 找到 chunk
+→ 用 doc_id + offset 调 content
+→ 向前偏移 300-500 字符获取前文
+→ limit 2000-4000 减少调用次数
+→ 如需更多，用 next_offset 循环
+```
+
+本项目实现时要避免照搬纯 offset 逻辑，应该以 block 为主、offset 为辅：
+
+```text
+短期：
+  evidence_id -> 当前 block + before/after blocks + reference_sentences
+
+中期：
+  paper_id + offset + limit -> 连续全文
+
+长期：
+  claim verification 同时使用 block context + offset text span
+```
+
+推荐字段：
+
+```json
+{
+  "context_window": {
+    "strategy": "block",
+    "before": 2,
+    "after": 2
+  },
+  "offset_window": {
+    "char_start": 23800,
+    "char_end": 26200,
+    "next_offset": 26200,
+    "more": true
+  }
+}
+```
+
+### 13.7 Resource 与多模态 Figure Retrieval
+
+Sciverse 的 `GET /resource` 很克制：
+
+```text
+只按相对 file_name 下载资源。
+不接受完整 URL、绝对路径、.. 或反斜杠。
+不解释图片。
+上层多模态模型负责理解。
+```
+
+Multimodal Figure Retrieval cookbook 的调用链：
+
+```text
+agentic-search(论文主题)
+→ content(读取全文 Markdown，提取 ![](...) 图表路径)
+→ resource(file_name=path) 下载图片
+→ 多模态 LLM 分析
+→ 返回结构化图表信息
+```
+
+它明确说明：
+
+```text
+这不是“按视觉内容直接检索图表”；
+而是先找论文，再定位图表路径，再下载和分析。
+```
+
+本项目更适合做两阶段多模态能力：
+
+#### 第一阶段：Sciverse-style 资源定位
+
+```text
+通过 text/caption/section 搜索找到论文或 figure evidence
+→ /agent/content 返回 asset_refs
+→ /agent/resources/{asset_id} 返回图片/table/formula/PDF page
+→ 上层 VLM 或 EnrichmentService 分析
+```
+
+接口：
+
+```http
+GET /agent/resources/{asset_id}
+GET /papers/{paper_id}/figures
+GET /papers/{paper_id}/tables
+GET /papers/{paper_id}/formulas
+```
+
+资源安全规则参考 Sciverse：
+
+```text
+asset_id 或 file_name 必须来自系统记录；
+不接受任意绝对路径；
+不接受 ..；
+不接受反斜杠；
+不接受外部 URL；
+校验 MIME type；
+404 时允许降级为 PDF page/bbox 回源。
+```
+
+#### 第二阶段：本项目增强版多模态检索
+
+因为我们本地有 MinerU 的 figure/table/formula evidence，可以比 Sciverse cookbook 更进一步：
+
+```text
+figure caption weak representation
+figure VLM enriched representation
+table summary representation
+formula explanation representation
+panel-level evidence
+```
+
+也就是说，Sciverse cookbook 是：
+
+```text
+先找论文 → 找图路径 → 下载 → VLM 分析
+```
+
+本项目最终应支持：
+
+```text
+直接检索 figure/table/formula evidence
+→ 返回原始 asset + VLM enriched representation + source_location
+```
+
+但实现顺序仍建议：
+
+```text
+1. 先做 resource API 和 asset_refs
+2. 再做 figure/table/formula enhanced representation
+3. 最后做 panel-level retrieval
+```
+
+## 14. 推荐的最终 Agent 工具清单
+
+主 Agent 最终只需要记住以下工具，而不需要理解数据库内部结构：
+
+```text
+POST /agent/evidence/search
+    用自然语言召回 evidence hits。
+
+GET /agent/content
+    根据 evidence_id 读取前后文、引用句、assets。
+
+POST /agent/evidence_pack
+    把 query 或 claims 标准化为 evidence pack。
+
+POST /agent/citation_grounding
+    给草稿答案逐句补引用，无法验证则标 unverified。
+
+GET /agent/source/{evidence_id}
+    将 evidence_id 解析回 PDF page/bbox/quote。
+
+GET /agent/resources/{asset_id}
+    下载 figure/table/formula/page image 等资源。
+
+POST /papers/meta_search
+    找论文，不回答论文内容。
+```
+
+## 15. 分阶段落地计划：按 Sciverse 能力拆 PR
+
+### PR-A：RAG 数据源接口
+
+目标：
+
+```text
+让主 Agent 可以把文献库当作 RAG retriever。
+```
+
+交付：
+
+```text
+/agent/evidence/search
+score_threshold
+source_location
+paper metadata fields
+```
+
+### PR-B：全文证据接口
+
+目标：
+
+```text
+让主 Agent 能对 search hit 读上下文核验。
+```
+
+交付：
+
+```text
+/agent/content
+current / before_blocks / after_blocks
+reference_sentences
+context_text
+asset_refs
+```
+
+### PR-C：Evidence Pack
+
+目标：
+
+```text
+让主 Agent 得到标准化 evidence_pack，而不是散乱 hits。
+```
+
+交付：
+
+```text
+/agent/evidence_pack
+query mode
+claims mode
+evidence_markdown
+confidence
+insufficient_evidence
+```
+
+### PR-D：Citation Grounding
+
+目标：
+
+```text
+让草稿答案逐句绑定来源。
+```
+
+交付：
+
+```text
+/agent/citation_grounding
+claim splitting
+claim -> evidence search
+content verification
+verified / unverified
+```
+
+### PR-E：Resource 与多模态
+
+目标：
+
+```text
+让图、表、公式资源可被 Agent 获取和引用。
+```
+
+交付：
+
+```text
+/agent/resources/{asset_id}
+/papers/{paper_id}/figures
+/papers/{paper_id}/tables
+/papers/{paper_id}/formulas
+asset_refs in content/evidence_pack
+figure/table/formula enriched representation
+```
+
+### PR-F：多模态检索增强
+
+目标：
+
+```text
+让 figure/table/formula 不只是资源，而是可检索证据。
+```
+
+交付：
+
+```text
+figure VLM representation
+table structured summary
+formula variable/role summary
+panel-level evidence
+modality intent routing
+```
+
+## 16. Phase 9.5 当前落地状态
+
+更新时间：2026-07-09。
+
+### 16.1 已完成
+
+Phase 9.5 第一版已经按“薄封装 + 稳定 Agent 协议 + 后续能力预留”的方式落地：
+
+```text
+/agent/evidence/search
+/agent/content
+/agent/evidence_pack
+/agent/citation_grounding
+/agent/source/{evidence_id}
+/agent/resources/{asset_id}
+/papers/meta_search
+/papers/{paper_id}/content
+/papers/{paper_id}/figures
+/papers/{paper_id}/tables
+/papers/{paper_id}/formulas
+```
+
+新增实现文件：
+
+```text
+backend/app/api/routes/agent.py
+backend/app/schemas/agent.py
+backend/app/services/agent_api_service.py
+backend/app/services/paper_agent_service.py
+backend/tests/test_agent_api.py
+backend/tests/test_agent_reserved_routes.py
+```
+
+Agent 层现在已能完成：
+
+```text
+search
+→ content
+→ evidence_pack
+→ source resolve
+```
+
+并且每个 Agent-facing evidence hit / pack item 都有稳定的 `source_location`，可回到 `paper_id`、`evidence_id`、`page`、`bbox`、`block_order` 和 `asset_path`。
+
+### 16.2 已预留但仍是 partial 的能力
+
+- `/agent/resources/{asset_id}`：当前返回 evidence asset 定位信息，不直接传输二进制资源；安全下载、MIME 校验、page image、panel crop 后续实现。
+- `/papers/{paper_id}/content`：当前用 evidence block 拼接近似全文 offset；后续替换为 `PaperContentSpan` 或稳定 char span。
+- `/papers/meta_search`：当前只做本地 metadata 检索；facets、freshness、Crossref/OpenAlex/Semantic Scholar 接入后续实现。
+- `/agent/citation_grounding`：当前使用规则拆句和 `score_threshold` 验证；后续接入 LLM/NLI、rerank 和 claim graph。
+- `claims` 模式 evidence pack：当前按 claim 逐条检索聚合；后续可升级为并发构建、多证据合并和 claim-level citation graph。
+
+### 16.3 验证状态
+
+已新增测试覆盖主闭环和预留接口：
+
+```text
+backend/tests/test_agent_api.py
+backend/tests/test_agent_reserved_routes.py
+```
+
+当前后端验证结果：
+
+```text
+ruff check .        passed
+pytest              119 passed, 1 skipped
+```
+
+### 16.4 下一步建议
+
+Phase 9.5 已可作为 Agent 工具层第一版使用。下一步建议进入：
+
+```text
+1. P2-L1/L2：继续加强 GROBID body/back/listBibl、section_path、citation marker 对齐。
+2. Phase 10：hybrid search、rerank、score fusion、evidence dedup。
+3. Resource API 实体化：安全读取 figure/table/formula/page image 二进制资源。
+4. PaperContentSpan：把当前 block 拼接 offset content 升级为稳定全文 char span。
+```

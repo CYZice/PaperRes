@@ -10,6 +10,12 @@ from app.models.citation_context import CitationContext
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.models.paper_reference import PaperReference
+from app.schemas.agent import (
+    PaperMetaSearchRequest,
+    PaperMetaSearchResponse,
+    PaperOffsetContentResponse,
+    PaperResourceListResponse,
+)
 from app.schemas.common import NotImplementedResponse
 from app.schemas.evidence import (
     EvidenceBuildResponse,
@@ -33,6 +39,7 @@ from app.services.grobid_service import GrobidConfigError, GrobidRequestError, G
 from app.services.ingestion_service import IngestionService
 from app.services.mineru_service import MinerUConfigError, MinerURequestError, MinerUService
 from app.services.model_gateway import ModelGatewayConfigError, ModelGatewayRequestError
+from app.services.paper_agent_service import PaperAgentService
 
 router = APIRouter(prefix="/papers", tags=["papers"])
 
@@ -56,6 +63,14 @@ def batch_ingest_papers() -> NotImplementedResponse:
     return NotImplementedResponse(
         detail="Batch ingestion will be implemented after single PDF ingestion."
     )
+
+
+@router.post("/meta_search", response_model=PaperMetaSearchResponse)
+def meta_search_papers(
+    request: PaperMetaSearchRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> PaperMetaSearchResponse:
+    return PaperAgentService(db).meta_search(request)
 
 
 @router.post("/{paper_id}/parse", response_model=PaperParseResponse)
@@ -247,6 +262,59 @@ def list_paper_evidence(
         offset=offset,
         evidence=[_evidence_response(item) for item in evidence],
     )
+
+
+@router.get("/{paper_id}/content", response_model=PaperOffsetContentResponse)
+def get_paper_offset_content(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    offset: int = 0,
+    limit: int = 2000,
+) -> PaperOffsetContentResponse:
+    if offset < 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="offset must be >= 0.")
+    if limit < 1 or limit > 20000:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="limit must be 1-20000.",
+        )
+    try:
+        return PaperAgentService(db).offset_content(paper_id, offset, limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{paper_id}/figures", response_model=PaperResourceListResponse)
+def list_paper_figures(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> PaperResourceListResponse:
+    try:
+        return PaperAgentService(db).resources(paper_id, "figures")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{paper_id}/tables", response_model=PaperResourceListResponse)
+def list_paper_tables(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> PaperResourceListResponse:
+    try:
+        return PaperAgentService(db).resources(paper_id, "tables")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{paper_id}/formulas", response_model=PaperResourceListResponse)
+def list_paper_formulas(
+    paper_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> PaperResourceListResponse:
+    try:
+        return PaperAgentService(db).resources(paper_id, "formulas")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.get("/{paper_id}", response_model=PaperDetailResponse)

@@ -1,6 +1,8 @@
+from hashlib import sha256
 from pathlib import Path
 
 from fastapi import UploadFile
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.ids import new_id
@@ -38,10 +40,12 @@ class IngestionService:
         pdf_path = self.pdf_dir / f"{paper_id}.pdf"
 
         try:
+            digest = sha256()
             with pdf_path.open("wb") as output:
                 total = 0
                 header = b""
                 while chunk := file.file.read(1024 * 1024):
+                    digest.update(chunk)
                     if not header:
                         header = chunk[:5]
                         if not header.startswith(b"%PDF-"):
@@ -54,13 +58,36 @@ class IngestionService:
                     output.write(chunk)
                 if not header:
                     raise ValueError("Uploaded PDF file is empty.")
+            pdf_hash = digest.hexdigest()
+
+            existing = self.db.scalar(
+                select(Paper).where(Paper.pdf_sha256 == pdf_hash).limit(1)
+            )
+            if existing is not None:
+                pdf_path.unlink(missing_ok=True)
+                task = IngestionTask(
+                    task_id=task_id,
+                    paper_id=existing.paper_id,
+                    status="duplicate",
+                    stage="duplicate_pdf_detected",
+                    progress=1.0,
+                )
+                self.db.add(task)
+                self.db.commit()
+                return PaperIngestResponse(
+                    paper_id=existing.paper_id, task_id=task_id, status="duplicate"
+                )
 
             paper = Paper(
                 paper_id=paper_id,
                 title=title,
                 source_type="upload",
                 pdf_path=str(pdf_path),
-                paper_metadata={"original_filename": file.filename},
+                pdf_sha256=pdf_hash,
+                paper_metadata={
+                    "original_filename": file.filename,
+                    "pdf_sha256": pdf_hash,
+                },
             )
             task = IngestionTask(
                 task_id=task_id,

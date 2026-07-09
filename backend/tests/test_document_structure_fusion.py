@@ -306,6 +306,9 @@ def test_evidence_build_uses_content_list_ir_with_layout_enrichment(tmp_path) ->
             ]
         ],
     )
+    (parsed_dir / "images").mkdir(parents=True)
+    (parsed_dir / "images" / "panel-a.jpg").write_bytes(b"panel-a")
+    (parsed_dir / "images" / "panel-b.jpg").write_bytes(b"panel-b")
     paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
     db = FakeSession()
 
@@ -318,6 +321,11 @@ def test_evidence_build_uses_content_list_ir_with_layout_enrichment(tmp_path) ->
     assert {item.evidence_metadata["figure_group_id"] for item in figures} == {"fig._1"}
     assert figures[0].bbox == [188, 613, 327, 725]
     assert figures[0].evidence_metadata["bbox_source"] == "content_list_v2"
+    assert figures[0].evidence_metadata["resource_key"].startswith("resource:paper_1:")
+    assert figures[0].evidence_metadata["asset_sha256"]
+    assert figures[0].evidence_metadata["asset_relative_path"] == "images/panel-a.jpg"
+    assert paper.paper_metadata["parse_quality"]["evidence_count"] == 2
+    assert paper.paper_metadata["parse_quality"]["asset_count"] == 2
     assert paper.paper_metadata["document_ir_version"] == "document-ir-v1"
 
 

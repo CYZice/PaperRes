@@ -105,7 +105,7 @@ def meta_search_papers(
 
 @router.post("/{paper_id}/parse", response_model=PaperParseResponse)
 def parse_paper(
-    paper_id: str, db: Annotated[Session, Depends(get_db)]
+    paper_id: str, db: Annotated[Session, Depends(get_db)], force: bool = False
 ) -> PaperParseResponse:
     paper = db.get(Paper, paper_id)
     if paper is None:
@@ -113,7 +113,7 @@ def parse_paper(
 
     service = MinerUService(db, get_settings())
     try:
-        return service.submit_parse(paper)
+        return service.submit_parse(paper, force=force)
     except MinerUConfigError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)

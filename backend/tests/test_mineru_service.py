@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -168,7 +169,15 @@ def test_poll_parse_done_downloads_and_extracts_zip(tmp_path) -> None:
     assert response.stage == "mineru_done"
     assert (parsed_dir / "full.md").read_text(encoding="utf-8") == "# Parsed"
     assert (parsed_dir / "mineru_result.json").exists()
+    manifest = parsed_dir / "artifact_manifest.json"
+    assert manifest.exists()
+    manifest_body = json.loads(manifest.read_text(encoding="utf-8"))
+    assert manifest_body["schema_version"] == "artifact_manifest.v1"
+    assert manifest_body["parsers"]["mineru"]["content_list_path"] == "content_list.json"
     assert paper.paper_metadata["mineru_state"] == "done"
+    assert paper.paper_metadata["artifact_manifest_path"] == str(manifest)
+    assert paper.paper_metadata["parse_quality"]["status"] == "good"
+    assert paper.paper_metadata["parse_quality"]["structure_quality"] == "partial"
 
 
 def test_poll_parse_failed_marks_task_failed(tmp_path) -> None:
@@ -185,6 +194,26 @@ def test_poll_parse_failed_marks_task_failed(tmp_path) -> None:
     assert response.status == "failed"
     assert response.stage == "mineru_failed"
     assert response.error_message == "bad pdf"
+    assert paper.paper_metadata["last_parse_error"] == "bad pdf"
+    assert paper.paper_metadata["parse_quality"]["status"] == "failed"
+
+
+def test_submit_parse_returns_existing_done_task_without_force(tmp_path) -> None:
+    pdf_path = tmp_path / "paper.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n")
+    paper = Paper(
+        paper_id="paper_1",
+        pdf_path=str(pdf_path),
+        paper_metadata={"mineru_state": "done"},
+    )
+    task = IngestionTask(task_id="task_1", paper_id="paper_1", status="parsed")
+    db = FakeSession(paper=paper, task=task)
+    client = FakeMinerUClient()
+
+    response = MinerUService(db, make_settings(tmp_path), client).submit_parse(paper)
+
+    assert response.status == "parsed"
+    assert client.posts == []
 
 
 def test_parse_endpoint_requires_token(tmp_path, monkeypatch) -> None:

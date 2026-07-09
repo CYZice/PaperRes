@@ -12,13 +12,17 @@ from app.services.ingestion_service import IngestionService
 
 
 class FakeSession:
-    def __init__(self) -> None:
+    def __init__(self, existing_paper=None) -> None:
         self.objects = []
         self.committed = False
         self.rolled_back = False
+        self.existing_paper = existing_paper
 
     def add(self, obj) -> None:
         self.objects.append(obj)
+
+    def scalar(self, statement):
+        return self.existing_paper
 
     def commit(self) -> None:
         self.committed = True
@@ -43,6 +47,8 @@ def test_ingest_uploaded_pdf_saves_file_and_records(tmp_path) -> None:
     assert isinstance(db.objects[0], Paper)
     assert isinstance(db.objects[1], IngestionTask)
     assert db.objects[0].title == "Sample"
+    assert db.objects[0].pdf_sha256
+    assert db.objects[0].paper_metadata["pdf_sha256"] == db.objects[0].pdf_sha256
     assert db.objects[1].task_id == response.task_id
 
 
@@ -58,6 +64,27 @@ def test_ingest_accepts_octet_stream_pdf_upload(tmp_path) -> None:
 
     assert response.status == "saved"
     assert db.committed is True
+
+
+def test_ingest_duplicate_pdf_returns_existing_paper_and_cleans_new_file(tmp_path) -> None:
+    existing = Paper(
+        paper_id="paper_existing",
+        pdf_sha256="e5c62df5dab5c87b6a015ef3d43597074d1eec433b15f51aec63b8582d0e4ab4",
+    )
+    db = FakeSession(existing_paper=existing)
+    file = SimpleNamespace(
+        filename="sample.pdf",
+        content_type="application/pdf",
+        file=BytesIO(b"%PDF-1.4\n"),
+    )
+
+    response = IngestionService(db, str(tmp_path)).ingest_uploaded_pdf(file)
+
+    assert response.paper_id == "paper_existing"
+    assert response.status == "duplicate"
+    assert db.committed is True
+    assert isinstance(db.objects[0], IngestionTask)
+    assert list((tmp_path / "pdfs").glob("*.pdf")) == []
 
 
 def test_ingest_rejects_non_pdf(tmp_path) -> None:

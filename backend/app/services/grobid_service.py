@@ -13,9 +13,40 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.models.paper_reference import PaperReference
 from app.schemas.structure import PaperStructureEnrichResponse
+from app.services.artifact_manifest import write_artifact_manifest
 
 TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
+SECTION_ALIASES = {
+    "references": {"references", "bibliography", "reference", "参考文献"},
+    "funding": {"funding", "funding information", "基金资助"},
+    "author_contributions": {
+        "author contributions",
+        "authors contributions",
+        "authors' contributions",
+        "contributions",
+        "作者贡献",
+    },
+    "competing_interests": {
+        "competing interests",
+        "conflict of interest",
+        "conflicts of interest",
+        "利益冲突",
+    },
+    "acknowledgements": {
+        "acknowledgements",
+        "acknowledgments",
+        "acknowledgement",
+        "acknowledgment",
+        "致谢",
+    },
+    "results": {"result", "results", "results and discussion", "结果"},
+    "method": {"method", "methods", "methodology", "materials and methods", "方法"},
+    "discussion": {"discussion", "讨论"},
+    "conclusion": {"conclusion", "conclusions", "结论"},
+    "introduction": {"introduction", "intro", "引言"},
+    "abstract": {"abstract", "摘要"},
+}
 
 
 class GrobidError(Exception):
@@ -48,9 +79,11 @@ class GrobidService:
         parsed_dir.mkdir(parents=True, exist_ok=True)
         tei_path = parsed_dir / "grobid.tei.xml"
         tei_path.write_text(tei, encoding="utf-8")
+        manifest_path = self._write_manifest(paper, parsed_dir)
 
         parsed = self.parse_tei(tei)
         self._update_paper(paper, parsed, tei_path)
+        self._update_parse_quality(paper, manifest_path)
         references = self._replace_references(paper.paper_id, parsed["references"])
         contexts = self._replace_contexts(
             paper.paper_id, parsed["citation_contexts"], references
@@ -163,6 +196,8 @@ class GrobidService:
         parent = {child: item for item in root.iter() for child in item}
         rows = []
         for node in root.findall(".//tei:text//tei:ref[@type='bibr']", TEI_NS):
+            if self._ancestor(node, parent, {"listBibl"}) is not None:
+                continue
             target = (node.attrib.get("target") or "").lstrip("#")
             holder = self._ancestor(node, parent, {"p", "head", "note"})
             if holder is None:
@@ -214,7 +249,11 @@ class GrobidService:
                             "part": part,
                             "ordinal": ordinal,
                             "title": title,
+                            "section_type": self._section_type(title),
                             "section_path": section_path,
+                            "section_path_key": self._section_path_key(
+                                part, self._section_type(title), ordinal, title
+                            ),
                             "xml_id": div.attrib.get(XML_ID),
                             "coords": self._coords(div.attrib.get("coords")),
                         }
@@ -276,7 +315,7 @@ class GrobidService:
         self, paper_id: str, rows: list[dict[str, Any]], references: list[PaperReference]
     ) -> list[CitationContext]:
         by_bibl = {
-            item.grobid_bibl_id: item.reference_id
+            item.grobid_bibl_id: item
             for item in references
             if item.grobid_bibl_id
         }
@@ -287,26 +326,41 @@ class GrobidService:
         ).all()
         contexts = []
         for index, row in enumerate(rows, 1):
-            match = self._match_evidence(row["context_text"], evidence)
+            match, method, score = self._match_evidence(row["context_text"], evidence)
+            reference = by_bibl.get(row["grobid_bibl_id"])
+            metadata = dict(row["metadata"])
+            metadata.update(
+                {
+                    "marker": row["marker"],
+                    "grobid_bibl_id": row["grobid_bibl_id"],
+                    "reference_ordinal": reference.ordinal if reference is not None else None,
+                    "reference_id": reference.reference_id if reference is not None else None,
+                    "matched_evidence_id": match.evidence_id if match is not None else None,
+                    "alignment_method": method,
+                    "alignment_score": score,
+                }
+            )
             context = CitationContext(
                 context_id=f"{paper_id}_ctx_{index}",
                 paper_id=paper_id,
-                reference_id=by_bibl.get(row["grobid_bibl_id"]),
+                reference_id=reference.reference_id if reference is not None else None,
                 evidence_id=match.evidence_id if match is not None else None,
                 page=match.page if match is not None else None,
                 section=row["section"] or (match.section if match is not None else None),
                 marker=row["marker"],
                 context_text=row["context_text"],
-                context_metadata=row["metadata"],
+                context_metadata=metadata,
             )
             self.db.add(context)
             contexts.append(context)
         return contexts
 
-    def _match_evidence(self, context: str, evidence: list[EvidenceUnit]) -> EvidenceUnit | None:
+    def _match_evidence(
+        self, context: str, evidence: list[EvidenceUnit]
+    ) -> tuple[EvidenceUnit | None, str | None, float]:
         context_norm = self._norm(context)
         if len(context_norm) < 20:
-            return None
+            return None, None, 0.0
         best = None
         best_score = 0.0
         context_terms = set(context_norm.split())
@@ -314,14 +368,16 @@ class GrobidService:
             text_norm = self._norm(item.content)
             if not text_norm:
                 continue
+            if text_norm == context_norm:
+                return item, "exact", 1.0
             if text_norm in context_norm or context_norm in text_norm:
-                return item
+                return item, "substring", 1.0
             terms = set(text_norm.split())
             score = len(context_terms & terms) / max(1, min(len(context_terms), len(terms)))
             if score > best_score:
                 best = item
                 best_score = score
-        return best if best_score >= 0.55 else None
+        return (best, "token_overlap", best_score) if best_score >= 0.55 else (None, None, 0.0)
 
     def _authors(self, node: ET.Element | None) -> list[dict[str, str]]:
         if node is None:
@@ -359,6 +415,25 @@ class GrobidService:
                 return self._text(head)
             current = parent.get(current)
         return None
+
+    def _section_type(self, title: str | None) -> str:
+        normalized = self._norm_heading(title)
+        for section_type, aliases in SECTION_ALIASES.items():
+            if normalized in aliases:
+                return section_type
+        return normalized.replace(" ", "_")[:80] or "unknown"
+
+    def _section_path_key(
+        self, part: str, section_type: str, ordinal: int, title: str | None
+    ) -> str:
+        slug = self._norm_heading(title).replace(" ", "-") or "untitled"
+        return f"{part}/{section_type}/{ordinal:03d}/{slug}"
+
+    def _norm_heading(self, text: str | None) -> str:
+        clean = re.sub(r"\s+", " ", text or "").strip().lower()
+        clean = re.sub(r"^(\d+(\.\d+)*|[ivxlcdm]+|[a-z])[\s.)-]+", "", clean)
+        clean = re.sub(r"[^a-z0-9\u4e00-\u9fff ]+", " ", clean)
+        return re.sub(r"\s+", " ", clean).strip()
 
     def _ancestor(
         self, node: ET.Element, parent: dict[ET.Element, ET.Element], names: set[str]
@@ -406,3 +481,34 @@ class GrobidService:
                 }
             )
         return rows
+
+    def _write_manifest(self, paper: Paper, parsed_dir: Path) -> Path:
+        return write_artifact_manifest(
+            parsed_dir,
+            paper.paper_id,
+            paper.pdf_sha256 or (paper.paper_metadata or {}).get("pdf_sha256"),
+            {
+                "mineru": {"enabled": True},
+                "grobid": {
+                    "enabled": True,
+                    "version": None,
+                    "base_url": self.settings.grobid_base_url,
+                },
+            },
+        )
+
+    def _update_parse_quality(self, paper: Paper, manifest_path: Path) -> None:
+        metadata = dict(paper.paper_metadata or {})
+        parse_quality = dict(metadata.get("parse_quality") or {})
+        parse_quality.update(
+            {
+                "structure_quality": "grobid_fused",
+                "parser_versions": {
+                    **dict(parse_quality.get("parser_versions") or {}),
+                    "grobid": None,
+                },
+            }
+        )
+        metadata["parse_quality"] = parse_quality
+        metadata["artifact_manifest_path"] = str(manifest_path)
+        paper.paper_metadata = metadata

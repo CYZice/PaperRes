@@ -290,7 +290,9 @@ class DocumentStructureFusionService:
                 block.metadata["fusion_sources"].append("grobid_tei")
             block.metadata["grobid_part"] = current.get("part")
             block.metadata["grobid_section_title"] = current.get("title")
+            block.metadata["grobid_section_type"] = current.get("section_type")
             block.metadata["section_path"] = current.get("section_path") or [current.get("title")]
+            block.metadata["section_path_key"] = current.get("section_path_key")
             block.metadata["structure_source"] = "mineru_grobid_fusion"
 
     def _apply_grobid_callouts(self, blocks: list[DocumentIRBlock], grobid: dict[str, Any]) -> None:

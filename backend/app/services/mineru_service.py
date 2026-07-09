@@ -11,6 +11,7 @@ from app.core.ids import new_id
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.papers import PaperParseResponse
+from app.services.artifact_manifest import write_artifact_manifest
 
 
 class MinerUError(Exception):
@@ -39,10 +40,18 @@ class MinerUService:
         self.http = http_client
         self.parsed_root = Path(settings.storage_root).resolve() / "parsed"
 
-    def submit_parse(self, paper: Paper) -> PaperParseResponse:
+    def submit_parse(self, paper: Paper, force: bool = False) -> PaperParseResponse:
         token = self._token()
         pdf_path = self._pdf_path(paper)
         task = self._task_for_paper(paper)
+        metadata = paper.paper_metadata or {}
+        state = metadata.get("mineru_state")
+        if state in self.PROCESSING_STATES:
+            return self._response(paper, task)
+        if state == "done" and not force:
+            return self._response(paper, task)
+        if task.error_message:
+            self._update_metadata(paper, last_parse_error=task.error_message)
         self._set_task(task, "parsing", "mineru_upload_url_requested", 0.05)
         self.db.commit()
 
@@ -129,11 +138,21 @@ class MinerUService:
             raise MinerURequestError("MinerU result is done but full_zip_url is missing.")
 
         parsed_dir = self._download_and_extract(paper.paper_id, full_zip_url)
+        manifest_path = self._write_manifest(paper, parsed_dir)
+        has_content_list = self._content_list_path(parsed_dir) is not None
         self._update_metadata(
             paper,
             mineru_state="done",
             mineru_full_zip_url=full_zip_url,
             parsed_dir=str(parsed_dir),
+            artifact_manifest_path=str(manifest_path),
+            parse_quality=self._parse_quality(
+                paper,
+                parsed_dir,
+                status="good" if has_content_list else "suspicious",
+                structure_quality="partial",
+                fallback_reason=None if has_content_list else "content_list_missing",
+            ),
         )
         self._set_task(task, "parsed", "mineru_done", 1.0)
         self.db.commit()
@@ -217,6 +236,73 @@ class MinerUService:
             json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
+    def _write_manifest(self, paper: Paper, parsed_dir: Path) -> Path:
+        return write_artifact_manifest(
+            parsed_dir,
+            paper.paper_id,
+            paper.pdf_sha256 or (paper.paper_metadata or {}).get("pdf_sha256"),
+            {
+                "mineru": {
+                    "enabled": True,
+                    "version": self.settings.mineru_model_version,
+                    "language": self.settings.mineru_language,
+                    "enable_table": self.settings.mineru_enable_table,
+                    "enable_formula": self.settings.mineru_enable_formula,
+                    "is_ocr": self.settings.mineru_is_ocr,
+                },
+                "grobid": {
+                    "enabled": bool(getattr(self.settings, "enable_grobid", False)),
+                    "version": None,
+                },
+            },
+        )
+
+    def _content_list_path(self, parsed_dir: Path) -> Path | None:
+        for pattern in (
+            "*content_list_v2.json",
+            "content_list_v2.json",
+            "*content_list.json",
+            "content_list.json",
+        ):
+            matches = sorted(parsed_dir.rglob(pattern))
+            if matches:
+                return matches[0]
+        return None
+
+    def _parse_quality(
+        self,
+        paper: Paper,
+        parsed_dir: Path | None = None,
+        status: str = "failed",
+        structure_quality: str = "failed",
+        fallback_reason: str | None = None,
+    ) -> dict:
+        previous = dict((paper.paper_metadata or {}).get("parse_quality") or {})
+        asset_count = previous.get("asset_count")
+        if parsed_dir is not None:
+            image_dir = parsed_dir / "images"
+            asset_count = (
+                sum(1 for item in image_dir.rglob("*") if item.is_file())
+                if image_dir.exists()
+                else 0
+            )
+        previous.update(
+            {
+                "status": status,
+                "pages": previous.get("pages"),
+                "evidence_count": previous.get("evidence_count", 0),
+                "asset_count": asset_count or 0,
+                "ocr_enabled": self.settings.mineru_is_ocr,
+                "fallback_reason": fallback_reason,
+                "structure_quality": structure_quality,
+                "parser_versions": {
+                    "mineru": self.settings.mineru_model_version,
+                    "grobid": None,
+                },
+            }
+        )
+        return previous
+
     def _update_metadata(self, paper: Paper, **values) -> None:
         metadata = dict(paper.paper_metadata or {})
         metadata.update(values)
@@ -238,6 +324,13 @@ class MinerUService:
         mineru_state: str = "failed",
     ) -> None:
         self._update_metadata(paper, mineru_state=mineru_state)
+        self._update_metadata(
+            paper,
+            parse_quality=self._parse_quality(
+                paper, status="failed", structure_quality="failed", fallback_reason=message
+            ),
+            last_parse_error=message,
+        )
         task.status = "failed"
         task.stage = "mineru_failed"
         task.progress = task.progress or 0.0

@@ -15,6 +15,7 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.evidence import EvidenceBuildResponse
+from app.services.artifact_manifest import file_sha256, stable_hash
 from app.services.document_structure_fusion import DocumentIR, DocumentStructureFusionService
 
 SECTION_ALIASES = {
@@ -112,11 +113,15 @@ class EvidenceBuilderService:
             source_file = Path(
                 document_ir.metadata.get("document_ir_source_file") or parsed_dir / "layout.json"
             )
-            units, representations = self._build_units_from_ir(paper.paper_id, document_ir)
+            units, representations = self._build_units_from_ir(
+                paper.paper_id, document_ir, parsed_dir
+            )
         else:
             source_file = self._content_file(parsed_dir)
             data = json.loads(source_file.read_text(encoding="utf-8"))
-            units, representations = self._build_units(paper.paper_id, data, source_file.name)
+            units, representations = self._build_units(
+                paper.paper_id, data, source_file.name, parsed_dir
+            )
 
         paper_evidence_ids = select(EvidenceUnit.evidence_id).where(
             EvidenceUnit.paper_id == paper.paper_id
@@ -155,6 +160,9 @@ class EvidenceBuilderService:
         )
         if document_ir is not None:
             metadata.update(document_ir.metadata)
+        metadata["parse_quality"] = self._parse_quality(
+            paper, units, parsed_dir, document_ir
+        )
         paper.paper_metadata = metadata
         self._update_latest_task(paper.paper_id)
         self.db.commit()
@@ -171,17 +179,32 @@ class EvidenceBuilderService:
 
         enable_grobid = bool(getattr(self.settings, "enable_grobid", False))
         tei_path = parsed_dir / "grobid.tei.xml"
+        grobid_service = None
         if enable_grobid and not tei_path.exists():
-            from app.services.grobid_service import GrobidService
+            from app.services.grobid_service import GrobidError, GrobidService
 
-            GrobidService(self.db, self.settings).enrich(paper)
+            try:
+                GrobidService(self.db, self.settings).enrich(paper)
+            except GrobidError as exc:
+                metadata = dict(paper.paper_metadata or {})
+                quality = dict(metadata.get("parse_quality") or {})
+                quality.update(
+                    {
+                        "structure_quality": "partial",
+                        "fallback_reason": str(exc),
+                    }
+                )
+                metadata["parse_quality"] = quality
+                paper.paper_metadata = metadata
 
         from app.services.grobid_service import GrobidService
+        if enable_grobid and tei_path.exists():
+            grobid_service = GrobidService(self.db, self.settings)
 
         return DocumentStructureFusionService(
             parsed_dir,
-            GrobidService(self.db, self.settings) if enable_grobid else None,
-        ).build(require_grobid=enable_grobid)
+            grobid_service,
+        ).build(require_grobid=False)
 
     def _refresh_grobid_links(self, paper: Paper, parsed_dir: Path) -> None:
         if not bool(getattr(self.settings, "enable_grobid", False)):
@@ -199,8 +222,9 @@ class EvidenceBuilderService:
         service._replace_contexts(paper.paper_id, parsed["citation_contexts"], references)
 
     def _build_units_from_ir(
-        self, paper_id: str, document_ir: DocumentIR
+        self, paper_id: str, document_ir: DocumentIR, parsed_dir: Path | None = None
     ) -> tuple[list[EvidenceUnit], list[EvidenceRepresentation]]:
+        parsed_dir = parsed_dir or self.storage_root / "parsed" / paper_id
         blocks = []
         for block in document_ir.blocks:
             item = {
@@ -217,7 +241,9 @@ class EvidenceBuilderService:
         unit_rows = []
         section_state = {"section_type": "unknown", "section_title": None}
         for index, block in enumerate(blocks, start=1):
-            unit, weak_text = self._unit_from_block(paper_id, block, index, section_state)
+            unit, weak_text = self._unit_from_block(
+                paper_id, block, index, section_state, parsed_dir
+            )
             if unit is not None:
                 unit_rows.append((unit, weak_text))
         units = [unit for unit, _ in unit_rows]
@@ -259,7 +285,7 @@ class EvidenceBuilderService:
         raise EvidenceBuildError(f"No MinerU content list found under: {parsed_dir}")
 
     def _build_units(
-        self, paper_id: str, data: Any, filename: str
+        self, paper_id: str, data: Any, filename: str, parsed_dir: Path
     ) -> tuple[list[EvidenceUnit], list[EvidenceRepresentation]]:
         if filename.endswith("content_list_v2.json"):
             blocks = self._iter_v2(data)
@@ -270,7 +296,7 @@ class EvidenceBuilderService:
         section_state = {"section_type": "unknown", "section_title": None}
         for index, block in enumerate(blocks, start=1):
             unit, weak_text = self._unit_from_block(
-                paper_id, block, index, section_state
+                paper_id, block, index, section_state, parsed_dir
             )
             if unit is not None:
                 unit_rows.append((unit, weak_text))
@@ -312,6 +338,7 @@ class EvidenceBuilderService:
         block: dict[str, Any],
         index: int,
         section_state: dict[str, Any],
+        parsed_dir: Path,
     ) -> tuple[EvidenceUnit | None, str]:
         raw_type = str(block.get("type") or "")
         mapping = {
@@ -405,6 +432,7 @@ class EvidenceBuilderService:
         )
         if bbox_metadata:
             metadata.update(bbox_metadata)
+        metadata.update(self._resource_metadata(parsed_dir, paper_id, asset_path, modality))
 
         evidence_id = f"{paper_id}_p{page or 0}_b{index}"
         unit = EvidenceUnit(
@@ -425,6 +453,36 @@ class EvidenceBuilderService:
             evidence_metadata=metadata,
         )
         return unit, weak_text
+
+    def _resource_metadata(
+        self, parsed_dir: Path, paper_id: str, asset_path: str | None, modality: str
+    ) -> dict[str, Any]:
+        if not asset_path:
+            return {}
+        normalized_path = asset_path.replace("\\", "/").lstrip("/")
+        asset_type = "figure" if modality == "figure" else modality
+        candidate = (parsed_dir / normalized_path).resolve()
+        root = parsed_dir.resolve()
+        try:
+            relative = candidate.relative_to(root).as_posix()
+        except ValueError:
+            relative = normalized_path
+            candidate = None
+        if candidate is not None and candidate.exists() and candidate.is_file():
+            digest = file_sha256(candidate)
+            resource_key = f"resource:{paper_id}:{digest[:16]}"
+            return {
+                "resource_key": resource_key,
+                "asset_relative_path": relative,
+                "asset_sha256": digest,
+                "asset_type": asset_type,
+            }
+        return {
+            "resource_key": f"resource:{paper_id}:path:{stable_hash(normalized_path)[:16]}",
+            "asset_relative_path": relative,
+            "asset_sha256": None,
+            "asset_type": asset_type,
+        }
 
     def _weak_representation(
         self, evidence: EvidenceUnit, text: str
@@ -686,6 +744,53 @@ class EvidenceBuilderService:
         if section_type in {"competing_interests", "additional_information"}:
             return "metadata"
         return "scientific"
+
+    def _parse_quality(
+        self,
+        paper: Paper,
+        units: list[EvidenceUnit],
+        parsed_dir: Path,
+        document_ir: DocumentIR | None,
+    ) -> dict[str, Any]:
+        metadata = dict(paper.paper_metadata or {})
+        quality = dict(metadata.get("parse_quality") or {})
+        asset_count = sum(1 for unit in units if unit.asset_path)
+        pages = [unit.page for unit in units if unit.page is not None]
+        grobid_used = bool(
+            document_ir
+            and (document_ir.metadata.get("fusion_sources") or {}).get("grobid")
+        )
+        status = "good" if units else "suspicious"
+        quality.update(
+            {
+                "status": status,
+                "pages": max(pages) if pages else quality.get("pages"),
+                "evidence_count": len(units),
+                "asset_count": asset_count,
+                "ocr_enabled": bool(getattr(self.settings, "mineru_is_ocr", False)),
+                "fallback_reason": quality.get("fallback_reason")
+                if units
+                else "evidence_count_zero",
+                "structure_quality": "grobid_fused"
+                if grobid_used
+                else quality.get("structure_quality", "rule_only"),
+                "parser_versions": {
+                    "mineru": getattr(self.settings, "mineru_model_version", None),
+                    "grobid": None,
+                },
+            }
+        )
+        if not self._content_file_exists(parsed_dir):
+            quality["status"] = "failed"
+            quality["fallback_reason"] = "content_list_missing"
+        return quality
+
+    def _content_file_exists(self, parsed_dir: Path) -> bool:
+        try:
+            self._content_file(parsed_dir)
+        except EvidenceBuildError:
+            return False
+        return True
 
     def _caption(self, block: dict[str, Any]) -> str:
         captions = []

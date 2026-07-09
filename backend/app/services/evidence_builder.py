@@ -8,12 +8,14 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.models.citation_context import CitationContext
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.evidence import EvidenceBuildResponse
+from app.services.document_structure_fusion import DocumentIR, DocumentStructureFusionService
 
 SECTION_ALIASES = {
     "abstract": ("abstract", "摘要"),
@@ -55,9 +57,17 @@ SECTION_ALIASES = {
         "利益冲突",
     ),
     "funding": ("funding", "funding information", "基金资助"),
+    "supplementary": (
+        "appendix",
+        "appendices",
+        "supplementary",
+        "supplementary material",
+        "supplementary materials",
+        "supplementary information",
+        "supporting information",
+    ),
     "additional_information": (
         "additional information",
-        "supplementary information",
         "data availability",
         "code availability",
         "附加信息",
@@ -81,6 +91,7 @@ DEFAULT_EXCLUDE_SECTIONS = {
     "competing_interests",
     "funding",
     "additional_information",
+    "supplementary",
 }
 
 
@@ -91,13 +102,21 @@ class EvidenceBuildError(Exception):
 class EvidenceBuilderService:
     def __init__(self, db: Session, settings: Settings) -> None:
         self.db = db
+        self.settings = settings
         self.storage_root = Path(settings.storage_root).resolve()
 
     def build_for_paper(self, paper: Paper) -> EvidenceBuildResponse:
         parsed_dir = self._parsed_dir(paper)
-        source_file = self._content_file(parsed_dir)
-        data = json.loads(source_file.read_text(encoding="utf-8"))
-        units, representations = self._build_units(paper.paper_id, data, source_file.name)
+        document_ir = self._document_ir(paper, parsed_dir)
+        if document_ir is not None:
+            source_file = Path(
+                document_ir.metadata.get("document_ir_source_file") or parsed_dir / "layout.json"
+            )
+            units, representations = self._build_units_from_ir(paper.paper_id, document_ir)
+        else:
+            source_file = self._content_file(parsed_dir)
+            data = json.loads(source_file.read_text(encoding="utf-8"))
+            units, representations = self._build_units(paper.paper_id, data, source_file.name)
 
         paper_evidence_ids = select(EvidenceUnit.evidence_id).where(
             EvidenceUnit.paper_id == paper.paper_id
@@ -105,6 +124,10 @@ class EvidenceBuilderService:
         paper_representation_ids = select(EvidenceRepresentation.representation_id).where(
             EvidenceRepresentation.evidence_id.in_(paper_evidence_ids)
         )
+        if document_ir is not None:
+            self.db.execute(
+                delete(CitationContext).where(CitationContext.paper_id == paper.paper_id)
+            )
         self.db.execute(
             delete(EvidenceEmbedding).where(
                 EvidenceEmbedding.representation_id.in_(paper_representation_ids)
@@ -120,6 +143,8 @@ class EvidenceBuilderService:
             self.db.add(unit)
         for representation in representations:
             self.db.add(representation)
+        if document_ir is not None:
+            self._refresh_grobid_links(paper, parsed_dir)
 
         metadata = dict(paper.paper_metadata or {})
         metadata.update(
@@ -128,6 +153,8 @@ class EvidenceBuilderService:
                 "evidence_count": len(units),
             }
         )
+        if document_ir is not None:
+            metadata.update(document_ir.metadata)
         paper.paper_metadata = metadata
         self._update_latest_task(paper.paper_id)
         self.db.commit()
@@ -137,6 +164,73 @@ class EvidenceBuilderService:
             evidence_count=len(units),
             source_file=str(source_file),
         )
+
+    def _document_ir(self, paper: Paper, parsed_dir: Path) -> DocumentIR | None:
+        if not (parsed_dir / "layout.json").exists():
+            return None
+
+        enable_grobid = bool(getattr(self.settings, "enable_grobid", False))
+        tei_path = parsed_dir / "grobid.tei.xml"
+        if enable_grobid and not tei_path.exists():
+            from app.services.grobid_service import GrobidService
+
+            GrobidService(self.db, self.settings).enrich(paper)
+
+        from app.services.grobid_service import GrobidService
+
+        return DocumentStructureFusionService(
+            parsed_dir,
+            GrobidService(self.db, self.settings) if enable_grobid else None,
+        ).build(require_grobid=enable_grobid)
+
+    def _refresh_grobid_links(self, paper: Paper, parsed_dir: Path) -> None:
+        if not bool(getattr(self.settings, "enable_grobid", False)):
+            return
+        tei_path = parsed_dir / "grobid.tei.xml"
+        if not tei_path.exists():
+            return
+        from app.services.grobid_service import GrobidService
+
+        if hasattr(self.db, "flush"):
+            self.db.flush()
+        service = GrobidService(self.db, self.settings)
+        parsed = service.parse_tei(tei_path.read_text(encoding="utf-8"))
+        references = service._replace_references(paper.paper_id, parsed["references"])
+        service._replace_contexts(paper.paper_id, parsed["citation_contexts"], references)
+
+    def _build_units_from_ir(
+        self, paper_id: str, document_ir: DocumentIR
+    ) -> tuple[list[EvidenceUnit], list[EvidenceRepresentation]]:
+        blocks = []
+        for block in document_ir.blocks:
+            item = {
+                "type": block.type,
+                "content": block.content,
+                "page": block.page,
+                "bbox": block.bbox,
+                "__fusion_metadata": block.metadata,
+            }
+            if block.img_path:
+                item["img_path"] = block.img_path
+            blocks.append(item)
+
+        unit_rows = []
+        section_state = {"section_type": "unknown", "section_title": None}
+        for index, block in enumerate(blocks, start=1):
+            unit, weak_text = self._unit_from_block(paper_id, block, index, section_state)
+            if unit is not None:
+                unit_rows.append((unit, weak_text))
+        units = [unit for unit, _ in unit_rows]
+        self._propagate_figure_metadata(units)
+
+        representations = []
+        for unit, weak_text in unit_rows:
+            representation = self._weak_representation(
+                unit, self._representation_text(unit, weak_text)
+            )
+            if representation is not None:
+                representations.append(representation)
+        return units, representations
 
     def count_for_paper(self, paper_id: str) -> int:
         return self.db.scalar(
@@ -243,6 +337,7 @@ class EvidenceBuilderService:
             "page_header": ("text", "header_footer"),
             "page_footer": ("text", "header_footer"),
             "page_number": ("text", "header_footer"),
+            "page_footnote": ("text", "footnote"),
         }
         if raw_type not in mapping:
             return None, ""
@@ -254,14 +349,22 @@ class EvidenceBuilderService:
         if not content.strip() and not weak_text:
             return None, ""
 
+        fusion_metadata = dict(block.get("__fusion_metadata") or {})
+        if raw_type == "title" and int(fusion_metadata.get("mineru_level") or 1) > 1:
+            block_type = "section_heading"
+
         detected_section = self._detect_section(content, raw_type, block_type)
         if detected_section is not None:
             section_state["section_type"] = detected_section
             section_state["section_title"] = self._clean_heading(content)
-            if block_type == "text":
+            if block_type in {"text", "title"}:
                 block_type = "section_heading"
         section_type = section_state["section_type"]
         section_title = section_state["section_title"]
+        fusion_section = self._section_from_fusion(fusion_metadata)
+        if fusion_section and section_type == "unknown":
+            section_type = fusion_section
+            section_title = fusion_metadata.get("grobid_section_title") or section_title
         if block_type == "reference_list":
             section_type = "references"
             section_title = section_title or "References"
@@ -273,11 +376,11 @@ class EvidenceBuilderService:
 
         retrieval_policy = self._retrieval_policy(section_type, block_type)
         exclude_from_retrieval = retrieval_policy == "never_include"
-        caption = self._caption(block)
+        caption = str(fusion_metadata.get("caption") or self._caption(block) or "")
         asset_path = self._asset_path(block, content)
-        image_source = self._image_source_path_from_content(content)
-        figure_label = self._figure_label(caption or content)
-        panel_label = self._panel_label(content)
+        image_source = asset_path or self._image_source_path_from_content(content)
+        figure_label = fusion_metadata.get("figure_label") or self._figure_label(caption or content)
+        panel_label = fusion_metadata.get("panel_label") or self._panel_label(content)
         metadata = {
             "mineru_type": raw_type,
             "raw_mineru_type": raw_type,
@@ -287,16 +390,19 @@ class EvidenceBuilderService:
             "retrieval_scope": self._retrieval_scope(section_type),
             "structure_source": "mineru_rules",
         }
+        metadata.update(fusion_metadata)
         if caption:
             metadata["caption"] = caption
-            metadata["caption_source"] = "block"
+            metadata["caption_source"] = metadata.get("caption_source") or "block"
         if image_source:
             metadata["image_source"] = image_source
         if figure_label:
             metadata["figure_label"] = figure_label
         if panel_label:
             metadata["panel_label"] = panel_label
-        bbox_metadata = self._bbox_metadata(block.get("bbox"))
+        bbox_metadata = self._bbox_metadata(
+            block.get("bbox"), str(fusion_metadata.get("bbox_source") or "content_list_v2")
+        )
         if bbox_metadata:
             metadata.update(bbox_metadata)
 
@@ -324,7 +430,11 @@ class EvidenceBuilderService:
         self, evidence: EvidenceUnit, text: str
     ) -> EvidenceRepresentation | None:
         text = text.strip()
-        if not text or evidence.exclude_from_retrieval or evidence.block_type == "section_heading":
+        if (
+            not text
+            or evidence.exclude_from_retrieval
+            or evidence.block_type in {"section_heading", "title"}
+        ):
             return None
         indexable = not evidence.exclude_from_retrieval
         return EvidenceRepresentation(
@@ -345,14 +455,14 @@ class EvidenceBuilderService:
     def _text_hash(self, text: str) -> str:
         return sha256(text.encode("utf-8")).hexdigest()
 
-    def _bbox_metadata(self, bbox: Any) -> dict[str, Any] | None:
+    def _bbox_metadata(self, bbox: Any, source: str = "content_list_v2") -> dict[str, Any] | None:
         normalized = self._mineru_normalized_bbox(bbox)
         if normalized is None:
             return None
         return {
             "bbox_format": "mineru_0_1000",
             "bbox_normalized": normalized,
-            "bbox_source": "content_list_v2",
+            "bbox_source": source,
         }
 
     def _mineru_normalized_bbox(self, bbox: Any) -> list[float] | None:
@@ -363,6 +473,8 @@ class EvidenceBuilderService:
         except (TypeError, ValueError):
             return None
         x0, y0, x1, y1 = values
+        if 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1:
+            return values
         if not (0 <= x0 < x1 <= 1000 and 0 <= y0 < y1 <= 1000):
             return None
         return [value / 1000 for value in values]
@@ -440,7 +552,11 @@ class EvidenceBuilderService:
         if isinstance(value, dict):
             if "content" in value:
                 return self._flatten(value["content"])
-            return " ".join(self._flatten(item) for item in value.values()).strip()
+            return " ".join(
+                self._flatten(item)
+                for key, item in value.items()
+                if key not in {"type", "score", "bbox", "image_source", "level"}
+            ).strip()
         if isinstance(value, list):
             return " ".join(self._flatten(item) for item in value).strip()
         return str(value)
@@ -518,6 +634,20 @@ class EvidenceBuilderService:
                 return section_type
         return None
 
+    def _section_from_fusion(self, metadata: dict[str, Any]) -> str | None:
+        title = metadata.get("grobid_section_title")
+        if not isinstance(title, str) or not title.strip():
+            return None
+        detected = self._detect_section(title, "section", "section_heading")
+        if detected:
+            return detected
+        if metadata.get("grobid_part") == "back":
+            return "additional_information"
+        slug = re.sub(r"^\d+(\.\d+)*\s+", "", title.lower())
+        slug = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", slug)
+        slug = re.sub(r"_+", "_", slug).strip("_")
+        return slug[:80] or None
+
     def _clean_heading(self, content: str) -> str:
         text = re.sub(r"\s+", " ", content or "").strip()
         return text.strip(" .:-–—")
@@ -551,6 +681,8 @@ class EvidenceBuilderService:
             return "author_contributions"
         if section_type in {"funding", "acknowledgements"}:
             return "funding"
+        if section_type == "supplementary":
+            return "supplementary"
         if section_type in {"competing_interests", "additional_information"}:
             return "metadata"
         return "scientific"

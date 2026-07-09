@@ -10,6 +10,10 @@ dist/
 *.tsbuildinfo
 frontend/node_modules/
 frontend/dist/
+*.local*.log
+
+docs/pdf_structure_smoke_report_*.md
+storage/smoke_pdf_structure_report*.json
 
 storage/pdfs/*
 storage/parsed/*

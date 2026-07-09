@@ -9,6 +9,7 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
+from app.services.document_structure_fusion import DocumentIR, DocumentIRBlock
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
 
 
@@ -118,7 +119,7 @@ def test_build_from_content_list_v2(tmp_path) -> None:
 
     assert response.evidence_count == 4
     assert [item.block_type for item in db.evidence] == [
-        "title",
+        "section_heading",
         "text",
         "table",
         "equation",
@@ -131,8 +132,8 @@ def test_build_from_content_list_v2(tmp_path) -> None:
     assert db.evidence[2].page == 2
     assert db.evidence[2].asset_path == "images/table.jpg"
     assert db.evidence[2].exclude_from_retrieval is False
-    assert len(db.representations) == 4
-    assert db.representations[0].text == "Intro"
+    assert len(db.representations) == 3
+    assert db.representations[0].text == "A paragraph."
     assert task.status == "evidence_built"
 
 
@@ -332,6 +333,153 @@ def test_section_heading_does_not_create_weak_representation(tmp_path) -> None:
     assert heading.exclude_from_retrieval is False
     assert all(item.evidence_id != heading.evidence_id for item in db.representations)
     assert any(item.evidence_id == body.evidence_id for item in db.representations)
+
+
+def test_title_headings_mark_sections_without_weak_representation(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "content_list_v2.json",
+        [
+            [
+                {
+                    "type": "title",
+                    "content": {
+                        "title_content": [{"type": "text", "content": "References"}],
+                        "level": 2,
+                    },
+                },
+                {
+                    "type": "list",
+                    "content": {"list_items": ["1. Someone. A cited paper."]},
+                },
+                {
+                    "type": "title",
+                    "content": {
+                        "title_content": [
+                            {"type": "text", "content": "Author contributions"}
+                        ],
+                        "level": 2,
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": {"paragraph_content": ["A.B. designed the experiments."]},
+                },
+            ]
+        ],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    references_heading, reference, author_heading, contribution = db.evidence
+    assert references_heading.content == "References"
+    assert references_heading.block_type == "section_heading"
+    assert reference.section == "references"
+    assert reference.block_type == "reference_item"
+    assert reference.evidence_metadata["retrieval_policy"] == "conditional_include"
+    assert author_heading.content == "Author contributions"
+    assert author_heading.block_type == "section_heading"
+    assert contribution.section == "author_contributions"
+    assert contribution.block_type == "author_statement"
+    represented = {item.evidence_id for item in db.representations}
+    assert references_heading.evidence_id not in represented
+    assert author_heading.evidence_id not in represented
+
+
+def test_back_matter_sections_are_default_excluded(tmp_path) -> None:
+    parsed_dir = tmp_path / "parsed" / "paper_1"
+    write_json(
+        parsed_dir / "content_list_v2.json",
+        [
+            [
+                {
+                    "type": "title",
+                    "content": {
+                        "title_content": [{"type": "text", "content": "Acknowledgements"}],
+                        "level": 2,
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": {"paragraph_content": ["Supported by a grant."]},
+                },
+                {
+                    "type": "title",
+                    "content": {
+                        "title_content": [{"type": "text", "content": "Competing interests"}],
+                        "level": 2,
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": {"paragraph_content": ["The authors declare no interests."]},
+                },
+                {
+                    "type": "title",
+                    "content": {
+                        "title_content": [{"type": "text", "content": "Additional information"}],
+                        "level": 2,
+                    },
+                },
+                {
+                    "type": "paragraph",
+                    "content": {"paragraph_content": ["Reprints are available online."]},
+                },
+            ]
+        ],
+    )
+    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    db = FakeSession(paper=paper)
+
+    EvidenceBuilderService(db, make_settings(tmp_path)).build_for_paper(paper)
+
+    policies = [item.evidence_metadata["retrieval_policy"] for item in db.evidence]
+    assert policies == [
+        "default_exclude",
+        "default_exclude",
+        "default_exclude",
+        "default_exclude",
+        "default_exclude",
+        "default_exclude",
+    ]
+    assert all(item.evidence_metadata["semantic_role"] == "back_matter" for item in db.evidence)
+    assert all(item.block_type != "title" for item in db.evidence[::2])
+    assert {item.text for item in db.representations} == {
+        "Supported by a grant.",
+        "The authors declare no interests.",
+        "Reprints are available online.",
+    }
+
+
+def test_grobid_metadata_does_not_override_mineru_back_matter_sections(tmp_path) -> None:
+    db = FakeSession()
+    ir = DocumentIR(
+        blocks=[
+            DocumentIRBlock(
+                type="title",
+                content="References",
+                metadata={"grobid_section_title": "Electrochemical stability"},
+            ),
+            DocumentIRBlock(
+                type="list",
+                content="1. Someone. A cited paper.",
+                metadata={"grobid_section_title": "Electrochemical stability"},
+            ),
+        ],
+        metadata={},
+    )
+
+    service = EvidenceBuilderService(db, make_settings(tmp_path))
+    units, representations = service._build_units_from_ir("paper_1", ir)
+
+    assert units[0].section == "references"
+    assert units[0].block_type == "section_heading"
+    assert units[1].section == "references"
+    assert units[1].block_type == "reference_item"
+    assert units[1].evidence_metadata["retrieval_policy"] == "conditional_include"
+    assert [item.text for item in representations] == ["1. Someone. A cited paper."]
 
 
 def test_build_requires_parsed_dir(tmp_path) -> None:

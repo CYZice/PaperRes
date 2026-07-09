@@ -101,11 +101,13 @@ class GrobidService:
         references = self._references(root)
         contexts = self._citation_contexts(root)
         sections = self._sections(root)
+        callouts = self._callouts(root)
         return {
             "metadata": metadata,
             "references": references,
             "citation_contexts": contexts,
             "sections": sections,
+            "callouts": callouts,
         }
 
     def _metadata(self, root: ET.Element) -> dict[str, Any]:
@@ -196,19 +198,52 @@ class GrobidService:
             base = root.find(f".//tei:text/tei:{part}", TEI_NS)
             if base is None:
                 continue
-            for index, div in enumerate(base.findall(".//tei:div", TEI_NS), 1):
+            ordinal = 0
+            stack: list[tuple[ET.Element, list[str]]] = [
+                (div, []) for div in list(base) if div.tag.rsplit("}", 1)[-1] == "div"
+            ]
+            while stack:
+                div, parent_path = stack.pop(0)
                 title = self._text(div.find("tei:head", TEI_NS))
+                section_path = parent_path + ([title] if title else [])
                 if title:
+                    ordinal += 1
                     rows.append(
                         {
                             "source": "grobid",
                             "part": part,
-                            "ordinal": index,
+                            "ordinal": ordinal,
                             "title": title,
+                            "section_path": section_path,
                             "xml_id": div.attrib.get(XML_ID),
+                            "coords": self._coords(div.attrib.get("coords")),
                         }
                     )
+                for child in list(div):
+                    if child.tag.rsplit("}", 1)[-1] == "div":
+                        stack.append((child, section_path))
         return rows
+
+    def _callouts(self, root: ET.Element) -> list[dict[str, Any]]:
+        parent = {child: item for item in root.iter() for child in item}
+        rows = []
+        for node in root.findall(".//tei:text//tei:ref", TEI_NS):
+            ref_type = node.attrib.get("type")
+            if ref_type not in {"bibr", "figure", "table", "formula"}:
+                continue
+            holder = self._ancestor(node, parent, {"p", "head", "note"})
+            rows.append(
+                {
+                    "source": "grobid",
+                    "type": ref_type,
+                    "target": (node.attrib.get("target") or "").lstrip("#") or None,
+                    "marker": self._text(node),
+                    "section": self._section(node, parent),
+                    "context_text": self._text(holder) if holder is not None else self._text(node),
+                    "coords": self._coords(node.attrib.get("coords")),
+                }
+            )
+        return [row for row in rows if row["context_text"]]
 
     def _replace_references(
         self, paper_id: str, rows: list[dict[str, Any]]
@@ -349,3 +384,25 @@ class GrobidService:
             return float(value) if value is not None else None
         except ValueError:
             return None
+
+    def _coords(self, value: str | None) -> list[dict[str, Any]]:
+        if not value:
+            return []
+        rows = []
+        for item in value.split(";"):
+            parts = [part.strip() for part in item.split(",") if part.strip()]
+            if len(parts) != 5:
+                continue
+            try:
+                page = int(float(parts[0]))
+                x, y, width, height = [float(part) for part in parts[1:]]
+            except ValueError:
+                continue
+            rows.append(
+                {
+                    "page": page,
+                    "bbox": [x, y, x + width, y + height],
+                    "bbox_format": "grobid_pdf",
+                }
+            )
+        return rows

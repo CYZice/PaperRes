@@ -67,9 +67,13 @@ def test_parse_tei_extracts_metadata_references_and_contexts() -> None:
             "part": "body",
             "ordinal": 1,
             "title": "Introduction",
+            "section_path": ["Introduction"],
             "xml_id": None,
+            "coords": [],
         }
     ]
+    assert parsed["callouts"][0]["type"] == "bibr"
+    assert parsed["callouts"][0]["target"] == "b0"
 
 
 class FakeResponse:

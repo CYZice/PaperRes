@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.routes import agent, citations, evidence, files, health, papers, references, tasks
+from app.api.routes import health, v1
 from app.core.config import get_settings
 
 
@@ -43,14 +43,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(health.router)
-    app.include_router(papers.router)
-    app.include_router(papers.v1_router)
-    app.include_router(tasks.router)
-    app.include_router(files.router)
-    app.include_router(evidence.router)
-    app.include_router(agent.router)
-    app.include_router(citations.router)
-    app.include_router(references.router)
+    app.include_router(v1.router)
 
     return app
 

@@ -15,6 +15,7 @@ from app.schemas.structure import MultimodalEnrichResponse
 from app.services.embedding_index_service import EmbeddingIndexService
 from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.trace import traced_operation
 
 
 class EnrichmentService:
@@ -28,6 +29,7 @@ class EnrichmentService:
         self.settings = settings
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
+    @traced_operation("enrichment.multimodal")
     def enrich_paper(
         self,
         paper: Paper,
@@ -506,7 +508,7 @@ class EnrichmentService:
         if evidence.modality == "figure":
             return self.settings.vision_model
         if evidence.modality == "formula":
-            return self.settings.llm_model
+            return self.settings.structured_model
         return None
 
     def _active_text(

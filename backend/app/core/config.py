@@ -1,7 +1,17 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ModelEndpointConfig(BaseModel):
+    role: str
+    provider: str = "fake"
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str
+    enabled: bool = True
+    timeout_seconds: int = 60
 
 
 class Settings(BaseSettings):
@@ -26,16 +36,104 @@ class Settings(BaseSettings):
     enable_grobid: bool = True
     grobid_base_url: str = "http://localhost:8070"
     grobid_timeout_seconds: int = 120
-    model_provider: str = "fake"
+
+    embedding_provider: str = "fake"
+    embedding_base_url: str | None = None
+    embedding_api_key: str | None = None
     embedding_model: str = "fake-embedding-1024"
     embedding_dimension: int = 1024
+
+    structured_provider: str = "fake"
+    structured_base_url: str | None = None
+    structured_api_key: str | None = None
+    structured_model: str = "fake-structured"
+    structured_timeout_seconds: int = 180
+    structured_stream: bool = True
+
+    llm_provider: str = "fake"
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
     llm_model: str = "fake-llm"
     llm_timeout_seconds: int = 180
     llm_stream: bool = True
-    rerank_model: str = "fake-reranker"
+
+    vision_provider: str = "fake"
+    vision_base_url: str | None = None
+    vision_api_key: str | None = None
     vision_model: str = "fake-vision"
-    model_api_key: str | None = None
-    model_base_url: str | None = None
+
+    rerank_provider: str = "fake"
+    rerank_base_url: str | None = None
+    rerank_api_key: str | None = None
+    rerank_model: str = "qwen3-rerank"
+    rerank_enabled: bool = False
+    rerank_timeout_seconds: int = 60
+
+    @property
+    def embedding_endpoint(self) -> ModelEndpointConfig:
+        return ModelEndpointConfig(
+            role="embedding",
+            provider=self.embedding_provider,
+            base_url=self.embedding_base_url,
+            api_key=self.embedding_api_key,
+            model=self.embedding_model,
+            timeout_seconds=60,
+        )
+
+    @property
+    def structured_endpoint(self) -> ModelEndpointConfig:
+        return ModelEndpointConfig(
+            role="structured",
+            provider=self.structured_provider,
+            base_url=self.structured_base_url,
+            api_key=self.structured_api_key,
+            model=self.structured_model,
+            timeout_seconds=self.structured_timeout_seconds,
+        )
+
+    @property
+    def llm_endpoint(self) -> ModelEndpointConfig:
+        return ModelEndpointConfig(
+            role="llm",
+            provider=self.llm_provider,
+            base_url=self.llm_base_url,
+            api_key=self.llm_api_key,
+            model=self.llm_model,
+            timeout_seconds=self.llm_timeout_seconds,
+        )
+
+    @property
+    def vision_endpoint(self) -> ModelEndpointConfig:
+        return ModelEndpointConfig(
+            role="vision",
+            provider=self.vision_provider,
+            base_url=self.vision_base_url,
+            api_key=self.vision_api_key,
+            model=self.vision_model,
+            timeout_seconds=self.llm_timeout_seconds,
+        )
+
+    @property
+    def rerank_endpoint(self) -> ModelEndpointConfig:
+        return ModelEndpointConfig(
+            role="rerank",
+            provider=self.rerank_provider,
+            base_url=self.rerank_base_url,
+            api_key=self.rerank_api_key,
+            model=self.rerank_model,
+            enabled=self.rerank_enabled,
+            timeout_seconds=self.rerank_timeout_seconds,
+        )
+
+    @property
+    def model_endpoints(self) -> list[ModelEndpointConfig]:
+        return [
+            self.embedding_endpoint,
+            self.structured_endpoint,
+            self.llm_endpoint,
+            self.vision_endpoint,
+            self.rerank_endpoint,
+        ]
 
 
 @lru_cache

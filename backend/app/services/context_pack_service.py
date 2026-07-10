@@ -275,7 +275,7 @@ class ContextPackService:
         try:
             logger.warning(
                 "CONTEXT_PACK_MODEL_CALL provider=%s query=%r evidence_ids=%s",
-                self.settings.model_provider,
+                self.settings.structured_provider,
                 query,
                 [evidence.evidence_id for evidence, _citation_key, _paper, _quote in rows],
             )

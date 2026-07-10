@@ -66,7 +66,7 @@ def override_db(db):
 
 
 def make_settings(storage_root: str) -> Settings:
-    return Settings(_env_file=None, model_provider="fake", storage_root=storage_root)
+    return Settings(_env_file=None, storage_root=storage_root)
 
 
 def make_evidence(evidence_id: str, modality: str, content: str, asset_path: str | None = None):

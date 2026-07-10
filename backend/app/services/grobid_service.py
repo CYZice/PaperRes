@@ -14,6 +14,7 @@ from app.models.paper import Paper
 from app.models.paper_reference import PaperReference
 from app.schemas.structure import PaperStructureEnrichResponse
 from app.services.artifact_manifest import write_artifact_manifest
+from app.services.trace import traced_operation
 
 TEI_NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
@@ -68,6 +69,7 @@ class GrobidService:
         self.http = http_client
         self.storage_root = Path(settings.storage_root).resolve()
 
+    @traced_operation("parse.grobid.enrich")
     def enrich(self, paper: Paper) -> PaperStructureEnrichResponse:
         if not self.settings.enable_grobid:
             raise GrobidConfigError("ENABLE_GROBID is false.")

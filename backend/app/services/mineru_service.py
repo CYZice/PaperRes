@@ -12,6 +12,7 @@ from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.papers import PaperParseResponse
 from app.services.artifact_manifest import write_artifact_manifest
+from app.services.trace import traced_operation
 
 
 class MinerUError(Exception):
@@ -40,6 +41,7 @@ class MinerUService:
         self.http = http_client
         self.parsed_root = Path(settings.storage_root).resolve() / "parsed"
 
+    @traced_operation("parse.mineru.submit")
     def submit_parse(self, paper: Paper, force: bool = False) -> PaperParseResponse:
         token = self._token()
         pdf_path = self._pdf_path(paper)
@@ -99,6 +101,7 @@ class MinerUService:
 
         return self._response(paper, task)
 
+    @traced_operation("parse.mineru.poll")
     def poll_parse(self, paper: Paper) -> PaperParseResponse:
         token = self._token()
         metadata = paper.paper_metadata or {}

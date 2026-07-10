@@ -9,6 +9,7 @@ from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.evidence import EvidenceEmbeddingBuildResponse
 from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.trace import traced_operation
 
 VECTOR_DIMENSION = 1024
 
@@ -28,6 +29,7 @@ class EmbeddingIndexService:
         self.settings = settings
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
+    @traced_operation("embedding.build_for_paper")
     def build_for_paper(
         self, paper: Paper, force_rebuild: bool = False
     ) -> EvidenceEmbeddingBuildResponse:
@@ -58,6 +60,7 @@ class EmbeddingIndexService:
                 raise
             raise EmbeddingIndexError(str(exc)) from exc
 
+    @traced_operation("embedding.build_for_representation_ids")
     def build_for_representation_ids(
         self, representation_ids: list[str], force_rebuild: bool = False
     ) -> EvidenceEmbeddingBuildResponse:

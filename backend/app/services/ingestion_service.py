@@ -9,6 +9,7 @@ from app.core.ids import new_id
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.schemas.papers import PaperIngestResponse
+from app.services.trace import traced_operation
 
 
 class IngestionService:
@@ -19,6 +20,7 @@ class IngestionService:
         self.pdf_dir = Path(storage_root).resolve() / "pdfs"
         self.max_upload_bytes = max_upload_bytes
 
+    @traced_operation("ingest.uploaded_pdf")
     def ingest_uploaded_pdf(
         self, file: UploadFile, title: str | None = None
     ) -> PaperIngestResponse:

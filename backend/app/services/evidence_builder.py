@@ -20,6 +20,7 @@ from app.models.resource_asset import ResourceAsset
 from app.schemas.evidence import EvidenceBuildResponse
 from app.services.artifact_manifest import file_sha256, stable_hash
 from app.services.document_structure_fusion import DocumentIR, DocumentStructureFusionService
+from app.services.trace import traced_operation
 
 SECTION_ALIASES = {
     "abstract": ("abstract", "摘要"),
@@ -109,6 +110,7 @@ class EvidenceBuilderService:
         self.settings = settings
         self.storage_root = Path(settings.storage_root).resolve()
 
+    @traced_operation("evidence.build_for_paper")
     def build_for_paper(self, paper: Paper) -> EvidenceBuildResponse:
         parsed_dir = self._parsed_dir(paper)
         document_ir = self._document_ir(paper, parsed_dir)

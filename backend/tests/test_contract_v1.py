@@ -30,7 +30,8 @@ def test_paper_search_rejects_legacy_fields() -> None:
         json={"query": "transformer", "limit": 20, "offset": 0},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
 
 
 def test_v1_search_contract_has_no_legacy_response_fields() -> None:

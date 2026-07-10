@@ -1,4 +1,7 @@
 import hmac
+import uuid
+
+from fastapi.exceptions import RequestValidationError
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,10 +25,11 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
         prefix = "Bearer "
         supplied = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
         if not supplied or not hmac.compare_digest(supplied, self.token):
+            request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
             return JSONResponse(
-                {"detail": "Missing or invalid API token."},
+                {"error": {"code": "UNAUTHORIZED", "message": "Missing or invalid API token.", "details": {}, "request_id": request_id}},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id},
             )
         return await call_next(request)
 
@@ -41,6 +45,15 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request, exc):
+        request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+        return JSONResponse(
+            status_code=400,
+            headers={"X-Request-ID": request_id},
+            content={"error": {"code": "INVALID_ARGUMENT", "message": "Request validation failed.", "details": {"errors": exc.errors()}, "request_id": request_id}},
+        )
 
     app.include_router(health.router)
     app.include_router(v1.router)

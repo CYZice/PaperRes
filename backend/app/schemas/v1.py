@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
@@ -89,17 +89,12 @@ class PaperSummary(PaperRef):
     paper_quality: PaperQuality
 
 
-class PageResponse(BaseModel):
-    items: list
-    pagination: Pagination
-
-
 class SearchRange(StrictModel):
     gte: int | None = None
     lte: int | None = None
 
 
-class PaperSearchFilters(StrictModel):
+class PaperFilters(StrictModel):
     year: SearchRange | None = None
     venue: list[str] = Field(default_factory=list)
     doi: str | None = None
@@ -116,14 +111,18 @@ class SortSpec(StrictModel):
 
 class PaperSearchRequest(StrictModel):
     query: str | None = None
-    filters: PaperSearchFilters = Field(default_factory=PaperSearchFilters)
+    filters: PaperFilters = Field(default_factory=PaperFilters)
     sort: SortSpec = Field(default_factory=SortSpec)
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1, le=100)
 
 
-class EvidenceFilters(StrictModel):
-    paper_ids: list[str] = Field(default_factory=list)
+class EvidenceScope(StrictModel):
+    paper_ids: list[str] = Field(default_factory=list, max_length=500)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=2000)
+
+
+class EvidenceFilters(PaperFilters):
     modality: list[str] = Field(default_factory=list)
     block_type: list[str] = Field(default_factory=list)
     section_type: list[str] = Field(default_factory=list)
@@ -132,6 +131,7 @@ class EvidenceFilters(StrictModel):
 
 class EvidenceSearchRequest(StrictModel):
     query: str = Field(min_length=1)
+    scope: EvidenceScope = Field(default_factory=EvidenceScope)
     filters: EvidenceFilters = Field(default_factory=EvidenceFilters)
     top_k: int = Field(default=50, ge=1, le=100)
     page: int = Field(default=1, ge=1)
@@ -139,8 +139,8 @@ class EvidenceSearchRequest(StrictModel):
 
 
 class RepresentationRef(BaseModel):
-    representation_id: str | None = None
-    type: str = "raw"
+    representation_id: str
+    type: str
 
 
 class EvidenceContent(BaseModel):
@@ -167,6 +167,40 @@ class EvidenceCitation(BaseModel):
     quote: str
     location: SourceLocation | None = None
     assets: list[AssetRef] = Field(default_factory=list)
+
+
+class EvidencePackRequest(StrictModel):
+    question: str = Field(min_length=1)
+    evidence_ids: list[str] = Field(min_length=1, max_length=200)
+    include_contradictions: bool = True
+
+
+class CitationClaim(StrictModel):
+    claim_id: str
+    text: str = Field(min_length=1)
+
+
+class CitationGroundRequest(StrictModel):
+    claims: list[CitationClaim] = Field(min_length=1, max_length=50)
+    evidence_ids: list[str] = Field(min_length=1, max_length=200)
+
+
+class OperationRequest(StrictModel):
+    force: bool = False
+    provider: str | None = None
+    options: dict = Field(default_factory=dict)
+
+
+class BibliographyFormatRequest(StrictModel):
+    style: str = "gbt7714"
+    paper_ids: list[str] = Field(default_factory=list)
+    reference_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_source(self):
+        if not self.paper_ids and not self.reference_ids:
+            raise ValueError("paper_ids or reference_ids is required")
+        return self
 
 
 class TaskResponse(BaseModel):

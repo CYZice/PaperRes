@@ -1,513 +1,219 @@
-import { StrictMode, useEffect, useRef, useState } from "react";
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import * as pdfjsLib from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
 import "./styles.css";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-
-const DEFAULT_API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
-const DEFAULT_API_AUTH_TOKEN = import.meta.env.VITE_API_AUTH_TOKEN || "";
-
-type ContextItem = {
-  evidence_id: string;
-  representation_id: string;
-  repr_type: string;
-  citation_key: string;
-  paper_id: string;
-  paper_title: string | null;
-  page: number | null;
-  section: string | null;
-  modality: string;
-  quote: string;
-  usable_summary: string;
-  support_type: string;
-  score: number;
-};
-
-type ContextPackResponse = {
-  query: string;
-  context_pack: ContextItem[];
-};
-
-type Citation = {
-  evidence_id: string;
-  paper_id: string;
-  pdf_url: string | null;
-  page?: number | null;
-  page_index?: number | null;
-  quote: string;
-  highlight: {
-    page: number | null;
-    page_index: number | null;
-    bbox_normalized: number[] | null;
-  };
-  asset_refs: AssetRef[];
-};
-
-type AssetRef = {
-  asset_id: string;
-  asset_type: string;
-  variant: string | null;
-  mime_type: string | null;
-};
-
-type EvidenceDetail = {
-  evidence_id: string;
-  paper_id: string;
-  page: number | null;
-  modality: string;
-  block_type: string | null;
-  content: string;
-  active_representation: EvidenceRepresentation | null;
-  representations: EvidenceRepresentation[];
-  asset_path: string | null;
-  metadata: Record<string, unknown> | null;
-};
-
-type EvidenceRepresentation = {
-  representation_id: string;
-  evidence_id: string;
-  repr_type: string;
-  text: string;
-  status: string;
-  is_active: boolean;
-  indexable: boolean;
-  error_message: string | null;
-  metadata: Record<string, unknown> | null;
-};
-
-function csv(value: string): string[] | undefined {
-  const items = value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  return items.length ? items : undefined;
-}
+type View = "dashboard" | "library" | "studio" | "reference";
+type Tab = "search" | "context" | "source" | "resource" | "pack" | "grounding";
+type Scope = "library" | "selected" | "custom";
+type Debug = "off" | "basic" | "verbose";
+type Paper = Record<string, any> & { paper_id: string; title?: string };
+type Task = Record<string, any> & { task_id: string; paper_id?: string; status: string; progress?: number };
+type Hit = Record<string, any> & { evidence_id: string; paper?: Paper; content?: Record<string, string>; assets?: any[] };
+type Call = { method: string; path: string; body?: unknown; response?: unknown; status?: number; latency: number; requestId?: string | null; error?: string; at: string };
+const K = { base: "lkb-base", debug: "lkb-debug", scope: "lkb-scope", custom: "lkb-custom", task: "lkb-task", tab: "lkb-tab", evidence: "lkb-evidence-id" };
+const DEFAULT_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
 
 function App() {
-  const [apiBase, setApiBase] = useState(DEFAULT_API_BASE);
-  const [apiToken, setApiToken] = useState(DEFAULT_API_AUTH_TOKEN);
-  const [query, setQuery] = useState("What is the main result?");
-  const [topK, setTopK] = useState(5);
-  const [paperIds, setPaperIds] = useState("");
-  const [modality, setModality] = useState("");
-  const [section, setSection] = useState("");
-  const [evidenceId, setEvidenceId] = useState("");
-  const [items, setItems] = useState<ContextItem[]>([]);
-  const [citation, setCitation] = useState<Citation | null>(null);
-  const [selectedEvidence, setSelectedEvidence] = useState<EvidenceDetail | null>(null);
-  const [status, setStatus] = useState("Ready");
+  const [view, setView] = useState<View>("dashboard");
+  const [base, setBase] = useState(() => read(K.base, DEFAULT_BASE));
+  const [token, setToken] = useState("");
+  const [debug, setDebug] = useState<Debug>(() => read(K.debug, "basic"));
+  const [health, setHealth] = useState<any>(null);
+  const [healthError, setHealthError] = useState("");
+  const [papers, setPapers] = useState<Paper[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [query, setQuery] = useState("");
+  const [yearFrom, setYearFrom] = useState("");
+  const [yearTo, setYearTo] = useState("");
+  const [ready, setReady] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [paper, setPaper] = useState<Paper | null>(null);
+  const [content, setContent] = useState<any>(null);
+  const [assets, setAssets] = useState<any[]>([]);
+  const [drawerTab, setDrawerTab] = useState("overview");
+  const [custom, setCustom] = useState<string[]>(() => read(K.custom, []));
+  const [scope, setScope] = useState<Scope>(() => read(K.scope, "library"));
+  const [tab, setTab] = useState<Tab>(() => read(K.tab, "search"));
+  const [question, setQuestion] = useState("non-flammable electrolyte");
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [searchMeta, setSearchMeta] = useState<any>(null);
+  const [evidenceId, setEvidenceId] = useState(() => read(K.evidence, ""));
+  const [context, setContext] = useState<any>(null);
+  const [source, setSource] = useState<any>(null);
+  const [resource, setResource] = useState<any>(null);
+  const [pack, setPack] = useState<any>(null);
+  const [claim, setClaim] = useState("Here, we report a non-flammable electrolyte that demonstrates excellent stability toward both a Li-metal anode and high-voltage high-capacity cathodes.");
+  const [grounding, setGrounding] = useState<any>(null);
+  const [pipeline, setPipeline] = useState<any>(() => read(K.task, null));
+  const [task, setTask] = useState<Task | null>(null);
+  const [showUpload, setShowUpload] = useState(false);
+  const [showInspector, setShowInspector] = useState(true);
+  const [showDeveloper, setShowDeveloper] = useState(false);
+  const [call, setCall] = useState<Call | null>(null);
+  const [recent, setRecent] = useState<Call[]>([]);
+  const [notice, setNotice] = useState("Ready. Workspace actions use the live backend.");
+  const [busy, setBusy] = useState("");
 
-  async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const headers = new Headers(init?.headers);
-    if (apiToken.trim()) {
-      headers.set("Authorization", `Bearer ${apiToken.trim()}`);
-    }
-    const response = await fetch(`${apiBase}${path}`, { ...init, headers });
-    if (!response.ok) {
-      throw new Error(`${response.status} ${await response.text()}`);
-    }
-    return response.json() as Promise<T>;
-  }
-
-  async function searchContext() {
-    setStatus("Searching");
+  const api = useCallback(async (method: string, path: string, options: { body?: any; form?: FormData } = {}) => {
+    const start = performance.now();
+    const headers: Record<string, string> = {};
+    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    const requested = options.body ?? (options.form ? Object.fromEntries(options.form.entries()) : undefined);
     try {
-      const filters = {
-        paper_ids: csv(paperIds),
-        modality: csv(modality),
-        section: csv(section),
-      };
-      const data = await requestJson<ContextPackResponse>("/evidence/context_pack", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query,
-          top_k: topK,
-          need_summary: false,
-          filters,
-          reference_mode: "paper",
-        }),
-      });
-      setItems(data.context_pack);
-      setStatus(`Loaded ${data.context_pack.length} evidence items`);
+      const response = await fetch(`${base.replace(/\/$/, "")}${path}`, { method, headers, body: options.form ?? (options.body === undefined ? undefined : JSON.stringify(options.body)) });
+      const text = await response.text(); let result: any = text;
+      try { result = text ? JSON.parse(text) : null; } catch { /* non-json body */ }
+      const record: Call = { method, path, body: requested, response: result, status: response.status, latency: Math.round(performance.now() - start), requestId: response.headers.get("X-Request-ID"), at: new Date().toLocaleTimeString() };
+      if (!response.ok) record.error = errorOf(result, response.status);
+      setCall(record); setRecent((items) => [record, ...items].slice(0, 12));
+      if (!response.ok) throw new Error(record.error);
+      return result;
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Search failed");
+      const record: Call = { method, path, body: requested, latency: Math.round(performance.now() - start), error: message(error), at: new Date().toLocaleTimeString() };
+      setCall(record); setRecent((items) => [record, ...items].slice(0, 12));
+      throw error;
     }
-  }
+  }, [base, token]);
 
-  async function resolveCitation(id = evidenceId) {
-    if (!id.trim()) {
-      setStatus("Enter an evidence_id");
-      return;
-    }
-    setStatus("Resolving citation");
+  const refreshHealth = useCallback(async () => {
+    try { setHealth(await api("GET", "/api/v1/system/health")); setHealthError(""); }
+    catch (error) { setHealth(null); setHealthError(message(error)); }
+  }, [api]);
+  const loadPapers = useCallback(async (requested = page) => {
+    setLoading(true);
+    const filters: Record<string, any> = {};
+    const from = numberOrNull(yearFrom), to = numberOrNull(yearTo);
+    if (from !== null || to !== null) filters.year = { gte: from, lte: to };
+    if (ready) filters.ai_ready = ready === "true";
     try {
-      const safeId = encodeURIComponent(id.trim());
-      const [data, detail] = await Promise.all([
-        requestJson<Citation>(`/api/v1/agent/source/${safeId}`),
-        requestJson<EvidenceDetail>(`/evidence/${safeId}`),
+      const result = await api("POST", "/api/v1/papers/search", { body: { query: query.trim() || null, filters, sort: { field: "updated_at", order: "desc" }, page: requested, page_size: 20 } });
+      setPapers(result.items || []); setTotal(result.pagination?.total || 0); setPage(requested);
+    } catch (error) { setNotice(`Library load failed: ${message(error)}`); }
+    finally { setLoading(false); }
+  }, [api, page, query, ready, yearFrom, yearTo]);
+  const openPaper = useCallback(async (item: Paper, nextTab = "overview") => {
+    setPaper(item); setDrawerTab(nextTab);
+    try {
+      const [detail, body, assetResponse] = await Promise.all([
+        api("GET", `/api/v1/papers/${item.paper_id}`),
+        api("GET", `/api/v1/papers/${item.paper_id}/content?offset=0&limit=6000`),
+        api("GET", `/api/v1/papers/${item.paper_id}/assets?page=1&page_size=48`),
       ]);
-      setCitation(data);
-      setSelectedEvidence(detail);
-      setEvidenceId(data.evidence_id);
-      setStatus(data.highlight?.bbox_normalized ? "Citation resolved with highlight" : "Citation resolved");
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Citation resolve failed");
-    }
-  }
+      setPaper(detail); setContent(body); setAssets(assetResponse.items || []);
+    } catch (error) { setNotice(`Paper detail failed: ${message(error)}`); }
+  }, [api]);
 
-  return (
-    <main className="shell">
-      <header className="topbar">
-        <div>
-          <p className="eyebrow">Literature KB</p>
-          <h1>Citation Debugger</h1>
-        </div>
-        <span className="status">{status}</span>
-      </header>
-
-      <section className="controls">
-        <label>
-          API
-          <input value={apiBase} onChange={(event) => setApiBase(event.target.value)} />
-        </label>
-        <label>
-          Token
-          <input
-            type="password"
-            value={apiToken}
-            onChange={(event) => setApiToken(event.target.value)}
-          />
-        </label>
-        <label className="query">
-          Query
-          <input value={query} onChange={(event) => setQuery(event.target.value)} />
-        </label>
-        <label>
-          Top K
-          <input
-            type="number"
-            min="1"
-            max="50"
-            value={topK}
-            onChange={(event) => setTopK(Number(event.target.value))}
-          />
-        </label>
-        <button onClick={searchContext}>Search</button>
-      </section>
-
-      <section className="filters">
-        <input
-          placeholder="paper_ids, comma-separated"
-          value={paperIds}
-          onChange={(event) => setPaperIds(event.target.value)}
-        />
-        <input
-          placeholder="modality: text, table, figure"
-          value={modality}
-          onChange={(event) => setModality(event.target.value)}
-        />
-        <input
-          placeholder="section"
-          value={section}
-          onChange={(event) => setSection(event.target.value)}
-        />
-        <input
-          placeholder="evidence_id"
-          value={evidenceId}
-          onChange={(event) => setEvidenceId(event.target.value)}
-        />
-        <button onClick={() => resolveCitation()}>Resolve</button>
-      </section>
-
-      <section className="workspace">
-        <EvidenceList items={items} onPick={resolveCitation} />
-        <PdfPane apiBase={apiBase} apiToken={apiToken} citation={citation} />
-        <EvidenceInsight evidence={selectedEvidence} />
-      </section>
-    </main>
-  );
-}
-
-function EvidenceList({
-  items,
-  onPick,
-}: {
-  items: ContextItem[];
-  onPick: (id: string) => void;
-}) {
-  return (
-    <aside className="evidence-list">
-      <h2>Evidence</h2>
-      {items.length === 0 ? <p className="muted">No evidence loaded.</p> : null}
-      {items.map((item) => (
-        <button
-          className="evidence-row"
-          key={item.evidence_id}
-          onClick={() => onPick(item.evidence_id)}
-        >
-          <span>
-            {item.citation_key} {item.support_type}
-          </span>
-          <strong>{item.evidence_id}</strong>
-          <small>
-            p.{item.page ?? "-"} · {item.modality} · {item.score.toFixed(3)}
-          </small>
-          <p>{item.usable_summary || item.quote}</p>
-        </button>
-      ))}
-    </aside>
-  );
-}
-
-function EvidenceInsight({ evidence }: { evidence: EvidenceDetail | null }) {
-  if (!evidence) {
-    return (
-      <aside className="insight-pane">
-        <h2>Block Insight</h2>
-        <p className="muted">Select a figure evidence item to inspect its enhancement.</p>
-      </aside>
-    );
-  }
-
-  const active = preferredRepresentation(evidence);
-  const enrichment = active?.metadata || {};
-  const status = active?.status || "pending";
-  const isFigure = evidence.modality === "figure";
-
-  return (
-    <aside className="insight-pane">
-      <div className="pdf-meta">
-        <h2>{isFigure ? "Figure Insight" : "Block Insight"}</h2>
-        <span className={`badge ${status}`}>{status}</span>
-      </div>
-      <p className="muted">{evidence.evidence_id}</p>
-      {!isFigure ? (
-        <p>{active?.text || evidence.content}</p>
-      ) : (
-        <FigureInsight evidence={evidence} representation={active} enrichment={enrichment} />
-      )}
-    </aside>
-  );
-}
-
-function FigureInsight({
-  evidence,
-  representation,
-  enrichment,
-}: {
-  evidence: EvidenceDetail;
-  representation: EvidenceRepresentation | null;
-  enrichment: Record<string, unknown>;
-}) {
-  const summary =
-    textValue(enrichment.summary_zh) ||
-    representation?.text ||
-    evidence.content;
-  const observations = listValue(enrichment.key_observations);
-  const axisInfo = objectValue(enrichment.axis_info);
-  const error = representation?.error_message || "";
-
-  return (
-    <div className="insight-content">
-      {textValue(enrichment.figure_type) ? (
-        <p>
-          <strong>Type</strong>
-          <br />
-          {textValue(enrichment.figure_type)}
-        </p>
-      ) : null}
-      <p>
-        <strong>Summary</strong>
-        <br />
-        {summary}
-      </p>
-      {observations.length ? (
-        <div>
-          <strong>Observations</strong>
-          <ul>
-            {observations.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-      {Object.keys(axisInfo).length ? (
-        <p>
-          <strong>Axis</strong>
-          <br />
-          {JSON.stringify(axisInfo)}
-        </p>
-      ) : null}
-      {textValue(enrichment.related_claim) ? (
-        <p>
-          <strong>Related Claim</strong>
-          <br />
-          {textValue(enrichment.related_claim)}
-        </p>
-      ) : null}
-      {textValue(enrichment.limitations) ? (
-        <p>
-          <strong>Limitations</strong>
-          <br />
-          {textValue(enrichment.limitations)}
-        </p>
-      ) : null}
-      {error ? <p className="error">{error}</p> : null}
-    </div>
-  );
-}
-
-function preferredRepresentation(evidence: EvidenceDetail): EvidenceRepresentation | null {
-  return (
-    evidence.representations.find(
-      (item) => item.repr_type === "figure_vision" && item.status === "success",
-    ) ||
-    evidence.active_representation ||
-    evidence.representations.find((item) => item.status === "success") ||
-    null
-  );
-}
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function textValue(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function listValue(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : [];
-}
-
-function PdfPane({
-  apiBase,
-  apiToken,
-  citation,
-}: {
-  apiBase: string;
-  apiToken: string;
-  citation: Citation | null;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
-  const [error, setError] = useState("");
-
+  useEffect(() => { void refreshHealth(); }, [refreshHealth]);
+  useEffect(() => { void loadPapers(1); }, [base]); // load after API host changes
+  useEffect(() => { localStorage.setItem(K.base, JSON.stringify(base)); }, [base]);
+  useEffect(() => { localStorage.setItem(K.debug, JSON.stringify(debug)); }, [debug]);
+  useEffect(() => { localStorage.setItem(K.scope, JSON.stringify(scope)); }, [scope]);
+  useEffect(() => { localStorage.setItem(K.custom, JSON.stringify(custom)); }, [custom]);
+  useEffect(() => { localStorage.setItem(K.tab, JSON.stringify(tab)); }, [tab]);
+  useEffect(() => { localStorage.setItem(K.evidence, JSON.stringify(evidenceId)); }, [evidenceId]);
+  useEffect(() => { if (pipeline) localStorage.setItem(K.task, JSON.stringify(pipeline)); else localStorage.removeItem(K.task); }, [pipeline]);
   useEffect(() => {
-    let cancelled = false;
-    async function render() {
-      setError("");
-      setCanvasSize({ width: 0, height: 0 });
-      const canvas = canvasRef.current;
-      if (!canvas || !citation?.pdf_url) {
-        return;
-      }
+    if (!pipeline?.taskId) return;
+    let stopped = false;
+    const poll = async () => {
       try {
-        const document = await pdfjsLib.getDocument({
-          url: `${apiBase}${citation.pdf_url}`,
-          httpHeaders: apiToken.trim()
-            ? { Authorization: `Bearer ${apiToken.trim()}` }
-            : undefined,
-        }).promise;
-        const pageIndex = citation.highlight?.page_index;
-        const pageNumber = pageIndex !== null && pageIndex !== undefined ? pageIndex + 1 : 1;
-        const page = await document.getPage(pageNumber);
-        const viewport = page.getViewport({ scale: 1.35 });
-        const context = canvas.getContext("2d");
-        if (!context) {
-          return;
-        }
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        await page.render({ canvas, canvasContext: context, viewport }).promise;
-        if (!cancelled) {
-          setCanvasSize({ width: viewport.width, height: viewport.height });
-        }
-      } catch (renderError) {
-        if (!cancelled) {
-          setError(renderError instanceof Error ? renderError.message : "PDF render failed");
-        }
-      }
-    }
-    render();
-    return () => {
-      cancelled = true;
+        let latest = await api("GET", `/api/v1/tasks/${pipeline.taskId}`);
+        if (["running", "parsing"].includes(latest.status)) latest = await api("POST", `/api/v1/tasks/${pipeline.taskId}/refresh`, { body: {} });
+        if (stopped) return;
+        setTask(latest);
+        if (["succeeded", "completed"].includes(latest.status)) void loadPapers(1);
+      } catch (error) { if (!stopped) setNotice(`Pipeline monitoring failed: ${message(error)}`); }
     };
-  }, [apiBase, apiToken, citation]);
+    void poll(); const id = window.setInterval(() => void poll(), 7000);
+    return () => { stopped = true; window.clearInterval(id); };
+  }, [api, loadPapers, pipeline]);
 
-  const highlightBox = citation?.highlight?.bbox_normalized;
-  const highlight =
-    highlightBox && canvasSize.width
-      ? {
-          left: `${highlightBox[0] * canvasSize.width}px`,
-          top: `${highlightBox[1] * canvasSize.height}px`,
-          width: `${(highlightBox[2] - highlightBox[0]) * canvasSize.width}px`,
-          height: `${(highlightBox[3] - highlightBox[1]) * canvasSize.height}px`,
-        }
-      : null;
+  const toggleCustom = (paperId: string) => setCustom((ids) => ids.includes(paperId) ? ids.filter((id) => id !== paperId) : [...ids, paperId]);
+  const scopeIds = useMemo(() => scope === "selected" ? (paper ? [paper.paper_id] : []) : scope === "custom" ? custom : [], [custom, paper, scope]);
+  const upload = async (file: File, title: string) => {
+    setBusy("upload");
+    try {
+      const form = new FormData(); form.set("file", file); if (title.trim()) form.set("title", title.trim());
+      const ingested = await api("POST", "/api/v1/papers", { form });
+      const parsed = await api("POST", `/api/v1/papers/${ingested.paper_id}/operations/parse`, { body: {} });
+      setPipeline({ taskId: parsed.task_id, paperId: ingested.paper_id, operation: "parse" }); setTask(parsed); setShowUpload(false);
+      setNotice(`Uploaded ${file.name}; Parse is running.`); void loadPapers(1);
+      const detail = await api("GET", `/api/v1/papers/${ingested.paper_id}`); void openPaper(detail, "pipeline");
+    } catch (error) { setNotice(`Upload failed: ${message(error)}`); }
+    finally { setBusy(""); }
+  };
+  const runOperation = async (operation: string) => {
+    if (!paper) return; setBusy(operation);
+    try { const next = await api("POST", `/api/v1/papers/${paper.paper_id}/operations/${operation}`, { body: {} }); setPipeline({ taskId: next.task_id, paperId: paper.paper_id, operation }); setTask(next); setNotice(`${operation} was submitted.`); }
+    catch (error) { setNotice(`${operation} failed: ${message(error)}`); }
+    finally { setBusy(""); }
+  };
+  const searchEvidence = async () => {
+    if (!question.trim()) return setNotice("Enter an evidence question.");
+    if (scope !== "library" && !scopeIds.length) return setNotice("The selected scope has no papers. Select papers in Library first.");
+    setBusy("search");
+    try {
+      const filters = scopeIds.length ? { paper_ids: scopeIds } : {};
+      const result = await api("POST", "/api/v1/evidence/search", { body: { query: question.trim(), filters, top_k: 20, page: 1, page_size: 20 } });
+      setHits(result.items || result.evidence || []); setSearchMeta(result); setTab("search"); setNotice(`${(result.items || result.evidence || []).length} live evidence hits returned.`);
+    } catch (error) { setNotice(`Evidence search failed: ${message(error)}`); }
+    finally { setBusy(""); }
+  };
+  const runContext = async (id = evidenceId) => { const target = id.trim(); if (!target) return setNotice("Enter an evidence_id or choose Context from a search hit."); setEvidenceId(target); setBusy("context"); try { setContext(await api("GET", `/api/v1/evidence/${target}/content?before=1200&after=2400`)); setTab("context"); } catch (error) { setNotice(`Context failed: ${message(error)}`); } finally { setBusy(""); } };
+  const runSource = async (id = evidenceId) => { const target = id.trim(); if (!target) return setNotice("Enter an evidence_id or choose PDF source from a search hit."); setEvidenceId(target); setBusy("source"); try { setSource(await api("GET", `/api/v1/evidence/${target}/source`)); setTab("source"); } catch (error) { setNotice(`Source failed: ${message(error)}`); } finally { setBusy(""); } };
+  const openContext = async (hit: Hit) => runContext(hit.evidence_id);
+  const openSource = async (hit: Hit) => runSource(hit.evidence_id);
+  const openResource = async (id: string) => { setBusy("resource"); try { setResource(await api("GET", `/api/v1/assets/${id}`)); setTab("resource"); } catch (error) { setNotice(`Resource failed: ${message(error)}`); } finally { setBusy(""); } };
+  const buildPack = async () => { setBusy("pack"); try { setPack(await api("POST", "/api/v1/evidence/packs", { body: { question, top_k: 8 } })); setTab("pack"); } catch (error) { setNotice(`Evidence Pack failed: ${message(error)}`); } finally { setBusy(""); } };
+  const groundClaim = async () => { setBusy("grounding"); try { setGrounding(await api("POST", "/api/v1/citations/ground", { body: { claims: [{ claim_id: "claim_1", text: claim }], top_k: 5 } })); setTab("grounding"); } catch (error) { setNotice(`Citation grounding failed: ${message(error)}`); } finally { setBusy(""); } };
 
-  return (
-    <section className="pdf-pane">
-      <div className="pdf-meta">
-        <h2>PDF Source</h2>
-        <p>
-          {citation
-            ? `${citation.evidence_id} · page ${citation.highlight?.page ?? citation.page ?? "-"}`
-            : "No citation"}
-        </p>
-      </div>
-      {citation ? <blockquote>{citation.quote}</blockquote> : null}
-      {citation?.asset_refs.length ? (
-        <div className="asset-actions">
-          {citation.asset_refs.map((asset) => (
-            <button
-              key={asset.asset_id}
-              onClick={() => downloadAsset(apiBase, apiToken, asset)}
-            >
-              {asset.asset_type}/{asset.variant || "asset"}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {error ? <p className="error">{error}</p> : null}
-      <div className="canvas-wrap">
-        <canvas ref={canvasRef} />
-        {highlight ? <div className="highlight" style={highlight} /> : null}
-      </div>
-    </section>
-  );
+  const props: any = { base, setBase, token, setToken, debug, setDebug, health, healthError, refreshHealth, papers, total, page, query, setQuery, yearFrom, setYearFrom, yearTo, setYearTo, ready, setReady, loading, loadPapers, paper, setPaper, content, assets, drawerTab, setDrawerTab, openPaper, custom, toggleCustom, showUpload, setShowUpload, upload, pipeline, setPipeline, task, runOperation, scope, setScope, scopeIds, tab, setTab, question, setQuestion, searchEvidence, hits, searchMeta, context, source, resource, pack, claim, setClaim, grounding, evidenceId, setEvidenceId, runContext, runSource, openContext, openSource, openResource, buildPack, groundClaim, busy, call, recent, notice, showInspector, setShowInspector, showDeveloper, setShowDeveloper, api };
+  return <div className="app-shell"><Sidebar view={view} setView={setView} developer={() => setShowDeveloper(true)} /><main className="workspace"><Topbar {...props} /><div className="noticebar">{notice}</div>{view === "dashboard" && <Dashboard {...props} />}{view === "library" && <Library {...props} />}{view === "studio" && <Studio {...props} />}{view === "reference" && <Reference {...props} />}</main>{showInspector && <Inspector call={call} recent={recent} debug={debug} close={() => setShowInspector(false)} />}{paper && <PaperDrawer {...props} close={() => setPaper(null)} />}{showUpload && <UploadModal close={() => setShowUpload(false)} submit={upload} busy={busy === "upload"} />}{showDeveloper && <Developer {...props} close={() => setShowDeveloper(false)} />}</div>;
 }
 
-async function downloadAsset(apiBase: string, apiToken: string, asset: AssetRef) {
-  const headers = new Headers();
-  if (apiToken.trim()) {
-    headers.set("Authorization", `Bearer ${apiToken.trim()}`);
-  }
-  const response = await fetch(
-    `${apiBase}/api/v1/agent/resources/${encodeURIComponent(asset.asset_id)}/download`,
-    { headers },
-  );
-  if (!response.ok) {
-    throw new Error(`${response.status} ${await response.text()}`);
-  }
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = asset.asset_id;
-  link.click();
-  URL.revokeObjectURL(url);
+function Sidebar({ view, setView, developer }: { view: View; setView: (view: View) => void; developer: () => void }) {
+  const links: Array<[View, string, string]> = [["dashboard", "◈", "Dashboard"], ["library", "▤", "Paper Library"], ["studio", "⌁", "Agent Studio"]];
+  return <aside className="sidebar"><div className="brand"><span>L</span><div><strong>Literature KB</strong><small>Research console</small></div></div><nav>{links.map(([id, icon, text]) => <button key={id} className={view === id ? "nav active" : "nav"} onClick={() => setView(id)}><i>{icon}</i><b>{text}</b></button>)}</nav><div className="sidebar-bottom"><button className={view === "reference" ? "nav active" : "nav"} onClick={() => setView("reference")}><i>?</i><b>API Reference</b></button><button className="developer-link" onClick={developer}>Developer drawer ↗</button></div></aside>;
 }
+function Topbar(p: any) { const healthy = p.health?.status === "healthy"; return <header className="topbar"><div><p className="eyebrow">LIVE WORKSPACE</p><h1>Research literature operations</h1></div><div className="top-controls"><label><span>API</span><input value={p.base} onChange={(event) => p.setBase(event.target.value)} /></label><label className="token"><span>Token</span><input type="password" placeholder="Optional token" value={p.token} onChange={(event) => p.setToken(event.target.value)} /></label><label><span>Debug</span><select value={p.debug} onChange={(event) => p.setDebug(event.target.value)}><option value="off">Off</option><option value="basic">Basic</option><option value="verbose">Verbose</option></select></label><button className={healthy ? "health healthy" : "health bad"} onClick={p.refreshHealth}><i />{healthy ? "Backend healthy" : p.health ? p.health.status : "Backend unavailable"}</button><button className="icon" onClick={() => p.setShowInspector(!p.showInspector)}>◫</button></div></header>; }
+function Dashboard(p: any) { const progress = p.task?.progress == null ? "—" : `${Math.round(p.task.progress * 100)}%`; const searchable = p.papers.filter((item: Paper) => item.capabilities?.can_search_evidence).length; const ready = p.papers.filter((item: Paper) => item.capabilities?.ai_ready).length; return <section className="page"><Heading eyebrow="OPERATIONS OVERVIEW" title="Library readiness and service health" text="Live data from the current backend. No mock papers or mock evidence are rendered." action={<button className="primary" onClick={() => p.setShowUpload(true)}>Upload PDF</button>} /><div className="metrics"><Metric title="Papers in catalog" value={String(p.total)} note="Live catalog search" /><Metric title="Searchable" value={String(searchable)} note="Evidence endpoint ready" /><Metric title="AI ready" value={String(ready)} note="Embedding indexed" /><Metric title="Active pipeline" value={progress} note={p.task ? `${p.task.operation || "task"} · ${p.task.status}` : "No tracked task"} /></div><div className="dashboard-grid"><section className="surface"><SectionTitle eyebrow="DEPENDENCIES" title="Health monitor" action={<button className="text" onClick={p.refreshHealth}>Refresh</button>} />{p.healthError && <p className="error">{p.healthError}</p>}<div className="health-list">{(p.health?.components || []).map((item: any) => <div className="health-row" key={item.name}><i className={`dot ${item.status}`} /><b>{item.name}</b><span>{String(item.detail || item.status)}</span><small>{item.latency_ms ?? 0} ms</small></div>)}{!p.health?.components?.length && <Empty text="Health response is not available." />}</div></section><section className="surface"><SectionTitle eyebrow="PIPELINE" title="Latest local task" action={p.pipeline && <button className="text" onClick={() => p.setPipeline(null)}>Dismiss</button>} /><Pipeline task={p.task} paper={p.paper} /></section><section className="surface capability"><SectionTitle eyebrow="AGENT CHAIN" title="Live capability flow" /><div className="chain">{["Paper search", "Evidence search", "Context", "Evidence pack", "Citation grounding", "PDF / asset"].map((text, index) => <div key={text}><span>{String(index + 1).padStart(2, "0")}</span><b>{text}</b><small>{index > 2 && index < 5 ? "Whole library contract" : "Live endpoint"}</small></div>)}</div></section><section className="surface recent"><SectionTitle eyebrow="RECENT REQUESTS" title="API activity" />{p.recent.length ? p.recent.slice(0, 7).map((item: Call, index: number) => <div className="request" key={`${item.at}-${index}`}><Status text={String(item.status || "ERR")} tone={item.error ? "danger" : "success"} /><b>{item.method}</b><code>{item.path}</code><small>{item.latency} ms · {item.at}</small></div>) : <Empty text="Calls will appear here as you work." />}</section></div></section>; }
+function Library(p: any) { return <section className="page"><Heading eyebrow="CATALOG AND INGESTION" title="Paper Library" text="Search metadata, inspect parsed resources and upload a new PDF into the same catalog." action={<button className="primary" onClick={() => p.setShowUpload(true)}>+ Upload PDF</button>} /><div className="library-tools"><div className="search"><span>⌕</span><input value={p.query} onChange={(event) => p.setQuery(event.target.value)} onKeyDown={(event) => event.key === "Enter" && p.loadPapers(1)} placeholder="Search title, abstract, venue or DOI" /><button onClick={() => p.loadPapers(1)}>Search</button></div><div className="filters"><input value={p.yearFrom} onChange={(event) => p.setYearFrom(event.target.value)} placeholder="Year from" /><input value={p.yearTo} onChange={(event) => p.setYearTo(event.target.value)} placeholder="Year to" /><select value={p.ready} onChange={(event) => p.setReady(event.target.value)}><option value="">All readiness</option><option value="true">AI ready</option><option value="false">Not AI ready</option></select><button className="secondary" onClick={() => { p.setQuery(""); p.setYearFrom(""); p.setYearTo(""); p.setReady(""); window.setTimeout(() => p.loadPapers(1)); }}>Reset</button></div></div><div className="library-summary"><b>{p.total} papers</b><span>{p.custom.length} in custom Agent scope</span><small>Select a row checkbox to build a Studio scope.</small></div><section className="paper-list">{p.loading && <div className="loader" />}{p.papers.map((item: Paper) => <article className="paper-row" key={item.paper_id}><label className="check"><input type="checkbox" checked={p.custom.includes(item.paper_id)} onChange={() => p.toggleCustom(item.paper_id)} /><span /></label><button className="paper-main" onClick={() => p.openPaper(item)}><h3>{item.title || "Untitled paper"} {item.year && <em>{item.year}</em>}</h3><p>{[item.authors?.slice(0, 3).map((author: any) => author.name).filter(Boolean).join(", "), item.venue, item.doi].filter(Boolean).join(" · ") || item.paper_id}</p><small>{item.abstract ? clip(item.abstract, 210) : "Metadata extraction has not completed yet."}</small></button><div className="paper-state"><Status text={item.processing_status?.parse || "not started"} /><Status text={item.capabilities?.ai_ready ? "AI ready" : item.capabilities?.can_search_evidence ? "Evidence ready" : "not indexed"} tone={item.capabilities?.ai_ready ? "success" : undefined} /><small>{resourceCount(item.asset_counts)} resources</small></div><button className="row-action" onClick={() => p.openPaper(item, "assets")}>Inspect →</button></article>)}{!p.loading && !p.papers.length && <Empty text="No papers match the current query." />}</section><div className="pagination"><button disabled={p.page <= 1} onClick={() => p.loadPapers(p.page - 1)}>Previous</button><span>Page {p.page} · {p.total} papers</span><button disabled={p.papers.length < 20} onClick={() => p.loadPapers(p.page + 1)}>Next</button></div></section>; }
+function Studio(p: any) {
+  const tabs: Array<[Tab, string]> = [["search", "Search"], ["context", "Context"], ["source", "PDF Source"], ["resource", "Resource"], ["pack", "Evidence Pack"], ["grounding", "Citation Grounding"]];
+  const scopeText = p.scope === "library" ? "Search sends no paper filter." : p.scope === "selected" ? (p.paper ? `Filtering to ${p.paper.title || p.paper.paper_id}.` : "Select a paper in Library first.") : p.scopeIds.length ? `Filtering to ${p.scopeIds.length} selected paper(s).` : "Choose papers with Library checkboxes.";
+  return <section className="page"><Heading eyebrow="AGENT INTERFACE" title="Agent Studio" text="Run live evidence retrieval and citation endpoints, then follow each result back to context, source PDF and resources." /><section className="studio-controls"><div><label className="control-label">Search scope</label><div className="segment">{(["library", "selected", "custom"] as Scope[]).map((item) => <button key={item} className={p.scope === item ? "active" : ""} onClick={() => p.setScope(item)}>{item === "library" ? "Whole library" : item === "selected" ? "Selected paper" : `Custom papers (${p.custom.length})`}</button>)}</div><small>{scopeText}</small></div><div className="question"><label>Evidence question<input value={p.question} onChange={(event) => p.setQuestion(event.target.value)} onKeyDown={(event) => event.key === "Enter" && p.searchEvidence()} /></label><button className="primary" disabled={p.busy === "search"} onClick={p.searchEvidence}>{p.busy === "search" ? "Searching…" : "Search evidence"}</button></div></section><div className="tabs">{tabs.map(([id, label]) => <button key={id} className={p.tab === id ? "active" : ""} onClick={() => p.setTab(id)}>{label}</button>)}</div><div className="studio-stage">{p.tab === "search" && <SearchResults {...p} />}{p.tab === "context" && <ContextPanel context={p.context} evidenceId={p.evidenceId} setEvidenceId={p.setEvidenceId} runContext={p.runContext} runSource={p.runSource} busy={p.busy} />}{p.tab === "source" && <SourcePanel base={p.base} token={p.token} source={p.source} evidenceId={p.evidenceId} setEvidenceId={p.setEvidenceId} runSource={p.runSource} busy={p.busy} />}{p.tab === "resource" && <ResourcePanel base={p.base} token={p.token} resource={p.resource} />}{p.tab === "pack" && <PackPanel {...p} />}{p.tab === "grounding" && <GroundingPanel {...p} />}</div></section>;
+}
+function SearchResults(p: any) { return <div className="result-layout"><section className="surface results"><SectionTitle eyebrow="RETRIEVAL RESULTS" title={p.hits.length ? `${p.hits.length} evidence hits` : "Search the evidence index"} action={p.searchMeta && <small className="muted">Live backend response</small>} />{p.hits.map((hit: Hit) => <article className="hit" key={hit.evidence_id}><div className="hit-top"><div><h4>{hit.paper?.title || hit.paper?.paper_id || "Unknown paper"}</h4><p>{[hit.location?.section_title, hit.location?.section_type, hit.location?.page && `p. ${hit.location.page}`].filter(Boolean).join(" · ")}</p></div>{typeof hit.score === "number" && <b className="score">{hit.score.toFixed(3)}</b>}</div><blockquote>{hit.content?.snippet || hit.content?.quote || "No snippet was returned."}</blockquote><div className="hit-actions"><button onClick={() => p.openContext(hit)}>Context</button><button onClick={() => p.openSource(hit)}>PDF source</button>{hit.assets?.[0] && <button onClick={() => p.openResource(hit.assets?.[0]?.asset_id)}>Resource</button>}<code>{hit.evidence_id}</code></div>{p.debug !== "off" && <details><summary>Retrieval details</summary><pre>{pretty({ score: hit.score ?? "Not returned by backend", representation: hit.representation ?? "Not returned by backend", location: hit.location, assets: hit.assets, raw: p.debug === "verbose" ? hit : undefined })}</pre></details>}</article>)}{!p.hits.length && <div className="empty"><b>{p.searchMeta ? "No evidence matched this live request." : "Enter a question and run a live evidence search."}</b>{p.searchMeta && <span>Semantic embeddings are not built for this paper yet, so the backend currently falls back to strict keyword matching. Try <button className="text" onClick={() => { p.setQuestion("non-flammable electrolyte"); window.setTimeout(() => p.searchEvidence()); }}>non-flammable electrolyte</button>, or build the embedding index in Paper Library → Pipeline.</span>}</div>}</section><aside className="scope-note"><p className="eyebrow">SCOPE CONTRACT</p><h3>{p.scope === "library" ? "Whole library" : p.scope === "selected" ? "Selected paper" : "Custom papers"}</h3><p>Evidence Search maps this choice to <code>filters.paper_ids</code>.</p><hr /><p>Evidence Pack and Citation Grounding currently accept no scope parameter in this backend, so they search the whole indexed library.</p></aside></div>; }
+function EvidenceLookup({ evidenceId, setEvidenceId, runContext, runSource, busy }: any) { return <div className="direct-runner"><label>evidence_id<input value={evidenceId} onChange={(event) => setEvidenceId(event.target.value)} placeholder="paper_xxx_p1_b8" /></label><button className="secondary" disabled={busy === "context"} onClick={() => runContext()}>{busy === "context" ? "Loading…" : "Run Content"}</button><button className="secondary" disabled={busy === "source"} onClick={() => runSource()}>{busy === "source" ? "Loading…" : "Run Source"}</button></div>; }
+function ContextPanel(p: any) { const context = p.context; const current = context?.current || context; const windowText = context?.content?.text || context?.context_text || current?.content?.text || current?.quote || ""; const location = context?.location || current?.location; return <section className="surface detail-panel"><SectionTitle eyebrow="EVIDENCE CONTENT" title={context ? (context.paper?.title || current.paper?.title || current.evidence_id || "Current evidence") : "Run content by evidence_id"} /><EvidenceLookup {...p} />{!context ? <Empty text="Run Content with an evidence_id, or choose Context from a search hit." /> : <><p className="muted">This is the real v1 context window around the selected evidence{location?.page ? ` · page ${location.page}` : ""}.</p><article className="paper-content context-window">{windowText || "The backend did not return a content window."}</article><div className="context-columns"><article><h4>Evidence range</h4><p>{context.content?.evidence_char_start != null ? `${context.content.evidence_char_start}–${context.content.evidence_char_end}` : "Not returned by backend"}</p></article><article><h4>Window range</h4><p>{context.content?.window_char_start != null ? `${context.content.window_char_start}–${context.content.window_char_end}` : "Not returned by backend"}</p></article></div><details><summary>Raw context response</summary><pre>{pretty(context)}</pre></details></>}</section>; }
+function SourcePanel(p: any) { const { base, token, source } = p; const citation = source?.citation || source; return <section className="surface detail-panel"><SectionTitle eyebrow="PDF SOURCE" title={source ? (citation.paper?.title || source.paper?.title || citation.evidence_id || "Evidence source") : "Run source by evidence_id"} /><EvidenceLookup {...p} />{!source ? <Empty text="Run Source with an evidence_id, or choose PDF source from a search hit." /> : <><p className="muted">Original PDF for evidence {citation.evidence_id}{citation.location?.page ? ` · page ${citation.location.page}` : ""}.</p>{citation.quote && <blockquote className="focus">{clip(citation.quote, 460)}</blockquote>}<PdfCanvas base={base} token={token} source={source} /><details><summary>Source metadata</summary><pre>{pretty(source)}</pre></details></>}</section>; }
+function ResourcePanel({ base, token, resource }: { base: string; token: string; resource: any }) { if (!resource) return <Empty text="Choose Resource from an evidence hit or Paper Library asset." />; const asset = resource.asset || resource; const url = `${base.replace(/\/$/, "")}/api/v1/assets/${asset.asset_id}/download`; return <section className="surface detail-panel"><SectionTitle eyebrow="RESOURCE ASSET" title={`${asset.asset_type || "asset"} · ${asset.asset_id}`} action={<a className="secondary" href={url} target="_blank" rel="noreferrer">Download / open</a>} />{asset.mime_type?.startsWith("image/") ? <ImagePreview url={url} token={token} alt={asset.asset_id} /> : asset.content_text ? <pre className="asset-text">{asset.content_text}</pre> : <p className="muted">Use Download / open to retrieve this resource from the live backend.</p>}<details><summary>Raw resource response</summary><pre>{pretty(resource)}</pre></details></section>; }
+function PackPanel(p: any) { return <section className="surface detail-panel"><SectionTitle eyebrow="EVIDENCE PACK" title="Build a reusable evidence pack" action={<button className="primary" disabled={p.busy === "pack"} onClick={p.buildPack}>{p.busy === "pack" ? "Building…" : "Build pack"}</button>} /><p className="muted">This current endpoint searches the whole indexed library.</p>{p.pack ? <div className="pack-list">{p.pack.items?.map((item: any) => <article key={item.evidence_id}><div><Status text={item.support_type} /><b>{typeof item.confidence === "number" ? item.confidence.toFixed(3) : "—"}</b></div><p>{item.citation?.quote || "No quote"}</p><small>{item.citation?.paper?.title || item.evidence_id}</small></article>)}</div> : <Empty text="Build a pack from the current evidence question." />}</section>; }
+function GroundingPanel(p: any) { return <section className="surface detail-panel"><SectionTitle eyebrow="CITATION GROUNDING" title="Test a claim against indexed evidence" action={<button className="primary" disabled={p.busy === "grounding"} onClick={p.groundClaim}>{p.busy === "grounding" ? "Grounding…" : "Ground claim"}</button>} /><p className="muted">The current endpoint evaluates claims against the whole indexed library.</p><textarea rows={5} value={p.claim} onChange={(event) => p.setClaim(event.target.value)} />{p.grounding ? <div className="ground-list">{p.grounding.items?.map((item: any) => <article key={item.claim_id}><div><Status text={item.status} tone={item.status === "supported" ? "success" : "warning"} /><b>{typeof item.confidence === "number" ? item.confidence.toFixed(3) : "0.000"}</b></div><p>{item.citations?.[0]?.quote || "No supporting citation returned."}</p><small>{item.citations?.[0]?.paper?.title || item.claim_id}</small></article>)}</div> : <Empty text="Ground the draft claim with the live citation endpoint." />}</section>; }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+function PaperDrawer(p: any) { const paper = p.paper as Paper; return <div className="drawer-layer"><aside className="paper-drawer"><header><div><p className="eyebrow">PAPER DETAIL</p><h2>{paper.title || paper.paper_id}</h2><p>{[paper.venue, paper.year, paper.doi].filter(Boolean).join(" · ")}</p></div><button className="icon" onClick={p.close}>×</button></header><div className="drawer-tabs">{["overview", "content", "assets", "pipeline"].map((item) => <button key={item} className={p.drawerTab === item ? "active" : ""} onClick={() => p.setDrawerTab(item)}>{item}</button>)}</div>{p.drawerTab === "overview" && <div className="drawer-body"><p>{paper.abstract || "Metadata extraction has not completed."}</p><dl><div><dt>Paper ID</dt><dd>{paper.paper_id}</dd></div><div><dt>DOI</dt><dd>{paper.doi || "—"}</dd></div><div><dt>Authors</dt><dd>{paper.authors?.map((author: any) => author.name).filter(Boolean).join(", ") || "—"}</dd></div></dl><div className="status-grid">{Object.entries(paper.processing_status || {}).map(([key, value]) => <div key={key}><small>{key}</small><Status text={String(value)} /></div>)}</div></div>}{p.drawerTab === "content" && <div className="drawer-body"><p className="muted">First 6,000 characters from the real content endpoint.</p><article className="paper-content">{p.content?.content?.text || p.content?.text || "Content is not ready."}</article></div>}{p.drawerTab === "assets" && <div className="drawer-body"><div className="asset-grid">{p.assets.map((asset: any) => <button key={asset.asset_id} onClick={() => p.openResource(asset.asset_id)}><span>{asset.asset_type}</span><b>{asset.location?.page ? `Page ${asset.location.page}` : asset.mime_type || "resource"}</b><small>{asset.asset_id}</small></button>)}</div>{!p.assets.length && <Empty text="No assets were returned." />}</div>}{p.drawerTab === "pipeline" && <div className="drawer-body"><Pipeline task={p.task} paper={paper} /><div className="operations">{[["parse", "Parse PDF", true], ["build_evidence", "Build evidence", paper.capabilities?.has_fulltext], ["embed", "Build embedding index", paper.capabilities?.can_search_evidence], ["structure", "Enrich bibliography", paper.capabilities?.has_fulltext], ["multimodal", "Extract multimodal assets", paper.capabilities?.has_fulltext]].map(([id, label, enabled]: any) => <button key={id} className="secondary" disabled={!enabled || p.busy === id} onClick={() => p.runOperation(id)}>{p.busy === id ? "Submitting…" : label}</button>)}</div><p className="muted">Parse starts automatically after upload. Evidence and embedding are explicit operations.</p>{paper.processing_status?.embedding === "not_started" && <p className="inline-note">Evidence units are ready, but semantic embeddings are not built yet. Run <b>Build embedding index</b> for natural-language retrieval; exact keyword searches can still return results.</p>}</div>}</aside></div>; }
+function UploadModal({ close, submit, busy }: { close: () => void; submit: (file: File, title: string) => void; busy: boolean }) { const [file, setFile] = useState<File | null>(null); const [title, setTitle] = useState(""); const [error, setError] = useState(""); const send = () => { if (!file) return setError("Choose a PDF first."); if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) return setError("Only PDF files are accepted."); submit(file, title); }; return <div className="modal-layer"><section className="upload-modal"><header><div><p className="eyebrow">INGEST INTO LIBRARY</p><h2>Upload a paper</h2><p>One click uploads one file, then starts the real Parse pipeline.</p></div><button className="icon" onClick={close}>×</button></header><label className="file-drop"><input type="file" accept="application/pdf,.pdf" onChange={(event) => { setFile(event.target.files?.[0] || null); setError(""); }} /><b>{file ? file.name : "Choose a PDF file"}</b><small>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB` : "PDF only"}</small></label><label className="field">Optional title<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Use if metadata is not yet known" /></label>{error && <p className="error">{error}</p>}<footer><button className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={busy} onClick={send}>{busy ? "Uploading…" : "Upload and parse"}</button></footer></section></div>; }
+function Inspector({ call, recent, debug, close }: { call: Call | null; recent: Call[]; debug: Debug; close: () => void }) { return <aside className="inspector"><header><div><p className="eyebrow">DEVELOPER</p><h2>API Inspector</h2></div><button className="icon" onClick={close}>×</button></header><p>Every visible result uses the live backend. {debug === "off" ? "Core fields only." : "Request and response details are available."}</p>{call ? <><div className="inspector-call"><Status text={String(call.status || "ERR")} tone={call.error ? "danger" : "success"} /><b>{call.method}</b><code>{call.path}</code><small>{call.latency} ms {call.requestId ? `· ${call.requestId}` : ""}</small></div>{call.error && <p className="error">{call.error}</p>}{debug !== "off" && <details open><summary>Request</summary><pre>{pretty(call.body ?? "No body")}</pre></details>}<details open={debug === "verbose"}><summary>Response</summary><pre>{pretty(call.response ?? "No response")}</pre></details></> : <Empty text="Run an operation to inspect its real request and response." />}{recent.length > 1 && <div className="history"><p className="eyebrow">RECENT</p>{recent.slice(1, 7).map((item, index) => <div key={`${item.at}-${index}`}><span>{item.status || "ERR"}</span><code>{item.method} {item.path}</code></div>)}</div>}</aside>; }
+function Developer(p: any) { const [schema, setSchema] = useState<any>(null); const [method, setMethod] = useState("POST"); const [path, setPath] = useState("/api/v1/papers/search"); const [body, setBody] = useState('{\n  "query": "electrolyte",\n  "filters": {},\n  "page": 1,\n  "page_size": 20\n}'); const [result, setResult] = useState<any>(null); const run = async () => { try { setResult(await p.api(method, path, { body: body.trim() ? JSON.parse(body) : undefined })); } catch (error) { setResult({ error: message(error) }); } }; return <div className="drawer-layer"><aside className="developer-drawer"><header><div><p className="eyebrow">RAW API ACCESS</p><h2>Developer Drawer</h2><p>{p.base}</p></div><button className="icon" onClick={p.close}>×</button></header><p className="notice">This sends a real backend request. Multipart uploads stay in Paper Library.</p><div className="developer-form"><select value={method} onChange={(event) => setMethod(event.target.value)}><option>GET</option><option>POST</option></select><input value={path} onChange={(event) => setPath(event.target.value)} /><textarea rows={11} value={body} onChange={(event) => setBody(event.target.value)} /><div><button className="secondary" onClick={async () => setSchema(await p.api("GET", "/openapi.json"))}>Load OpenAPI</button><button className="primary" onClick={run}>Run live request</button></div></div>{schema && <details><summary>OpenAPI paths ({Object.keys(schema.paths || {}).length})</summary><pre>{pretty(Object.keys(schema.paths || {}))}</pre></details>}{result && <details open><summary>Response</summary><pre>{pretty(result)}</pre></details>}</aside></div>; }
+function PdfCanvas({ base, token, source }: { base: string; token: string; source: any }) { const canvas = useRef<HTMLCanvasElement | null>(null); const renderTask = useRef<any>(null); const serial = useRef(0); const [error, setError] = useState(""); const [bboxNotice, setBboxNotice] = useState(""); useEffect(() => { let alive = true; const sequence = ++serial.current; renderTask.current?.cancel(); setError(""); setBboxNotice(""); const render = async () => { try { const assetId = source.pdf_asset_id || source.pdf?.asset_id || source.citation?.assets?.find((asset: any) => asset.asset_type === "pdf")?.asset_id; const url = source.pdf_url || (assetId ? `${base.replace(/\/$/, "")}/api/v1/assets/${assetId}/download` : null); if (!url || !canvas.current) throw new Error("Source response did not include a PDF asset."); const pdf = await pdfjsLib.getDocument({ url, httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined }).promise; const page = await pdf.getPage(source.citation?.location?.page || source.location?.page || source.page || 1); const viewport = page.getViewport({ scale: 1.25 }); const element = canvas.current; const context = element.getContext("2d"); if (!context || !alive || sequence !== serial.current) return; element.width = Math.floor(viewport.width); element.height = Math.floor(viewport.height); context.clearRect(0, 0, element.width, element.height); renderTask.current = page.render({ canvas: element, canvasContext: context, viewport } as any); await renderTask.current.promise; if (!alive || sequence !== serial.current) return; const bbox = source.citation?.location?.bbox || source.location?.bbox || source.bbox; if (Array.isArray(bbox) && bbox.length === 4 && bbox.every((value: unknown) => typeof value === "number")) { const raw = bbox as number[]; const max = Math.max(...raw); let [x0, y0, x1, y1] = raw; if (raw.every((value) => value >= 0 && value <= 1)) { /* already normalized */ } else if (raw.every((value) => value >= 0 && value <= 1000)) { [x0, y0, x1, y1] = raw.map((value) => value / 1000) as [number, number, number, number]; setBboxNotice("BBox returned by backend is marked normalized but uses 0–1000 extraction coordinates; the viewer scales it to the PDF page."); } else { const unscaled = page.getViewport({ scale: 1 }); [x0, y0, x1, y1] = [raw[0] / unscaled.width, raw[1] / unscaled.height, raw[2] / unscaled.width, raw[3] / unscaled.height]; setBboxNotice("BBox returned by backend is page-unit coordinates; the viewer scales it to the rendered PDF page."); } [x0, y0, x1, y1] = [x0, y0, x1, y1].map((value) => Math.min(1, Math.max(0, value))) as [number, number, number, number]; if (x1 > x0 && y1 > y0) { context.save(); context.fillStyle = "rgba(217,113,48,.22)"; context.strokeStyle = "#bd5920"; context.lineWidth = 2; context.fillRect(x0 * viewport.width, y0 * viewport.height, (x1 - x0) * viewport.width, (y1 - y0) * viewport.height); context.strokeRect(x0 * viewport.width, y0 * viewport.height, (x1 - x0) * viewport.width, (y1 - y0) * viewport.height); context.restore(); } else setBboxNotice(`Invalid bbox returned by backend: ${raw.join(", ")}.`); } } catch (reason: any) { if (alive && reason?.name !== "RenderingCancelledException") setError(reason?.message || "PDF rendering failed."); } }; void render(); return () => { alive = false; renderTask.current?.cancel(); }; }, [base, source, token]); return <div className="pdf-frame">{error && <p className="error">PDF unavailable from backend: {error}</p>}{bboxNotice && <p className="muted">{bboxNotice}</p>}<canvas ref={canvas} /></div>; }
+function ImagePreview({ url, token, alt }: { url: string; token: string; alt: string }) { const [src, setSrc] = useState(""); const [error, setError] = useState(""); useEffect(() => { let current = ""; setSrc(""); setError(""); void fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : undefined }).then(async (response) => { if (!response.ok) { const payload = await response.json().catch(() => null); throw new Error(errorOf(payload, response.status)); } return response.blob(); }).then((blob) => { current = URL.createObjectURL(blob); setSrc(current); }).catch((reason) => setError(message(reason))); return () => { if (current) URL.revokeObjectURL(current); }; }, [token, url]); if (error) return <p className="error">Asset preview unavailable from backend: {error}</p>; return src ? <img className="asset-image" src={src} alt={alt} onError={() => setError("The downloaded response is not a valid image.")} /> : <p className="muted">Loading asset preview…</p>; }
+function Reference(p: any) { const endpoints = [["POST", "/api/v1/papers/search", "Search catalog metadata.", { query: "electrolyte", filters: {}, page: 1, page_size: 20 }], ["POST", "/api/v1/evidence/search", "Search evidence. Scope uses filters.paper_ids.", { query: "Which electrolyte is non-flammable?", filters: { paper_ids: ["paper_id"] }, page: 1, page_size: 10 }], ["GET", "/api/v1/evidence/{evidence_id}/content", "Expand a hit to surrounding context.", "?before=1200&after=2400"], ["GET", "/api/v1/evidence/{evidence_id}/source", "Return its PDF source and page location.", "No body"], ["GET", "/api/v1/assets/{asset_id}", "Inspect figure, formula or PDF resource.", "No body"], ["POST", "/api/v1/evidence/packs", "Build an evidence pack; current contract has no scope.", { question: "What makes the electrolyte stable?", top_k: 8 }], ["POST", "/api/v1/citations/ground", "Ground claims; current contract has no scope.", { claims: [{ claim_id: "claim_1", text: "A non-flammable electrolyte improves stability." }], top_k: 5 }]]; return <section className="page"><Heading eyebrow="AGENT CONTRACT" title="API Reference" text="Stable examples for an Agent using the same backend as this console." action={<button className="primary" onClick={() => p.setShowDeveloper(true)}>Open live playground</button>} /><div className="reference-flow"><span>Paper search</span><b>→</b><span>Evidence search</span><b>→</b><span>Context / source / asset</span><b>→</b><span>Pack or grounding</span></div><div className="api-list">{endpoints.map(([method, path, when, example]: any[]) => <article key={path}><div><Status text={method} tone={method === "GET" ? "info" : "warning"} /><code>{path}</code></div><p>{when}</p><pre>{pretty(example)}</pre></article>)}</div></section>; }
+function Heading({ eyebrow, title, text, action }: { eyebrow: string; title: string; text: string; action?: any }) { return <div className="heading"><div><p className="eyebrow">{eyebrow}</p><h2>{title}</h2><p>{text}</p></div>{action}</div>; }
+function SectionTitle({ eyebrow, title, action }: { eyebrow: string; title: string; action?: any }) { return <div className="section-title"><div><p className="eyebrow">{eyebrow}</p><h3>{title}</h3></div>{action}</div>; }
+function Metric({ title, value, note }: { title: string; value: string; note: string }) { return <article className="metric"><span>{title}</span><strong>{value}</strong><small>{note}</small></article>; }
+function Pipeline({ task, paper }: { task: Task | null; paper?: Paper | null }) { if (!task) return <Empty text="No pipeline task is being tracked in this browser." />; const pct = Math.round((task.progress || 0) * 100); return <div className="pipeline"><div><div><b>{task.operation || "pipeline"}</b><Status text={task.status} /></div><strong>{pct}%</strong></div><div className="progress"><span style={{ width: `${pct}%` }} /></div><p>{paper?.title || task.paper_id || "Paper"}</p>{task.error_message && <p className="error">{task.error_message}</p>}<small>{task.task_id}</small></div>; }
+function Status({ text, tone }: { text: string; tone?: string }) { const kind = tone || (/(healthy|ready|succeeded|completed|searchable|supported)/i.test(text) ? "success" : /(failed|error|unavailable)/i.test(text) ? "danger" : /(running|processing|pending|not.started|not indexed)/i.test(text) ? "warning" : "info"); return <span className={`status ${kind}`}>{text.replaceAll("_", " ")}</span>; }
+function Empty({ text }: { text: string }) { return <div className="empty">{text}</div>; }
+function read<T>(key: string, fallback: T): T { try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) as T : fallback; } catch { return fallback; } }
+function numberOrNull(value: string) { const result = Number(value); return value.trim() && Number.isFinite(result) ? result : null; }
+function resourceCount(counts: any) { return Object.entries(counts || {}).filter(([key]) => key !== "pdf").reduce((sum, [, value]) => sum + (Number(value) || 0), 0); }
+function clip(text: string, length: number) { return text.length > length ? `${text.slice(0, length).trim()}…` : text; }
+function pretty(value: unknown) { return JSON.stringify(value, null, 2); }
+function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
+function errorOf(value: any, status: number) { return value?.detail?.message || value?.message || value?.detail || `HTTP ${status}`; }
+createRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>);
+

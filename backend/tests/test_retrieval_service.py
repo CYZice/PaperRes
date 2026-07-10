@@ -8,12 +8,11 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.evidence import EvidenceFilters, EvidenceSearchRequest
 from app.services.embedding_index_service import VECTOR_DIMENSION
-from app.services.model_gateway import FakeModelGateway
+from app.services.model_gateway import FakeModelGateway, RerankResult
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
 
 def make_settings(**values) -> Settings:
-    values.setdefault("model_provider", "fake")
     return Settings(_env_file=None, **values)
 
 
@@ -38,6 +37,24 @@ class FakeSession:
 class BadDimensionGateway(FakeModelGateway):
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [[0.1, 0.2]]
+
+
+class ReverseRerankGateway(FakeModelGateway):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.documents = []
+
+    def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
+        self.documents = documents
+        return [
+            RerankResult(index=index, score=1.0 - rank * 0.1)
+            for rank, index in enumerate(range(top_k - 1, -1, -1))
+        ]
+
+
+class FailingRerankGateway(FakeModelGateway):
+    def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
+        raise RuntimeError("rerank unavailable")
 
 
 def make_evidence(
@@ -99,6 +116,9 @@ def test_search_returns_evidence_with_score() -> None:
 
     assert response.query == "alpha"
     assert response.embedding_model == "fake-embedding-1024"
+    assert response.retrieval_mode == "hybrid"
+    assert response.resolved_scope == "scientific"
+    assert response.resolved_intent == "general"
     assert [item.evidence_id for item in response.evidence] == ["e1", "e2"]
     assert response.evidence[0].score == 1.0
     assert response.evidence[1].score == 0.5
@@ -111,6 +131,8 @@ def test_search_returns_evidence_with_score() -> None:
     assert "evidence_embeddings.text_hash = evidence_representations.text_hash" in str(
         db.statements[0]
     )
+    assert len(db.statements) == 2
+    assert "to_tsvector" in str(db.statements[1])
 
 
 def test_search_applies_filters_to_statement() -> None:
@@ -167,9 +189,15 @@ def test_search_author_and_funding_intents_open_specific_scopes() -> None:
     )
 
     compiled_author = str(db.statements[0])
-    compiled_funding = str(db.statements[1])
-    assert "author_contributions" in str(db.statements[0].compile().params.values())
-    assert "funding" in str(db.statements[1].compile().params.values())
+    compiled_funding = str(db.statements[2])
+    assert any(
+        "author_contributions" in str(statement.compile().params.values())
+        for statement in db.statements[:2]
+    )
+    assert any(
+        "funding" in str(statement.compile().params.values())
+        for statement in db.statements[2:]
+    )
     assert "evidence_units.section" in compiled_author
     assert "evidence_units.section" in compiled_funding
 
@@ -206,7 +234,7 @@ def test_main_result_query_reranks_results_over_methods() -> None:
     )
 
     response = RetrievalService(db, make_settings()).search(
-        EvidenceSearchRequest(query="What is the main result?", top_k=2)
+        EvidenceSearchRequest(query="What is the main result?", top_k=2, intent="main_result")
     )
 
     assert [item.evidence_id for item in response.evidence] == ["result", "discussion"]
@@ -221,10 +249,90 @@ def test_method_query_reranks_methods_first() -> None:
     )
 
     response = RetrievalService(db, make_settings()).search(
-        EvidenceSearchRequest(query="What method was used?", top_k=2)
+        EvidenceSearchRequest(query="What method was used?", top_k=2, intent="method")
     )
 
     assert [item.evidence_id for item in response.evidence] == ["method", "result"]
+
+
+def test_auto_intent_stays_general_without_llm_detection() -> None:
+    db = FakeSession(
+        rows=[
+            make_row("result", "result text", 0.1, section="results"),
+            make_row("method", "method text", 0.2, section="method"),
+        ]
+    )
+
+    response = RetrievalService(db, make_settings()).search(
+        EvidenceSearchRequest(query="What method was used?", top_k=2)
+    )
+
+    assert response.resolved_intent == "general"
+    assert response.evidence[0].score_breakdown["intent_source"] == "fallback"
+
+
+def test_rerank_changes_final_order_and_breakdown() -> None:
+    settings = make_settings(rerank_enabled=True)
+    gateway = ReverseRerankGateway(settings)
+    db = FakeSession(
+        rows=[
+            make_row("e1", "alpha first", 0.0),
+            make_row("e2", "alpha second", 0.2),
+            make_row("e3", "alpha third", 0.3),
+        ]
+    )
+
+    response = RetrievalService(db, settings, model_gateway=gateway).search(
+        EvidenceSearchRequest(query="alpha", top_k=2)
+    )
+
+    assert response.retrieval_mode == "hybrid_rerank"
+    assert [item.evidence_id for item in response.evidence] == ["e2", "e1"]
+    assert response.evidence[0].score == 1.0
+    assert response.evidence[0].score_breakdown["rerank_rank"] == 1
+    assert response.evidence[0].score_breakdown["rerank_score"] == 1.0
+    assert response.evidence[0].score_breakdown["intent_source"] == "fallback"
+    assert gateway.documents
+
+
+def test_rerank_failure_keeps_hybrid_order() -> None:
+    settings = make_settings(rerank_enabled=True)
+    db = FakeSession(
+        rows=[
+            make_row("e1", "alpha first", 0.0),
+            make_row("e2", "alpha second", 0.2),
+        ]
+    )
+
+    response = RetrievalService(
+        db,
+        settings,
+        model_gateway=FailingRerankGateway(settings),
+    ).search(EvidenceSearchRequest(query="alpha", top_k=2))
+
+    assert response.retrieval_mode == "hybrid"
+    assert [item.evidence_id for item in response.evidence] == ["e1", "e2"]
+    assert response.warnings == ["RERANK_FAILED:RuntimeError"]
+    assert response.evidence[0].score_breakdown["rerank_score"] is None
+
+
+def test_rerank_receives_deduplicated_evidence() -> None:
+    settings = make_settings(rerank_enabled=True)
+    gateway = ReverseRerankGateway(settings)
+    evidence = make_evidence("e1", "alpha")
+    db = FakeSession(
+        rows=[
+            (evidence, make_representation("e1", "low"), 1.0),
+            (evidence, make_representation("e1", "high"), 0.0),
+        ]
+    )
+
+    response = RetrievalService(db, settings, model_gateway=gateway).search(
+        EvidenceSearchRequest(query="alpha", top_k=2)
+    )
+
+    assert len(response.evidence) == 1
+    assert len(gateway.documents) == 1
 
 
 def test_search_returns_empty_list_when_no_embeddings() -> None:
@@ -291,7 +399,7 @@ def test_search_endpoint_rejects_empty_query() -> None:
 
 def test_search_endpoint_maps_model_config_error(monkeypatch) -> None:
     def fake_settings():
-        return make_settings(model_provider="dashscope")
+        return make_settings(embedding_provider="dashscope")
 
     monkeypatch.setattr(evidence_routes, "get_settings", fake_settings)
 

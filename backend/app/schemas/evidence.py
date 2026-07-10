@@ -40,9 +40,16 @@ SearchIntent = Literal[
     "general",
     "main_result",
     "method",
+    "dataset",
+    "metric",
+    "limitation",
+    "future_work",
     "reference_query",
     "author_contribution_query",
     "funding_query",
+    "figure_query",
+    "table_query",
+    "formula_query",
 ]
 
 
@@ -70,12 +77,17 @@ class EvidenceSearchItem(BaseModel):
     retrieval_policy: str | None = None
     retrieval_scope: str | None = None
     semantic_role: str | None = None
+    score_breakdown: dict | None = None
 
 
 class EvidenceSearchResponse(BaseModel):
     query: str
     embedding_model: str
+    resolved_scope: str | None = None
+    resolved_intent: str = "general"
+    retrieval_mode: str = "dense"
     evidence: list[EvidenceSearchItem]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ContextPackRequest(BaseModel):

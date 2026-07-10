@@ -18,17 +18,20 @@ from app.schemas.agent import (
     AgentContentResponse,
     AgentCurrentEvidence,
     AgentEvidenceHit,
-    AgentEvidenceSourceRef,
     AgentEvidencePackCoverage,
     AgentEvidencePackItem,
     AgentEvidencePackRequest,
     AgentEvidencePackResponse,
     AgentEvidenceSearchRequest,
     AgentEvidenceSearchResponse,
+    AgentEvidenceSourceRef,
+    AgentDebugCandidate,
+    AgentGroundedCitation,
     AgentGroundedClaim,
     AgentSourceHighlight,
     AgentSourceLocation,
     AgentSourceResponse,
+    AgentTraceSummary,
     PaperBrief,
 )
 from app.schemas.evidence import ContextPackRequest, EvidenceFilters, EvidenceSearchRequest
@@ -38,6 +41,8 @@ from app.services.context_pack_service import evidence_quote
 from app.services.evidence_context_builder import EvidenceContextBuilder
 from app.services.model_gateway import ModelGateway, get_model_gateway
 from app.services.retrieval_service import RetrievalService
+from app.services.trace import TraceCollector, TraceContext
+from app.services.verifiers import LLMClaimVerifier
 
 BACK_MATTER_SECTIONS = {
     "references",
@@ -64,20 +69,39 @@ class AgentApiService:
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
     def search(
-        self, request: AgentEvidenceSearchRequest, request_id: str | None = None
+        self,
+        request: AgentEvidenceSearchRequest,
+        request_id: str | None = None,
+        trace: TraceCollector | None = None,
     ) -> AgentEvidenceSearchResponse:
-        filters = self._merge_filters(request.filters, request.paper_ids)
-        search = RetrievalService(self.db, self.settings, self.model_gateway).search(
-            EvidenceSearchRequest(
+        span = (
+            trace.start_span(
+                "agent.search",
                 query=request.query,
-                top_k=min(50, request.top_k * 4)
-                if request.diversify_by_paper or request.max_per_paper
-                else request.top_k,
-                filters=filters,
-                scope=request.scope or "scientific",
                 intent=request.intent,
+                scope=request.scope,
+                top_k=request.top_k,
             )
+            if trace
+            else None
         )
+        filters = self._merge_filters(request.filters, request.paper_ids)
+        try:
+            search = RetrievalService(self.db, self.settings, self.model_gateway).search(
+                EvidenceSearchRequest(
+                    query=request.query,
+                    top_k=min(50, request.top_k * 4)
+                    if request.diversify_by_paper or request.max_per_paper
+                    else request.top_k,
+                    filters=filters,
+                    scope=request.scope or "scientific",
+                    intent=request.intent,
+                )
+            )
+        except Exception:
+            if trace and span:
+                trace.finish_span(span, status="error")
+            raise
         threshold = request.score_threshold or 0.0
         candidates = [
             item
@@ -115,29 +139,38 @@ class AgentApiService:
             )
             if len(hits) >= request.top_k:
                 break
-        warnings = []
+        warnings = list(search.warnings)
         if search.evidence and not hits:
             warnings.append("EMPTY_RESULTS_AFTER_FILTERING")
         if hits and max(hit.score for hit in hits) < 0.5:
             warnings.append("LOW_CONFIDENCE_RESULTS")
         if skipped_for_quota:
             warnings.append("PARTIAL_DIVERSITY")
-        return AgentEvidenceSearchResponse(
+        response = AgentEvidenceSearchResponse(
             request_id=request_id or self._request_id(),
             query=search.query,
             embedding_model=search.embedding_model,
-            resolved_scope=request.scope or "scientific",
-            resolved_intent=request.intent,
+            resolved_scope=search.resolved_scope,
+            resolved_intent=search.resolved_intent,
+            retrieval_mode=search.retrieval_mode,
             capabilities=[
                 AgentCapabilityInfo(
                     name="retrieval_mode",
-                    status="partial",
-                    detail="当前使用 dense 检索；hybrid/rerank 已在协议中预留。",
+                    status="implemented",
+                    detail="当前使用 dense + PostgreSQL FTS hybrid 检索；rerank 已预留。",
                 )
             ],
             hits=hits,
             warnings=warnings,
         )
+        if trace and span:
+            trace.finish_span(
+                span,
+                filters=filters.model_dump(exclude_none=True) if filters else None,
+                hit_count=len(search.evidence),
+                selected_evidence_ids=[hit.evidence_id for hit in hits],
+            )
+        return response
 
     def content(
         self,
@@ -149,21 +182,34 @@ class AgentApiService:
         include_source_detail: bool = False,
         include_internal: bool = False,
         request_id: str | None = None,
+        trace: TraceCollector | None = None,
     ) -> AgentContentResponse:
-        data = EvidenceContextBuilder(self.db).build_for_evidence(
-            evidence_id, before_k=before, after_k=after
+        span = (
+            trace.start_span(
+                "agent.content", evidence_id=evidence_id, before=before, after=after
+            )
+            if trace
+            else None
         )
-        evidence = self._require_evidence(evidence_id)
-        paper = self.db.get(Paper, evidence.paper_id)
-        source_location = self._source_location(evidence)
-        quote = self._build_source_quote(
-            evidence, caption=data.get("caption"), label=data.get("label")
-        )
-        context_text = data.get("context_text", "")
-        if quote and quote not in context_text:
-            context_text = f"{quote}\n\n{context_text}".strip()
-        context_hash = sha256(context_text.encode("utf-8")).hexdigest()
-        return AgentContentResponse(
+        try:
+            data = EvidenceContextBuilder(self.db).build_for_evidence(
+                evidence_id, before_k=before, after_k=after
+            )
+            evidence = self._require_evidence(evidence_id)
+            paper = self.db.get(Paper, evidence.paper_id)
+            source_location = self._source_location(evidence)
+            quote = self._build_source_quote(
+                evidence, caption=data.get("caption"), label=data.get("label")
+            )
+            context_text = data.get("context_text", "")
+            if quote and quote not in context_text:
+                context_text = f"{quote}\n\n{context_text}".strip()
+            context_hash = sha256(context_text.encode("utf-8")).hexdigest()
+        except Exception:
+            if trace and span:
+                trace.finish_span(span, status="error")
+            raise
+        response = AgentContentResponse(
             request_id=request_id or self._request_id(),
             paper=self._paper_brief(paper, evidence.paper_id) if debug else None,
             paper_id=evidence.paper_id,
@@ -204,6 +250,16 @@ class AgentApiService:
             ],
             warnings=[],
         )
+        if trace and span:
+            trace.finish_span(
+                span,
+                asset_refs=len(response.asset_refs),
+                context_length=len(response.context_text or ""),
+                before_blocks=len(response.before_blocks),
+                after_blocks=len(response.after_blocks),
+                reference_sentences=len(response.reference_sentences),
+            )
+        return response
 
     def evidence_pack(
         self, request: AgentEvidencePackRequest, request_id: str | None = None
@@ -226,15 +282,39 @@ class AgentApiService:
     def citation_grounding(
         self, request: AgentCitationGroundingRequest, request_id: str | None = None
     ) -> AgentCitationGroundingResponse:
-        claims = self._split_claims(request.draft_answer)
+        trace_context = TraceContext(
+            request_id=request_id,
+            operation="agent.citation_grounding",
+            paper_id=request.paper_ids[0] if request.paper_ids else None,
+            metadata={"paper_ids": request.paper_ids, "verifier": request.verification.verifier},
+        )
+        with TraceCollector(trace_context) as trace:
+            return self._citation_grounding(request, request_id, trace)
+
+    def _citation_grounding(
+        self,
+        request: AgentCitationGroundingRequest,
+        request_id: str | None,
+        trace: TraceCollector,
+    ) -> AgentCitationGroundingResponse:
+        claims = self._citation_claims(request)
         grounded_claims: list[AgentGroundedClaim] = []
-        grounded_parts: list[str] = []
         filters = EvidenceFilters(paper_ids=request.paper_ids) if request.paper_ids else None
-        citation_index = 1
-        for claim_index, claim in enumerate(claims, start=1):
+        options = request.verification
+        if request.score_threshold > options.verified_threshold:
+            options = options.model_copy(
+                update={"verified_threshold": request.score_threshold}
+            )
+        warnings: list[str] = []
+        llm_verifier = LLMClaimVerifier(self.model_gateway)
+
+        for claim in claims:
+            claim_span = trace.start_span(
+                "agent.citation.claim", claim_id=claim["claim_id"], claim=claim["text"]
+            )
             search = self.search(
                 AgentEvidenceSearchRequest(
-                    query=claim,
+                    query=claim["text"],
                     top_k=request.top_k_per_claim,
                     filters=filters,
                     scope=request.scope,
@@ -244,61 +324,110 @@ class AgentApiService:
                     include_source_detail=True,
                 ),
                 request_id=request_id,
+                trace=trace,
             )
-            best = search.hits[0] if search.hits else None
-            if best is None or best.score < request.score_threshold:
-                best_score = best.score if best is not None else None
-                grounded_claims.append(
-                    AgentGroundedClaim(
-                        claim_id=f"claim_{claim_index:03d}",
-                        claim_text=claim,
-                        verdict="unverified",
-                        support_type="unsupported",
-                        reason="No supporting evidence above threshold.",
-                        best_score=best_score,
+            trace.increment("search_calls")
+            candidates = []
+            for hit in search.hits:
+                if hit.score < options.min_retrieval_score:
+                    candidates.append(
+                        {
+                            "hit": hit,
+                            "content": None,
+                            "verification": {
+                                "verdict": "unverified",
+                                "support_type": "unsupported",
+                                "support_score": hit.score,
+                                "reason": "Retrieval score is below the minimum threshold.",
+                                "verifier": options.verifier,
+                            },
+                        }
                     )
+                    continue
+                try:
+                    trace.increment("content_calls")
+                    content = self.content(
+                        hit.evidence_id,
+                        before=1,
+                        after=1,
+                        include_assets=True,
+                        debug=True,
+                        include_source_detail=True,
+                        request_id=request_id,
+                        trace=trace,
+                    )
+                except ValueError:
+                    warnings.append(f"CONTENT_UNAVAILABLE:{hit.evidence_id}")
+                    candidates.append(
+                        {
+                            "hit": hit,
+                            "content": None,
+                            "verification": {
+                                "verdict": "unverified",
+                                "support_type": "unsupported",
+                                "support_score": 0.0,
+                                "reason": "Content is unavailable.",
+                                "verifier": options.verifier,
+                            },
+                        }
+                    )
+                    continue
+                if options.verifier == "rule":
+                    verification = self._verify_claim_support(
+                        claim["text"], hit, content, options
+                    )
+                    verification["verifier"] = "rule"
+                else:
+                    verification = llm_verifier.verify(claim["text"], hit, content)
+                verification = self._normalize_verification_thresholds(
+                    verification, options
                 )
-                grounded_parts.append(f"{claim} [unverified]")
-                continue
+                candidates.append(
+                    {
+                        "hit": hit,
+                        "content": content,
+                        "verification": verification,
+                    }
+                )
 
-            # 读取上下文以保留后续 NLI/claim verification 的接入点。
-            self.content(best.evidence_id)
-            citation_key = f"[E{citation_index}]"
-            citation_index += 1
-            grounded_claims.append(
-                AgentGroundedClaim(
-                    claim_id=f"claim_{claim_index:03d}",
-                    claim_text=claim,
-                    verdict="verified",
-                    support_type="direct",
-                    citation_keys=[citation_key],
-                    evidence=[
-                        AgentClaimEvidence(
-                            citation_key=citation_key,
-                            evidence_id=best.evidence_id,
-                            representation_id=best.representation_id,
-                            quote=best.quote,
-                            source_location=best.source_location,
-                        )
-                    ],
-                    reason="Evidence score met threshold.",
-                    best_score=best.score,
-                )
+            grounded_claim = self._build_grounded_claim(
+                claim,
+                candidates,
+                max_evidence=options.max_evidence_per_claim,
+                include_debug_candidates=options.include_debug_candidates,
             )
-            grounded_parts.append(f"{claim} {citation_key}")
+            grounded_claims.append(grounded_claim)
+            trace.finish_span(
+                claim_span,
+                search_hits=len(search.hits),
+                candidates=len(candidates),
+                verdict=grounded_claim.verdict,
+                citation_keys=grounded_claim.citation_keys,
+            )
+
+        self._assign_grounding_citations(grounded_claims)
+        citations = self._collect_grounding_citations(grounded_claims)
+        unverified_claims = [
+            claim.claim_text for claim in grounded_claims if claim.verdict == "unverified"
+        ]
 
         return AgentCitationGroundingResponse(
             request_id=request_id or self._request_id(),
-            grounded_answer="。".join(grounded_parts) + ("。" if grounded_parts else ""),
+            grounded_answer=self._render_grounded_answer(grounded_claims),
             claims=grounded_claims,
+            citations=citations,
+            unverified_claims=unverified_claims,
+            trace_summary=self._grounding_trace_summary(
+                trace.context, grounded_claims, citations, options.verifier
+            ),
             capabilities=[
                 AgentCapabilityInfo(
                     name="verification",
-                    status="partial",
-                    detail="第一版使用 score_threshold 规则验证；llm_nli/rerank 已预留。",
+                    status="implemented",
+                    detail="v2 使用 search -> content -> LLM verifier；失败时 fail closed。",
                 )
             ],
-            warnings=[],
+            warnings=list(dict.fromkeys(warnings)),
         )
 
     def source(
@@ -412,7 +541,11 @@ class AgentApiService:
                     bbox=evidence.bbox if request.include_source_detail else None,
                     source_location=(
                         self._source_location(evidence, representation_id=item.representation_id)
-                        if request.debug or request.include_source_detail or request.include_internal
+                        if (
+                            request.debug
+                            or request.include_source_detail
+                            or request.include_internal
+                        )
                         else None
                     ),
                     asset_refs=self._asset_refs(evidence),
@@ -550,8 +683,7 @@ class AgentApiService:
             confidence=confidence if debug else None,
             score_breakdown=(
                 {
-                    "dense_score": item.score,
-                    "final_score": item.score,
+                    **(item.score_breakdown or {"final_score": item.score}),
                     "confidence": confidence,
                     "representation_id": item.representation_id,
                 }
@@ -794,9 +926,446 @@ class AgentApiService:
                 unsupported.append(claim)
         return unsupported, weak
 
-    def _split_claims(self, text: str) -> list[str]:
-        return [
-            part.strip()
-            for part in re.split(r"[。；;.!?\n]+", text)
-            if part.strip()
+    def _citation_claims(self, request: AgentCitationGroundingRequest) -> list[dict]:
+        direct_claims = [claim.strip() for claim in request.claims if claim.strip()]
+        if direct_claims:
+            return [
+                {
+                    "claim_id": f"claim_{index:03d}",
+                    "text": claim,
+                    "order": index - 1,
+                    "start_char": None,
+                    "end_char": None,
+                }
+                for index, claim in enumerate(direct_claims, start=1)
+            ]
+
+        text = (request.draft_answer or "").strip()
+        if request.verification.splitter == "none":
+            return [
+                {
+                    "claim_id": "claim_001",
+                    "text": text,
+                    "order": 0,
+                    "start_char": 0,
+                    "end_char": len(text),
+                }
+            ]
+
+        claims = []
+        for match in re.finditer(r"[^。！？；;.!?\n]+", text):
+            claim_text = match.group(0).strip()
+            if not self._is_groundable_claim(claim_text):
+                continue
+            claims.append(
+                {
+                    "claim_id": f"claim_{len(claims) + 1:03d}",
+                    "text": claim_text,
+                    "order": len(claims),
+                    "start_char": match.start(),
+                    "end_char": match.end(),
+                }
+            )
+        if not claims and text:
+            claims.append(
+                {
+                    "claim_id": "claim_001",
+                    "text": text,
+                    "order": 0,
+                    "start_char": 0,
+                    "end_char": len(text),
+                }
+            )
+        return claims
+
+    def _is_groundable_claim(self, claim: str) -> bool:
+        normalized = claim.strip().lower()
+        if len(normalized) < 4:
+            return False
+        return normalized not in {
+            "综上所述",
+            "具体如下",
+            "本文认为",
+            "in summary",
+            "overall",
+        }
+
+    def _verify_claim_support(self, claim: str, hit, content, options) -> dict:
+        evidence_text = f"{content.quote}\n{content.context_text}".strip()
+        if hit.score < options.min_retrieval_score:
+            return {
+                "verdict": "unverified",
+                "support_type": "unsupported",
+                "support_score": hit.score,
+                "reason": "Retrieval score is below the minimum threshold.",
+            }
+
+        keyword_overlap = self._keyword_overlap(claim, evidence_text)
+        entity_overlap = self._entity_overlap(claim, evidence_text)
+        if claim.lower() in evidence_text.lower():
+            entity_overlap = 1.0
+        support_score = min(
+            1.0,
+            0.5 * hit.score + 0.3 * keyword_overlap + 0.2 * entity_overlap,
+        )
+        if self._has_contradiction(claim, evidence_text) and max(
+            keyword_overlap, entity_overlap
+        ) >= 0.25:
+            return {
+                "verdict": "contradicted",
+                "support_type": "contradictory",
+                "support_score": max(support_score, options.partial_threshold),
+                "reason": "Evidence appears to contradict the claim.",
+            }
+        if support_score >= options.verified_threshold and keyword_overlap >= 0.65:
+            return {
+                "verdict": "verified",
+                "support_type": "direct",
+                "support_score": support_score,
+                "reason": "Evidence directly overlaps with the claim.",
+            }
+        if support_score >= options.partial_threshold and keyword_overlap >= 0.35:
+            return {
+                "verdict": "partially_supported",
+                "support_type": "background",
+                "support_score": support_score,
+                "reason": "Evidence is related but does not fully establish the claim.",
+            }
+        return {
+            "verdict": "unverified",
+            "support_type": "unsupported",
+            "support_score": support_score,
+            "reason": "Retrieved evidence is not strong enough to verify the claim.",
+        }
+
+    def _normalize_verification_thresholds(self, verification: dict, options) -> dict:
+        result = dict(verification)
+        score = result.get("support_score", 0.0)
+        score = float(score) if isinstance(score, int | float) else 0.0
+        result["support_score"] = max(0.0, min(1.0, score))
+        verdict = result.get("verdict")
+        if verdict == "verified" and result["support_score"] < options.verified_threshold:
+            if result["support_score"] >= options.partial_threshold:
+                result["verdict"] = "partially_supported"
+                if result.get("support_type") == "direct":
+                    result["support_type"] = "background"
+                result["reason"] = "Verifier score is below the verified threshold."
+            else:
+                result["verdict"] = "unverified"
+                result["support_type"] = "unsupported"
+                result["reason"] = "Verifier score is below the support threshold."
+        elif verdict == "partially_supported" and result["support_score"] < options.partial_threshold:
+            result["verdict"] = "unverified"
+            result["support_type"] = "unsupported"
+            result["reason"] = "Verifier score is below the partial support threshold."
+        elif verdict == "contradicted" and result["support_score"] < options.partial_threshold:
+            result["verdict"] = "unverified"
+            result["support_type"] = "unsupported"
+            result["reason"] = "Contradiction score is below the support threshold."
+        return result
+
+    def _keyword_overlap(self, claim: str, evidence_text: str) -> float:
+        claim_lower = claim.lower()
+        evidence_lower = evidence_text.lower()
+        if claim_lower and claim_lower in evidence_lower:
+            return 1.0
+        tokens = self._claim_tokens(claim)
+        if not tokens:
+            return 0.0
+        matches = sum(1 for token in tokens if token.lower() in evidence_lower)
+        return matches / len(tokens)
+
+    def _claim_tokens(self, text: str) -> list[str]:
+        stopwords = {
+            "the",
+            "and",
+            "for",
+            "with",
+            "that",
+            "this",
+            "both",
+            "using",
+            "uses",
+            "used",
+        }
+        tokens = [
+            token
+            for token in re.findall(
+                r"[A-Za-z][A-Za-z0-9-]{2,}|\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?",
+                text,
+            )
+            if token.lower() not in stopwords
         ]
+        for segment in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+            if len(segment) <= 4:
+                tokens.append(segment)
+            else:
+                tokens.extend(segment[index : index + 2] for index in range(len(segment) - 1))
+        return list(dict.fromkeys(tokens))
+
+    def _entity_overlap(self, claim: str, evidence_text: str) -> float:
+        entities = re.findall(
+            r"\b[A-Z][A-Z0-9-]{1,}\b|\b[A-Za-z]*\d+[A-Za-z0-9-]*\b|\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?",
+            claim,
+        )
+        if not entities:
+            return 0.0
+        evidence_lower = evidence_text.lower()
+        matches = sum(1 for entity in entities if entity.lower() in evidence_lower)
+        return matches / len(entities)
+
+    def _has_contradiction(self, claim: str, evidence_text: str) -> bool:
+        claim_lower = claim.lower()
+        evidence_lower = evidence_text.lower()
+        opposite_pairs = [
+            (
+                ("reduce", "reduces", "reduced", "lower", "decrease", "decreases"),
+                ("higher", "increase", "increases", "requires higher"),
+            ),
+            (
+                ("improve", "improves", "increase", "increases", "higher"),
+                ("decrease", "decreases", "lower", "worse"),
+            ),
+            (("降低", "减少", "下降"), ("增加", "升高", "更高")),
+            (("提高", "增加", "改善"), ("降低", "下降", "更低")),
+            (("使用", "采用"), ("不使用", "未使用", "不采用")),
+        ]
+        for claim_terms, evidence_terms in opposite_pairs:
+            if any(term in claim_lower for term in claim_terms) and any(
+                term in evidence_lower for term in evidence_terms
+            ):
+                return True
+        return False
+
+    def _build_grounded_claim(
+        self,
+        claim: dict,
+        candidates: list[dict],
+        max_evidence: int,
+        include_debug_candidates: bool = False,
+    ) -> AgentGroundedClaim:
+        visible = [
+            candidate
+            for candidate in candidates
+            if candidate["verification"]["verdict"] != "unverified"
+        ]
+        priority = {"verified": 3, "contradicted": 2, "partially_supported": 1}
+        visible.sort(
+            key=lambda item: (
+                priority.get(item["verification"]["verdict"], 0),
+                item["verification"]["support_score"],
+                item["hit"].score,
+                item["hit"].evidence_id,
+            ),
+            reverse=True,
+        )
+        best_score = max(
+            (candidate["verification"]["support_score"] for candidate in candidates),
+            default=None,
+        )
+        if not visible:
+            reason = (
+                "No candidate evidence was available."
+                if not candidates
+                else candidates[0]["verification"]["reason"]
+            )
+            return AgentGroundedClaim(
+                claim_id=claim["claim_id"],
+                claim_text=claim["text"],
+                order=claim["order"],
+                start_char=claim["start_char"],
+                end_char=claim["end_char"],
+                verdict="unverified",
+                support_type="unsupported",
+                reason=reason,
+                best_score=best_score,
+                debug_candidates=(
+                    self._debug_candidates(candidates, []) if include_debug_candidates else None
+                ),
+            )
+
+        verdict = visible[0]["verification"]["verdict"]
+        selected = [
+            candidate
+            for candidate in visible
+            if candidate["verification"]["verdict"] == verdict
+        ][:max_evidence]
+        evidence = []
+        for candidate in selected:
+            hit = candidate["hit"]
+            content = candidate["content"]
+            verification = candidate["verification"]
+            source_location = hit.source_location or (
+                content.current.source_location
+                if content.current and content.current.source_location
+                else None
+            )
+            if source_location is None:
+                source_location = self._source_location(
+                    self._require_evidence(hit.evidence_id),
+                    representation_id=hit.representation_id,
+                )
+            evidence.append(
+                AgentClaimEvidence(
+                    citation_key="[E0]",
+                    paper_id=hit.source.paper_id,
+                    paper_title=hit.paper_title,
+                    evidence_id=hit.evidence_id,
+                    representation_id=hit.representation_id,
+                    quote=content.quote,
+                    context=self._short_text(content.context_text, 1200),
+                    retrieval_score=hit.score,
+                    support_score=verification["support_score"],
+                    support_type=verification["support_type"],
+                    source_location=source_location,
+                    source_url=f"/api/v1/agent/source/{hit.evidence_id}",
+                    asset_refs=content.asset_refs,
+                )
+            )
+
+        return AgentGroundedClaim(
+            claim_id=claim["claim_id"],
+            claim_text=claim["text"],
+            order=claim["order"],
+            start_char=claim["start_char"],
+            end_char=claim["end_char"],
+            verdict=verdict,
+            support_type=selected[0]["verification"]["support_type"],
+            evidence=evidence,
+            reason=selected[0]["verification"]["reason"],
+            best_score=max(item.support_score or 0.0 for item in evidence),
+            debug_candidates=(
+                self._debug_candidates(candidates, selected)
+                if include_debug_candidates
+                else None
+            ),
+        )
+
+    def _debug_candidates(
+        self, candidates: list[dict], selected: list[dict]
+    ) -> list[AgentDebugCandidate]:
+        selected_ids = {candidate["hit"].evidence_id for candidate in selected}
+        rows = []
+        for candidate in candidates:
+            hit = candidate["hit"]
+            verification = candidate["verification"]
+            rows.append(
+                AgentDebugCandidate(
+                    evidence_id=hit.evidence_id,
+                    representation_id=hit.representation_id,
+                    paper_id=hit.source.paper_id,
+                    retrieval_score=hit.score,
+                    support_score=verification.get("support_score"),
+                    verdict=verification.get("verdict", "unverified"),
+                    support_type=verification.get("support_type"),
+                    reason=verification.get("reason", ""),
+                    discard_reason=None
+                    if hit.evidence_id in selected_ids
+                    else self._discard_reason(verification),
+                )
+            )
+        return rows
+
+    def _discard_reason(self, verification: dict) -> str:
+        verdict = verification.get("verdict")
+        if verdict == "unverified":
+            return "unverified"
+        return "not selected"
+
+    def _assign_grounding_citations(self, claims: list[AgentGroundedClaim]) -> None:
+        citation_index = 1
+        for claim in claims:
+            if claim.verdict == "unverified":
+                continue
+            claim.citation_keys = []
+            for evidence in claim.evidence:
+                citation_key = f"[E{citation_index}]"
+                citation_index += 1
+                evidence.citation_key = citation_key
+                claim.citation_keys.append(citation_key)
+
+    def _collect_grounding_citations(
+        self, claims: list[AgentGroundedClaim]
+    ) -> list[AgentGroundedCitation]:
+        citations = []
+        for claim in claims:
+            if claim.verdict == "unverified":
+                continue
+            for evidence in claim.evidence:
+                citations.append(
+                    AgentGroundedCitation(
+                        citation_key=evidence.citation_key,
+                        citation_role=self._citation_role(claim.verdict),
+                        claim=claim.claim_text,
+                        paper_id=evidence.paper_id,
+                        paper_title=evidence.paper_title,
+                        evidence_id=evidence.evidence_id,
+                        representation_id=evidence.representation_id,
+                        quote=evidence.quote,
+                        verified=claim.verdict == "verified",
+                        support_type=evidence.support_type or claim.support_type,
+                        confidence=evidence.support_score,
+                        retrieval_score=evidence.retrieval_score,
+                        support_score=evidence.support_score,
+                        source_location=evidence.source_location,
+                        source_url=evidence.source_url,
+                    )
+                )
+        return citations
+
+    def _citation_role(self, verdict: str) -> str:
+        if verdict == "partially_supported":
+            return "partial"
+        if verdict == "contradicted":
+            return "contradiction"
+        return "support"
+
+    def _grounding_trace_summary(
+        self,
+        trace_context: TraceContext,
+        claims: list[AgentGroundedClaim],
+        citations: list[AgentGroundedCitation],
+        verifier: str,
+    ) -> AgentTraceSummary:
+        counts = {
+            "verified": 0,
+            "partially_supported": 0,
+            "contradicted": 0,
+            "unverified": 0,
+        }
+        for claim in claims:
+            counts[claim.verdict] += 1
+        return AgentTraceSummary(
+            trace_id=trace_context.trace_id,
+            claims_total=len(claims),
+            verified=counts["verified"],
+            partially_supported=counts["partially_supported"],
+            contradicted=counts["contradicted"],
+            unverified=counts["unverified"],
+            search_calls=trace_context.counters.get("search_calls", 0),
+            content_calls=trace_context.counters.get("content_calls", 0),
+            model_calls=trace_context.counters.get("model_calls", 0),
+            verifier=verifier,
+            citations_assigned=len(citations),
+            elapsed_ms=trace_context.elapsed_ms,
+        )
+
+    def _render_grounded_answer(self, claims: list[AgentGroundedClaim]) -> str:
+        parts = []
+        for claim in claims:
+            if claim.verdict == "unverified":
+                marker = "[unverified]"
+            elif claim.verdict == "verified":
+                marker = "".join(claim.citation_keys)
+            else:
+                keys = ", ".join(key.strip("[]") for key in claim.citation_keys)
+                label = "partial" if claim.verdict == "partially_supported" else "contradicted"
+                marker = f"[{label}: {keys}]"
+            parts.append(f"{claim.claim_text} {marker}")
+        return "。".join(parts) + ("。" if parts else "")
+
+    def _short_text(self, text: str, limit: int) -> str:
+        text = (text or "").strip()
+        if len(text) <= limit:
+            return text
+        return text[: limit - 3].rstrip() + "..."

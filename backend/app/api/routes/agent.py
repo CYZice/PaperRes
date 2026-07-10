@@ -137,7 +137,11 @@ def build_agent_evidence_pack(
         return _error(code, error_code, message, request_id)
 
 
-@router.post("/citation_grounding", response_model=AgentCitationGroundingResponse)
+@router.post(
+    "/citation_grounding",
+    response_model=AgentCitationGroundingResponse,
+    response_model_exclude_none=True,
+)
 def ground_agent_citations(
     request: AgentCitationGroundingRequest,
     http_request: Request,

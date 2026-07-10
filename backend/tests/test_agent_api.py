@@ -8,13 +8,13 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.models.resource_asset import ResourceAsset
-from app.schemas.agent import AgentEvidencePackRequest
+from app.schemas.agent import AgentCitationGroundingRequest, AgentEvidencePackRequest
 from app.services.agent_api_service import AgentApiService
 from app.services.model_gateway import FakeModelGateway
+from app.services.verifiers import LLMClaimVerifier
 
 
 def make_settings(**values) -> Settings:
-    values.setdefault("model_provider", "fake")
     return Settings(_env_file=None, **values)
 
 
@@ -170,6 +170,26 @@ class BackgroundGateway(FakeModelGateway):
         }
 
 
+class BadVerifierGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "verdict": "definitely",
+            "support_type": "direct",
+            "support_score": 0.99,
+            "reason": "bad enum",
+        }
+
+
+class LowVerifiedGateway(FakeModelGateway):
+    def complete_json(self, system: str, user: str):
+        return {
+            "verdict": "verified",
+            "support_type": "direct",
+            "support_score": 0.5,
+            "reason": "low score",
+        }
+
+
 def make_db():
     evidence = make_evidence()
     representation = make_representation()
@@ -205,6 +225,8 @@ def test_agent_search_returns_lightweight_hit(monkeypatch) -> None:
     body = response.json()
     assert body["schema_version"] == "agent_search.v1"
     assert body["request_id"] == "req_test"
+    assert body["retrieval_mode"] == "hybrid"
+    assert body["resolved_intent"] == "general"
     hit = body["hits"][0]
     assert hit["evidence_id"] == "e1"
     assert hit["snippet"] == "alpha result text"
@@ -289,7 +311,7 @@ def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
             json={
                 "draft_answer": "alpha result text. unsupported claim",
                 "top_k_per_claim": 1,
-                "score_threshold": 1.0,
+                "score_threshold": 0.9,
             },
         )
     finally:
@@ -297,9 +319,250 @@ def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["schema_version"] == "citation_grounding.v1"
-    assert body["claims"]
+    assert body["schema_version"] == "citation_grounding.v2"
+    assert body["claims"][0]["verdict"] == "verified"
+    assert body["claims"][1]["verdict"] == "unverified"
     assert "[E1]" in body["grounded_answer"]
+    assert "[unverified]" in body["grounded_answer"]
+    assert body["citations"][0]["citation_key"] == "[E1]"
+    assert body["unverified_claims"] == ["unsupported claim"]
+    assert "debug_candidates" not in body["claims"][0]
+    assert body["trace_summary"]["claims_total"] == 2
+    assert body["trace_summary"]["verified"] == 1
+    assert body["trace_summary"]["unverified"] == 1
+    assert body["trace_summary"]["search_calls"] == 2
+    assert body["trace_summary"]["content_calls"] == 2
+    assert body["trace_summary"]["model_calls"] == 4
+    assert body["trace_summary"]["citations_assigned"] == 1
+
+
+def test_agent_citation_grounding_claims_mode_and_stable_numbering(monkeypatch) -> None:
+    evidence = make_evidence("e1", content="alpha result text")
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[make_representation("e1")],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=[(evidence, make_representation("e1"), 0.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={
+                "claims": ["unsupported claim", "alpha result text", "alpha result text"],
+                "top_k_per_claim": 1,
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [claim["order"] for claim in body["claims"]] == [0, 1, 2]
+    assert body["claims"][0]["citation_keys"] == []
+    assert body["claims"][1]["citation_keys"] == ["[E1]"]
+    assert body["claims"][2]["citation_keys"] == ["[E2]"]
+    assert "unsupported claim [unverified]" in body["grounded_answer"]
+    assert "alpha result text [E1]" in body["grounded_answer"]
+    assert "alpha result text [E2]" in body["grounded_answer"]
+
+
+def test_agent_citation_grounding_supports_multiple_evidence(monkeypatch) -> None:
+    evidence = [
+        make_evidence("e1", content="alpha result text"),
+        make_evidence("e2", content="alpha result text", block_order=8),
+    ]
+    rows = [
+        (evidence[0], make_representation("e1"), 0.0),
+        (evidence[1], make_representation("e2"), 0.0),
+    ]
+    db = FakeSession(
+        evidence=evidence,
+        representations=[row[1] for row in rows],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=rows,
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={
+                "claims": ["alpha result text"],
+                "top_k_per_claim": 2,
+                "verification": {"max_evidence_per_claim": 2},
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["claims"][0]["verdict"] == "verified"
+    assert body["claims"][0]["citation_keys"] == ["[E1]", "[E2]"]
+    assert [citation["citation_key"] for citation in body["citations"]] == ["[E1]", "[E2]"]
+
+
+def test_agent_citation_grounding_marks_partial_and_contradicted(monkeypatch) -> None:
+    partial = make_evidence("partial", content="The model improves accuracy.")
+    contradicted = make_evidence(
+        "contradicted",
+        content="The proposed model requires higher computational cost.",
+        block_order=8,
+    )
+    db = FakeSession(
+        evidence=[partial, contradicted],
+        representations=[
+            make_representation("partial", "The model improves accuracy."),
+            make_representation(
+                "contradicted", "The proposed model requires higher computational cost."
+            ),
+        ],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=[
+            (partial, make_representation("partial"), 0.0),
+            (contradicted, make_representation("contradicted"), 0.0),
+        ],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        partial_response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={"claims": ["The model improves both accuracy and speed"], "top_k_per_claim": 1},
+        )
+        contradicted_response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={"claims": ["The model reduces computational cost"], "top_k_per_claim": 2},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert partial_response.status_code == 200
+    partial_body = partial_response.json()
+    assert partial_body["claims"][0]["verdict"] == "partially_supported"
+    assert "[partial: E1]" in partial_body["grounded_answer"]
+    assert contradicted_response.status_code == 200
+    contradicted_body = contradicted_response.json()
+    assert contradicted_body["claims"][0]["verdict"] == "contradicted"
+    assert "[contradicted: E1]" in contradicted_body["grounded_answer"]
+    assert contradicted_body["citations"][0]["citation_role"] == "contradiction"
+
+
+def test_agent_citation_grounding_low_score_does_not_cite(monkeypatch) -> None:
+    evidence = make_evidence("e1", content="alpha result text")
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[make_representation("e1")],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=[(evidence, make_representation("e1"), 10.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={
+                "claims": ["alpha result text"],
+                "top_k_per_claim": 1,
+                "verification": {"min_retrieval_score": 0.5},
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["claims"][0]["verdict"] == "unverified"
+    assert body["claims"][0]["citation_keys"] == []
+    assert body["citations"] == []
+
+
+def test_agent_citation_grounding_includes_debug_candidates_when_requested(
+    monkeypatch,
+) -> None:
+    evidence = make_evidence("e1", content="alpha result text")
+    db = FakeSession(
+        evidence=[evidence],
+        representations=[make_representation("e1")],
+        papers=[Paper(paper_id="paper_1", title="Paper Title")],
+        rows=[(evidence, make_representation("e1"), 0.0)],
+    )
+    monkeypatch.setattr(agent_routes, "get_settings", make_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/citation_grounding",
+            json={
+                "claims": ["unsupported claim"],
+                "top_k_per_claim": 1,
+                "verification": {"include_debug_candidates": True},
+            },
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    debug = body["claims"][0]["debug_candidates"]
+    assert debug[0]["evidence_id"] == "e1"
+    assert debug[0]["verdict"] == "unverified"
+    assert debug[0]["discard_reason"] == "unverified"
+
+
+def test_agent_citation_grounding_bad_llm_output_fails_closed() -> None:
+    db = make_db()
+    service = AgentApiService(db, make_settings(), BadVerifierGateway(make_settings()))
+
+    response = service.citation_grounding(
+        AgentCitationGroundingRequest.model_validate(
+            {"claims": ["alpha result text"], "top_k_per_claim": 1}
+        )
+    )
+
+    assert response.claims[0].verdict == "unverified"
+    assert response.citations == []
+
+
+def test_agent_citation_grounding_low_support_score_downgrades_verified() -> None:
+    db = make_db()
+    service = AgentApiService(db, make_settings(), LowVerifiedGateway(make_settings()))
+
+    response = service.citation_grounding(
+        AgentCitationGroundingRequest.model_validate(
+            {
+                "claims": ["alpha result text"],
+                "top_k_per_claim": 1,
+                "verification": {
+                    "verified_threshold": 0.75,
+                    "partial_threshold": 0.55,
+                },
+            }
+        )
+    )
+
+    assert response.claims[0].verdict == "unverified"
+    assert response.citations == []
+
+
+def test_llm_verifier_rejects_quote_outside_context() -> None:
+    class Hit:
+        paper_title = "Paper"
+        section = "results"
+        modality = "text"
+        score = 0.9
+
+    class Content:
+        quote = "alpha quote"
+        context_text = "different context"
+
+    result = LLMClaimVerifier(FakeModelGateway(make_settings())).verify(
+        "alpha quote", Hit(), Content()
+    )
+
+    assert result["verdict"] == "unverified"
+    assert result["support_score"] == 0.0
 
 
 def test_agent_source_error_uses_contract() -> None:
@@ -347,6 +610,31 @@ def test_agent_search_deduplicates_representations_and_score_breakdown(monkeypat
     assert len(hits) == 1
     assert hits[0]["representation_id"] == "e1_high"
     assert hits[0]["score_breakdown"]["representation_id"] == "e1_high"
+    assert "rrf_score" in hits[0]["score_breakdown"]
+
+
+def test_agent_search_reports_rerank_debug_when_enabled(monkeypatch) -> None:
+    db = make_db()
+
+    def rerank_settings():
+        return make_settings(rerank_enabled=True)
+
+    monkeypatch.setattr(agent_routes, "get_settings", rerank_settings)
+    app.dependency_overrides[get_db] = override_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agent/evidence/search",
+            json={"query": "alpha", "top_k": 1, "include": {"score_breakdown": True}},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["retrieval_mode"] == "hybrid_rerank"
+    breakdown = body["hits"][0]["score_breakdown"]
+    assert breakdown["rerank_rank"] == 1
+    assert breakdown["rerank_score"] is not None
 
 
 def test_agent_search_diversifies_and_enforces_max_per_paper(monkeypatch) -> None:

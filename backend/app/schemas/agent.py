@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.evidence import (
     ContextPackReference,
@@ -249,51 +249,119 @@ class AgentEvidencePackResponse(AgentApiMeta):
     warnings: list[str] = Field(default_factory=list)
 
 
+class AgentCitationVerificationOptions(BaseModel):
+    splitter: Literal["rule", "none"] = "rule"
+    verifier: Literal["llm", "rule"] = "llm"
+    max_evidence_per_claim: int = Field(default=3, ge=1, le=5)
+    min_retrieval_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    verified_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    partial_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    contradiction_policy: Literal["conservative"] = "conservative"
+    include_debug_candidates: bool = False
+
+
 class AgentCitationGroundingRequest(BaseModel):
-    draft_answer: str = Field(min_length=1)
+    draft_answer: str | None = Field(default=None, min_length=1)
+    claims: list[str] = Field(default_factory=list)
     paper_ids: list[str] | None = None
     top_k_per_claim: int = Field(default=5, ge=1, le=20)
     score_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
     scope: SearchScope | None = "scientific"
     intent: SearchIntent = "auto"
-    verification: dict | None = None
+    verification: AgentCitationVerificationOptions = Field(
+        default_factory=AgentCitationVerificationOptions
+    )
+
+    @model_validator(mode="after")
+    def require_draft_or_claims(self):
+        if self.draft_answer or any(claim.strip() for claim in self.claims):
+            return self
+        raise ValueError("draft_answer or claims is required.")
 
 
 class AgentGroundedCitation(BaseModel):
     citation_key: str
-    claim: str
+    citation_role: Literal["support", "partial", "contradiction"] = "support"
+    claim: str | None = None
+    paper_id: str | None = None
+    paper_title: str | None = None
     evidence_id: str
-    representation_id: str
+    representation_id: str | None = None
     quote: str
     verified: bool
     support_type: str
-    confidence: float
+    confidence: float | None = None
+    retrieval_score: float | None = None
+    support_score: float | None = None
     source_location: AgentSourceLocation
+    source_url: str | None = None
 
 
 class AgentClaimEvidence(BaseModel):
     citation_key: str
+    paper_id: str | None = None
+    paper_title: str | None = None
     evidence_id: str
     representation_id: str | None = None
     quote: str
+    context: str | None = None
+    retrieval_score: float | None = None
+    support_score: float | None = None
+    support_type: str | None = None
     source_location: AgentSourceLocation
+    source_url: str | None = None
+    asset_refs: list[AgentAssetRef] = Field(default_factory=list)
+
+
+class AgentDebugCandidate(BaseModel):
+    evidence_id: str
+    representation_id: str | None = None
+    paper_id: str | None = None
+    retrieval_score: float | None = None
+    support_score: float | None = None
+    verdict: str
+    support_type: str | None = None
+    reason: str
+    discard_reason: str | None = None
 
 
 class AgentGroundedClaim(BaseModel):
     claim_id: str
     claim_text: str
+    order: int | None = None
+    start_char: int | None = None
+    end_char: int | None = None
     verdict: Literal["verified", "partially_supported", "contradicted", "unverified"]
     support_type: str
     citation_keys: list[str] = Field(default_factory=list)
     evidence: list[AgentClaimEvidence] = Field(default_factory=list)
     reason: str
     best_score: float | None = None
+    debug_candidates: list[AgentDebugCandidate] | None = None
+
+
+class AgentTraceSummary(BaseModel):
+    trace_id: str
+    claims_total: int
+    verified: int = 0
+    partially_supported: int = 0
+    contradicted: int = 0
+    unverified: int = 0
+    search_calls: int = 0
+    content_calls: int = 0
+    model_calls: int = 0
+    verifier: str = "llm"
+    citations_assigned: int = 0
+    elapsed_ms: int = 0
 
 
 class AgentCitationGroundingResponse(AgentApiMeta):
-    schema_version: str = "citation_grounding.v1"
+    schema_version: str = "citation_grounding.v2"
     grounded_answer: str
     claims: list[AgentGroundedClaim] = Field(default_factory=list)
+    citations: list[AgentGroundedCitation] = Field(default_factory=list)
+    unverified_claims: list[str] = Field(default_factory=list)
+    trace_summary: AgentTraceSummary | None = None
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 

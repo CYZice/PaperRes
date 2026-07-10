@@ -52,6 +52,11 @@ class SourceLocation(BaseModel):
 AgentSourceLocation = SourceLocation
 
 
+class AgentEvidenceSourceRef(BaseModel):
+    paper_id: str
+    page: int | None = None
+
+
 class PaperBrief(BaseModel):
     paper_id: str
     title: str | None = None
@@ -64,18 +69,21 @@ class PaperBrief(BaseModel):
 class AssetRef(BaseModel):
     asset_id: str
     asset_type: str
+    variant: str | None = None
+    mime_type: str | None = None
     label: str | None = None
     file_name: str | None = None
-    evidence_id: str
-    resource_api: str
-    download_available: bool = False
+    evidence_id: str | None = None
+    resource_api: str | None = None
+    download_url: str | None = None
+    download_available: bool | None = None
 
 
 AgentAssetRef = AssetRef
 
 
 class AgentIncludeOptions(BaseModel):
-    paper_metadata: bool = True
+    paper_metadata: bool = False
     score_breakdown: bool = False
     assets: bool = True
 
@@ -92,20 +100,25 @@ class AgentEvidenceSearchRequest(BaseModel):
     max_per_paper: int | None = Field(default=3, ge=1, le=50)
     diversify_by_paper: bool = True
     include: AgentIncludeOptions = Field(default_factory=AgentIncludeOptions)
+    debug: bool = False
+    include_source_detail: bool = False
+    include_internal: bool = False
 
 
 class EvidenceHit(BaseModel):
-    paper: PaperBrief
-    paper_id: str
-    paper_title: str | None = None
     evidence_id: str
-    representation_id: str
-    repr_type: str
-    chunk: str
-    quote: str
-    score: float
-    section: str | None = None
     modality: str
+    snippet: str
+    score: float
+    source: AgentEvidenceSourceRef
+    paper: PaperBrief | None = None
+    paper_id: str | None = None
+    paper_title: str | None = None
+    representation_id: str | None = None
+    repr_type: str | None = None
+    chunk: str | None = None
+    quote: str | None = None
+    section: str | None = None
     block_type: str | None = None
     retrieval_scope: str | None = None
     retrieval_policy: str | None = None
@@ -113,11 +126,11 @@ class EvidenceHit(BaseModel):
     page: int | None = None
     bbox: list[float] | None = None
     block_order: int | None = None
-    source_location: AgentSourceLocation
-    confidence: Literal["high", "medium", "low"] = "low"
+    source_location: AgentSourceLocation | None = None
+    confidence: Literal["high", "medium", "low"] | None = None
     score_breakdown: dict | None = None
-    content_url: str
-    source_url: str
+    content_url: str | None = None
+    source_url: str | None = None
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
 
 
@@ -147,24 +160,27 @@ class AgentCurrentEvidence(BaseModel):
     page: int | None = None
     bbox: list[float] | None = None
     modality: str | None = None
-    source_location: AgentSourceLocation
+    source_location: AgentSourceLocation | None = None
 
 
 class AgentContentResponse(AgentApiMeta):
     schema_version: str = "agent_content.v1"
-    paper: PaperBrief
-    paper_id: str
-    paper_title: str | None = None
     evidence_id: str
+    modality: str | None = None
+    quote: str
+    paper: PaperBrief | None = None
+    paper_id: str | None = None
+    paper_title: str | None = None
     strategy: str = "block"
-    current: AgentCurrentEvidence
+    current: AgentCurrentEvidence | None = None
     before_blocks: list[EvidenceNeighborBlock] = Field(default_factory=list)
     after_blocks: list[EvidenceNeighborBlock] = Field(default_factory=list)
     reference_sentences: list[EvidenceReferenceSentence] = Field(default_factory=list)
     spatial_neighbors: list[EvidenceSpatialNeighbor] = Field(default_factory=list)
+    related_evidence_refs: list[dict] = Field(default_factory=list)
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
     context_text: str
-    context_hash: str
+    context_hash: str | None = None
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -182,6 +198,9 @@ class AgentEvidencePackRequest(BaseModel):
     need_references: bool = True
     need_content: bool = True
     max_tokens: int | None = Field(default=6000, ge=100)
+    debug: bool = False
+    include_source_detail: bool = False
+    include_internal: bool = False
 
 
 class AgentEvidencePackItem(BaseModel):
@@ -189,21 +208,22 @@ class AgentEvidencePackItem(BaseModel):
     claim: str | None = None
     query: str | None = None
     citation_key: str
-    paper_id: str
+    paper_id: str | None = None
     paper_title: str | None = None
     evidence_id: str
-    representation_id: str
-    repr_type: str
+    representation_id: str | None = None
+    repr_type: str | None = None
     quote: str
     usable_summary: str
     support_type: str
-    confidence: float
-    verified: bool
+    source: AgentEvidenceSourceRef
+    confidence: float | None = None
+    verified: bool | None = None
     section: str | None = None
     modality: str
     page: int | None = None
     bbox: list[float] | None = None
-    source_location: AgentSourceLocation
+    source_location: AgentSourceLocation | None = None
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
 
 
@@ -280,7 +300,11 @@ class AgentCitationGroundingResponse(AgentApiMeta):
 
 class AgentSourceHighlight(BaseModel):
     page: int | None = None
+    page_index: int | None = None
     bbox: list[float] | None = None
+    bbox_normalized: list[float] | None = None
+    bbox_format: str | None = None
+    page_size: list[float] | None = None
 
 
 class AgentSourceResponse(AgentApiMeta):
@@ -297,7 +321,7 @@ class AgentSourceResponse(AgentApiMeta):
     bbox_normalized: list[float] | None = None
     page_size: list[float] | None = None
     quote: str
-    source_location: AgentSourceLocation
+    source_location: AgentSourceLocation | None = None
     asset_refs: list[AgentAssetRef] = Field(default_factory=list)
     highlight: AgentSourceHighlight
     warnings: list[str] = Field(default_factory=list)
@@ -307,12 +331,14 @@ class AgentResourceResponse(AgentApiMeta):
     schema_version: str = "resource.v1"
     asset_id: str
     asset_type: str | None = None
+    variant: str | None = None
     evidence_id: str | None = None
     paper_id: str | None = None
     label: str | None = None
     mime_type: str | None = None
     file_name: str | None = None
     download_url: str | None = None
+    download_available: bool = False
     source_location: AgentSourceLocation | None = None
     capabilities: list[AgentCapabilityInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

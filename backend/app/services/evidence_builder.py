@@ -1,4 +1,6 @@
+import html
 import json
+import mimetypes
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +16,7 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
+from app.models.resource_asset import ResourceAsset
 from app.schemas.evidence import EvidenceBuildResponse
 from app.services.artifact_manifest import file_sha256, stable_hash
 from app.services.document_structure_fusion import DocumentIR, DocumentStructureFusionService
@@ -133,6 +136,7 @@ class EvidenceBuilderService:
             self.db.execute(
                 delete(CitationContext).where(CitationContext.paper_id == paper.paper_id)
             )
+        self.db.execute(delete(ResourceAsset).where(ResourceAsset.paper_id == paper.paper_id))
         self.db.execute(
             delete(EvidenceEmbedding).where(
                 EvidenceEmbedding.representation_id.in_(paper_representation_ids)
@@ -148,6 +152,7 @@ class EvidenceBuilderService:
             self.db.add(unit)
         for representation in representations:
             self.db.add(representation)
+        self._register_assets(paper, units, parsed_dir)
         if document_ir is not None:
             self._refresh_grobid_links(paper, parsed_dir)
 
@@ -483,6 +488,209 @@ class EvidenceBuilderService:
             "asset_sha256": None,
             "asset_type": asset_type,
         }
+
+    def _register_assets(
+        self, paper: Paper, units: list[EvidenceUnit], parsed_dir: Path
+    ) -> None:
+        pdf_relative = self._relative_to_storage(Path(paper.pdf_path)) if paper.pdf_path else None
+        if pdf_relative:
+            self.db.add(
+                ResourceAsset(
+                    asset_id=self._asset_id(paper.paper_id, None, "pdf", "original"),
+                    paper_id=paper.paper_id,
+                    evidence_id=None,
+                    asset_type="pdf",
+                    variant="original",
+                    mime_type="application/pdf",
+                    relative_path=pdf_relative,
+                    file_name=Path(pdf_relative).name,
+                )
+            )
+
+        for unit in units:
+            metadata = unit.evidence_metadata or {}
+            bbox_normalized = metadata.get("bbox_normalized")
+            if unit.modality == "figure" and unit.asset_path:
+                relative = self._asset_relative_path(parsed_dir, unit.asset_path)
+                mime_type = self._image_mime(relative or unit.asset_path)
+                if relative and mime_type:
+                    self.db.add(
+                        self._asset(
+                            unit,
+                            asset_type="figure",
+                            variant="original",
+                            mime_type=mime_type,
+                            relative_path=relative,
+                            bbox_normalized=bbox_normalized,
+                        )
+                    )
+            elif unit.modality == "table":
+                markdown = self._table_markdown(unit.content)
+                if markdown.strip():
+                    self.db.add(
+                        self._asset(
+                            unit,
+                            asset_type="table",
+                            variant="markdown",
+                            mime_type="text/markdown",
+                            content_text=markdown,
+                            bbox_normalized=bbox_normalized,
+                        )
+                    )
+                    self.db.add(
+                        self._asset(
+                            unit,
+                            asset_type="table",
+                            variant="html",
+                            mime_type="text/html",
+                            content_text=self._table_html(unit.content, markdown),
+                            bbox_normalized=bbox_normalized,
+                        )
+                    )
+            elif unit.modality == "formula":
+                latex = self._formula_latex(unit)
+                if latex.strip():
+                    self.db.add(
+                        self._asset(
+                            unit,
+                            asset_type="formula",
+                            variant="latex",
+                            mime_type="text/x-latex",
+                            content_text=latex,
+                            bbox_normalized=bbox_normalized,
+                        )
+                    )
+
+    def _asset(
+        self,
+        unit: EvidenceUnit,
+        asset_type: str,
+        variant: str,
+        mime_type: str,
+        relative_path: str | None = None,
+        content_text: str | None = None,
+        bbox_normalized: Any = None,
+    ) -> ResourceAsset:
+        return ResourceAsset(
+            asset_id=self._asset_id(unit.paper_id, unit.evidence_id, asset_type, variant),
+            paper_id=unit.paper_id,
+            evidence_id=unit.evidence_id,
+            asset_type=asset_type,
+            variant=variant,
+            mime_type=mime_type,
+            relative_path=relative_path,
+            content_text=content_text,
+            source_page=unit.page,
+            bbox_normalized=(
+                bbox_normalized if self._valid_bbox_normalized(bbox_normalized) else None
+            ),
+            file_name=self._asset_file_name(unit, asset_type, variant, mime_type, relative_path),
+        )
+
+    def _asset_id(
+        self, paper_id: str, evidence_id: str | None, asset_type: str, variant: str
+    ) -> str:
+        key = f"{paper_id}:{evidence_id or 'paper'}:{asset_type}:{variant}"
+        return f"asset_{stable_hash(key)[:24]}"
+
+    def _asset_file_name(
+        self,
+        unit: EvidenceUnit,
+        asset_type: str,
+        variant: str,
+        mime_type: str,
+        relative_path: str | None,
+    ) -> str:
+        if relative_path and asset_type == "figure":
+            return Path(relative_path).name
+        extension = {
+            "text/markdown": ".md",
+            "text/html": ".html",
+            "text/x-latex": ".tex",
+            "text/plain": ".txt",
+        }.get(mime_type, "")
+        return f"{unit.paper_id}_{unit.evidence_id}_{asset_type}_{variant}{extension}"
+
+    def _relative_to_storage(self, path: Path) -> str | None:
+        candidate = path.resolve()
+        try:
+            return candidate.relative_to(self.storage_root).as_posix()
+        except ValueError:
+            return None
+
+    def _asset_relative_path(self, parsed_dir: Path, asset_path: str) -> str | None:
+        normalized = asset_path.replace("\\", "/").lstrip("/")
+        candidate = (parsed_dir / normalized).resolve()
+        try:
+            candidate.relative_to(parsed_dir.resolve())
+        except ValueError:
+            return None
+        return self._relative_to_storage(candidate)
+
+    def _image_mime(self, path: str) -> str | None:
+        mime_type = mimetypes.guess_type(path)[0]
+        return mime_type if mime_type in {"image/png", "image/jpeg"} else None
+
+    def _table_markdown(self, content: str | None) -> str:
+        text = (content or "").strip()
+        data = self._json_object(text)
+        if not data:
+            return text
+        headers = data.get("headers") or data.get("columns")
+        rows = data.get("rows") or data.get("data")
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            return text
+        header = [str(item) for item in headers]
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "| " + " | ".join("---" for _ in header) + " |",
+        ]
+        for row in rows:
+            values = self._table_row_values(row, header)
+            lines.append("| " + " | ".join(str(item) for item in values) + " |")
+        return "\n".join(lines)
+
+    def _table_html(self, content: str | None, markdown: str) -> str:
+        text = (content or "").strip()
+        data = self._json_object(text)
+        headers = data.get("headers") or data.get("columns") if data else None
+        rows = data.get("rows") or data.get("data") if data else None
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            return f"<pre>{html.escape(markdown)}</pre>"
+        head = "".join(f"<th>{html.escape(str(item))}</th>" for item in headers)
+        body_rows = []
+        for row in rows:
+            values = self._table_row_values(row, headers)
+            body_rows.append(
+                "<tr>"
+                + "".join(f"<td>{html.escape(str(item))}</td>" for item in values)
+                + "</tr>"
+            )
+        return (
+            f"<table><thead><tr>{head}</tr></thead>"
+            f"<tbody>{''.join(body_rows)}</tbody></table>"
+        )
+
+    def _table_row_values(self, row: Any, headers: list) -> list:
+        if isinstance(row, list):
+            return row
+        if isinstance(row, dict):
+            return [row.get(key) for key in headers]
+        return [row]
+
+    def _formula_latex(self, unit: EvidenceUnit) -> str:
+        metadata = unit.evidence_metadata or {}
+        latex = metadata.get("latex") or metadata.get("math_content")
+        return str(latex or unit.content or "")
+
+    def _valid_bbox_normalized(self, value: Any) -> bool:
+        if not isinstance(value, list) or len(value) != 4:
+            return False
+        try:
+            x0, y0, x1, y1 = [float(item) for item in value]
+        except (TypeError, ValueError):
+            return False
+        return 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1
 
     def _weak_representation(
         self, evidence: EvidenceUnit, text: str

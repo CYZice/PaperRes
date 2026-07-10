@@ -7,6 +7,7 @@ from app.main import app
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
+from app.models.resource_asset import ResourceAsset
 from app.schemas.agent import AgentEvidencePackRequest
 from app.services.agent_api_service import AgentApiService
 from app.services.model_gateway import FakeModelGateway
@@ -32,19 +33,31 @@ class FakeScalars:
     def all(self):
         return self.rows
 
+    def first(self):
+        return self.rows[0] if self.rows else None
+
 
 class FakeSession:
-    def __init__(self, evidence=None, representations=None, papers=None, rows=None) -> None:
+    def __init__(
+        self, evidence=None, representations=None, papers=None, rows=None, assets=None
+    ) -> None:
         self.evidence = {item.evidence_id: item for item in evidence or []}
         self.representations = representations or []
         self.papers = {item.paper_id: item for item in papers or []}
         self.rows = rows or []
+        self.assets = {item.asset_id: item for item in assets or []}
 
     def execute(self, statement):
         return FakeResult(self.rows)
 
     def scalars(self, statement):
         text = str(statement)
+        if "resource_assets" in text:
+            rows = list(self.assets.values())
+            for evidence_id in self.evidence:
+                if evidence_id in text:
+                    rows = [item for item in rows if item.evidence_id == evidence_id]
+            return FakeScalars(rows)
         if "evidence_representations" in text:
             return FakeScalars(self.representations)
         return FakeScalars(list(self.evidence.values()))
@@ -57,6 +70,8 @@ class FakeSession:
             return self.evidence.get(item_id)
         if model is Paper:
             return self.papers.get(item_id)
+        if model is ResourceAsset:
+            return self.assets.get(item_id)
         return None
 
 
@@ -85,7 +100,11 @@ def make_evidence(
         exclude_from_retrieval=False,
         render_policy="visible",
         evidence_metadata=metadata
-        or {"retrieval_scope": "scientific", "retrieval_policy": "default_include"},
+        or {
+            "retrieval_scope": "scientific",
+            "retrieval_policy": "default_include",
+            "bbox_normalized": [0.1, 0.2, 0.3, 0.4],
+        },
     )
 
 
@@ -103,6 +122,25 @@ def make_representation(
         status="success",
         is_active=True,
         indexable=True,
+    )
+
+
+def make_asset(
+    evidence_id: str = "e1",
+    asset_id: str | None = None,
+    asset_type: str = "figure",
+    variant: str = "original",
+    mime_type: str = "image/png",
+):
+    return ResourceAsset(
+        asset_id=asset_id or f"asset_{evidence_id}_{variant}",
+        paper_id="paper_1",
+        evidence_id=evidence_id,
+        asset_type=asset_type,
+        variant=variant,
+        mime_type=mime_type,
+        relative_path="parsed/paper_1/images/fig.png",
+        file_name="fig.png",
     )
 
 
@@ -150,7 +188,7 @@ def override_db(db):
     return _override
 
 
-def test_agent_search_returns_source_location(monkeypatch) -> None:
+def test_agent_search_returns_lightweight_hit(monkeypatch) -> None:
     db = make_db()
     monkeypatch.setattr(agent_routes, "get_settings", make_settings)
     app.dependency_overrides[get_db] = override_db(db)
@@ -168,13 +206,17 @@ def test_agent_search_returns_source_location(monkeypatch) -> None:
     assert body["schema_version"] == "agent_search.v1"
     assert body["request_id"] == "req_test"
     hit = body["hits"][0]
-    assert hit["paper"]["paper_id"] == "paper_1"
     assert hit["evidence_id"] == "e1"
-    assert hit["paper_title"] == "Paper Title"
-    assert hit["source_location"]["page"] == 3
-    assert hit["source_location"]["bbox"] == [1, 2, 3, 4]
-    assert hit["content_url"].startswith("/api/v1/agent/content")
-    assert hit["source_url"] == "/api/v1/agent/source/e1"
+    assert hit["snippet"] == "alpha result text"
+    assert hit["source"] == {"paper_id": "paper_1", "page": 3}
+    assert "paper" not in hit
+    assert "representation_id" not in hit
+    assert "chunk" not in hit
+    assert "quote" not in hit
+    assert "source_location" not in hit
+    assert "bbox" not in hit
+    assert "content_url" not in hit
+    assert "source_url" not in hit
 
 
 def test_old_agent_route_is_removed() -> None:
@@ -200,20 +242,26 @@ def test_agent_content_pack_and_source(monkeypatch) -> None:
     assert content.status_code == 200
     content_body = content.json()
     assert content_body["schema_version"] == "agent_content.v1"
-    assert content_body["current"]["source_location"]["evidence_id"] == "e1"
+    assert content_body["evidence_id"] == "e1"
+    assert content_body["quote"] == "alpha result text"
     assert "alpha result text" in content_body["context_text"]
+    assert "current" not in content_body
+    assert "context_hash" not in content_body
     assert pack.status_code == 200
     pack_body = pack.json()
     assert pack_body["schema_version"] == "evidence_pack.v2"
-    assert pack_body["items"][0]["confidence"] == 1.0
     assert "### [E1]" in pack_body["evidence_markdown"]
-    assert pack_body["items"][0]["source_location"]["evidence_id"] == "e1"
+    assert pack_body["items"][0]["source"] == {"paper_id": "paper_1", "page": 3}
+    assert "source_location" not in pack_body["items"][0]
+    assert "confidence" not in pack_body["items"][0]
     assert pack_body["coverage"]["used_items"] == 1
     assert source.status_code == 200
     source_body = source.json()
     assert source_body["schema_version"] == "source.v1"
-    assert source_body["source_location"]["bbox"] == [1, 2, 3, 4]
-    assert source_body["highlight"]["bbox"] == [1, 2, 3, 4]
+    assert source_body["highlight"]["bbox_normalized"] == [0.1, 0.2, 0.3, 0.4]
+    assert "source_location" not in source_body
+    assert "bbox" not in source_body
+    assert "bbox_format" not in source_body
 
 
 def test_agent_citation_grounding_marks_unverified(monkeypatch) -> None:
@@ -332,7 +380,7 @@ def test_agent_search_diversifies_and_enforces_max_per_paper(monkeypatch) -> Non
 
     assert response.status_code == 200
     body = response.json()
-    assert [hit["paper_id"] for hit in body["hits"]] == ["paper_1", "paper_2"]
+    assert [hit["source"]["paper_id"] for hit in body["hits"]] == ["paper_1", "paper_2"]
     assert "PARTIAL_DIVERSITY" in body["warnings"]
 
 
@@ -393,6 +441,7 @@ def test_agent_content_uses_caption_quote_and_temporary_asset_ref(monkeypatch) -
         representations=[make_representation("fig1", "Figure 3. Accuracy improves.")],
         papers=[Paper(paper_id="paper_1", title="Paper Title")],
         rows=[(figure, make_representation("fig1"), 0.0)],
+        assets=[make_asset("fig1", asset_id="asset_fig1")],
     )
     monkeypatch.setattr(agent_routes, "get_settings", make_settings)
     app.dependency_overrides[get_db] = override_db(db)
@@ -405,10 +454,13 @@ def test_agent_content_uses_caption_quote_and_temporary_asset_ref(monkeypatch) -
 
     assert response.status_code == 200
     body = response.json()
-    assert body["current"]["quote"] == "Figure 3. Accuracy improves."
-    assert "json" not in body["current"]["quote"]
-    assert body["current"]["quote"] in body["context_text"]
-    assert body["asset_refs"][0]["download_available"] is False
+    assert body["quote"] == "Figure 3. Accuracy improves."
+    assert "json" not in body["quote"]
+    assert body["quote"] in body["context_text"]
+    assert body["asset_refs"][0]["asset_id"] == "asset_fig1"
+    assert body["asset_refs"][0]["mime_type"] == "image/png"
+    assert "download_available" not in body["asset_refs"][0]
+    assert "download_url" not in body["asset_refs"][0]
 
 
 def test_agent_table_quote_avoids_raw_json(monkeypatch) -> None:
@@ -434,7 +486,7 @@ def test_agent_table_quote_avoids_raw_json(monkeypatch) -> None:
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
-    quote = response.json()["current"]["quote"]
+    quote = response.json()["quote"]
     assert quote == "Table columns: Metric, Score"
     assert "headers" not in quote
 
@@ -456,8 +508,11 @@ def test_evidence_pack_query_mode_uses_query_id_and_null_claim(monkeypatch) -> N
     item = body["items"][0]
     assert body["schema_version"] == "evidence_pack.v2"
     assert item["claim_id"] == "query_001"
-    assert item["claim"] is None
+    assert "claim" not in item
     assert item["query"] == "What is the main result?"
+    assert item["source"] == {"paper_id": "paper_1", "page": 3}
+    assert "representation_id" not in item
+    assert "bbox" not in item
     assert "### [E1]" in body["evidence_markdown"]
 
 
@@ -470,7 +525,7 @@ def test_evidence_pack_marks_background_as_weak_support() -> None:
     )
 
     response = service.evidence_pack(
-        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1)
+        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1, debug=True)
     )
 
     assert response.schema_version == "evidence_pack.v2"
@@ -495,7 +550,7 @@ def test_evidence_pack_direct_below_verification_threshold_is_not_verified() -> 
     )
 
     response = service.evidence_pack(
-        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1)
+        AgentEvidencePackRequest(mode="claims", claims=["alpha claim"], top_k=1, debug=True)
     )
 
     assert response.items[0].support_type == "direct"

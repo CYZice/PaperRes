@@ -179,6 +179,23 @@ blockquote {
   color: #332f27;
 }
 
+.asset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.asset-actions button {
+  min-height: 30px;
+  padding: 0 10px;
+}
+
+.asset-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .error {
   color: #a33a2b;
   margin-bottom: 12px;

@@ -18,6 +18,7 @@ from app.schemas.agent import (
     AgentContentResponse,
     AgentCurrentEvidence,
     AgentEvidenceHit,
+    AgentEvidenceSourceRef,
     AgentEvidencePackCoverage,
     AgentEvidencePackItem,
     AgentEvidencePackRequest,
@@ -31,6 +32,7 @@ from app.schemas.agent import (
     PaperBrief,
 )
 from app.schemas.evidence import ContextPackRequest, EvidenceFilters, EvidenceSearchRequest
+from app.services.asset_registry_service import AssetRegistryService
 from app.services.citation_service import CitationNotFoundError, CitationService
 from app.services.context_pack_service import evidence_quote
 from app.services.evidence_context_builder import EvidenceContextBuilder
@@ -105,7 +107,10 @@ class AgentApiService:
                 self._hit(
                     item,
                     include_assets=request.include.assets,
-                    include_score_breakdown=request.include.score_breakdown,
+                    include_paper_metadata=request.include.paper_metadata,
+                    debug=request.debug or request.include.score_breakdown,
+                    include_source_detail=request.include_source_detail,
+                    include_score_breakdown=request.include.score_breakdown or request.debug,
                 )
             )
             if len(hits) >= request.top_k:
@@ -140,6 +145,9 @@ class AgentApiService:
         before: int = 2,
         after: int = 2,
         include_assets: bool = True,
+        debug: bool = False,
+        include_source_detail: bool = False,
+        include_internal: bool = False,
         request_id: str | None = None,
     ) -> AgentContentResponse:
         data = EvidenceContextBuilder(self.db).build_for_evidence(
@@ -157,22 +165,28 @@ class AgentApiService:
         context_hash = sha256(context_text.encode("utf-8")).hexdigest()
         return AgentContentResponse(
             request_id=request_id or self._request_id(),
-            paper=self._paper_brief(paper, evidence.paper_id),
+            paper=self._paper_brief(paper, evidence.paper_id) if debug else None,
             paper_id=evidence.paper_id,
-            paper_title=paper.title if paper else data.get("paper_title"),
+            paper_title=(paper.title if paper else data.get("paper_title")) if debug else None,
             evidence_id=evidence_id,
-            current=AgentCurrentEvidence(
-                evidence_id=evidence_id,
-                representation_id=None,
-                quote=quote,
-                section=data.get("section") or evidence.section,
-                section_path=self._section_path(evidence),
-                label=data.get("label"),
-                caption=data.get("caption"),
-                page=evidence.page,
-                bbox=evidence.bbox,
-                modality=evidence.modality,
-                source_location=source_location,
+            modality=evidence.modality,
+            quote=quote,
+            current=(
+                AgentCurrentEvidence(
+                    evidence_id=evidence_id,
+                    representation_id=None,
+                    quote=quote,
+                    section=data.get("section") or evidence.section,
+                    section_path=self._section_path(evidence),
+                    label=data.get("label"),
+                    caption=data.get("caption"),
+                    page=evidence.page,
+                    bbox=evidence.bbox if include_source_detail else None,
+                    modality=evidence.modality,
+                    source_location=source_location,
+                )
+                if debug or include_source_detail or include_internal
+                else None
             ),
             before_blocks=data.get("before_blocks", []),
             after_blocks=data.get("after_blocks", []),
@@ -180,7 +194,7 @@ class AgentApiService:
             spatial_neighbors=data.get("spatial_neighbors", []),
             asset_refs=self._asset_refs(evidence) if include_assets else [],
             context_text=context_text,
-            context_hash=context_hash,
+            context_hash=context_hash if debug else None,
             capabilities=[
                 AgentCapabilityInfo(
                     name="context_window",
@@ -226,6 +240,8 @@ class AgentApiService:
                     scope=request.scope,
                     intent=request.intent,
                     score_threshold=0.0,
+                    debug=True,
+                    include_source_detail=True,
                 ),
                 request_id=request_id,
             )
@@ -285,7 +301,14 @@ class AgentApiService:
             warnings=[],
         )
 
-    def source(self, evidence_id: str, request_id: str | None = None) -> AgentSourceResponse:
+    def source(
+        self,
+        evidence_id: str,
+        debug: bool = False,
+        include_source_detail: bool = False,
+        include_internal: bool = False,
+        request_id: str | None = None,
+    ) -> AgentSourceResponse:
         try:
             citation = CitationService(self.db, self.settings).resolve(evidence_id)
         except CitationNotFoundError as exc:
@@ -297,21 +320,29 @@ class AgentApiService:
             evidence_id=citation.evidence_id,
             paper_id=citation.paper_id,
             paper_title=paper.title if paper else None,
-            pdf_path=citation.pdf_path,
+            pdf_path=citation.pdf_path if include_internal else None,
             pdf_url=citation.pdf_url,
-            page=citation.page,
-            page_index=citation.page_index,
-            bbox=citation.bbox,
-            bbox_format=citation.bbox_format,
-            bbox_normalized=citation.bbox_normalized,
-            page_size=citation.page_size,
+            page=citation.page if include_source_detail else None,
+            page_index=citation.page_index if include_source_detail else None,
+            bbox=citation.bbox if include_source_detail else None,
+            bbox_format=citation.bbox_format if include_source_detail else None,
+            bbox_normalized=citation.bbox_normalized if include_source_detail else None,
+            page_size=citation.page_size if include_source_detail else None,
             quote=citation.quote,
-            source_location=self._source_location(
-                evidence,
-                bbox_normalized=citation.bbox_normalized,
+            source_location=(
+                self._source_location(evidence, bbox_normalized=citation.bbox_normalized)
+                if debug or include_source_detail or include_internal
+                else None
             ),
             asset_refs=self._asset_refs(evidence),
-            highlight=AgentSourceHighlight(page=citation.page, bbox=citation.bbox),
+            highlight=AgentSourceHighlight(
+                page=citation.page,
+                page_index=citation.page_index,
+                bbox=citation.bbox if include_source_detail else None,
+                bbox_normalized=citation.bbox_normalized,
+                bbox_format=citation.bbox_format if include_source_detail else None,
+                page_size=citation.page_size if include_source_detail else None,
+            ),
             warnings=[],
         )
 
@@ -360,24 +391,29 @@ class AgentApiService:
                     claim=claim,
                     query=query_text,
                     citation_key="[E0]",
-                    paper_id=item.paper_id,
-                    paper_title=item.paper_title,
+                    paper_id=item.paper_id if request.debug else None,
+                    paper_title=item.paper_title if request.debug else None,
                     evidence_id=item.evidence_id,
-                    representation_id=item.representation_id,
-                    repr_type=item.repr_type,
+                    representation_id=item.representation_id if request.debug else None,
+                    repr_type=item.repr_type if request.debug else None,
                     quote=self._build_source_quote(evidence),
                     usable_summary=item.usable_summary,
                     support_type=support_type,
-                    confidence=item.score,
+                    source=AgentEvidenceSourceRef(paper_id=item.paper_id, page=item.page),
+                    confidence=item.score if request.debug else None,
                     verified=(
                         support_type == "direct" and item.score >= VERIFICATION_THRESHOLD
+                        if request.debug
+                        else None
                     ),
-                    section=item.section,
+                    section=item.section if request.debug else None,
                     modality=item.modality,
-                    page=item.page,
-                    bbox=evidence.bbox,
-                    source_location=self._source_location(
-                        evidence, representation_id=item.representation_id
+                    page=item.page if request.include_source_detail else None,
+                    bbox=evidence.bbox if request.include_source_detail else None,
+                    source_location=(
+                        self._source_location(evidence, representation_id=item.representation_id)
+                        if request.debug or request.include_source_detail or request.include_internal
+                        else None
                     ),
                     asset_refs=self._asset_refs(evidence),
                 )
@@ -475,6 +511,9 @@ class AgentApiService:
     def _hit(
         self,
         item,
+        include_paper_metadata: bool = False,
+        debug: bool = False,
+        include_source_detail: bool = False,
         include_assets: bool = True,
         include_score_breakdown: bool = False,
     ) -> AgentEvidenceHit:
@@ -482,28 +521,33 @@ class AgentApiService:
         paper = self.db.get(Paper, item.paper_id)
         confidence = self._confidence(item.score)
         return AgentEvidenceHit(
-            paper=self._paper_brief(paper, item.paper_id),
-            paper_id=item.paper_id,
-            paper_title=paper.title if paper else None,
             evidence_id=item.evidence_id,
-            representation_id=item.representation_id,
-            repr_type=item.repr_type,
-            chunk=item.representation_text,
-            quote=self._build_source_quote(evidence),
-            score=item.score,
-            section=item.section,
             modality=item.modality,
-            block_type=item.block_type,
-            retrieval_scope=item.retrieval_scope,
-            retrieval_policy=item.retrieval_policy,
-            semantic_role=item.semantic_role,
-            page=item.page,
-            bbox=evidence.bbox,
-            block_order=evidence.block_order,
-            source_location=self._source_location(
-                evidence, representation_id=item.representation_id
+            snippet=item.representation_text,
+            score=item.score,
+            source=AgentEvidenceSourceRef(paper_id=item.paper_id, page=item.page),
+            asset_refs=self._asset_refs(evidence) if include_assets else [],
+            paper=self._paper_brief(paper, item.paper_id) if include_paper_metadata else None,
+            paper_id=item.paper_id if debug else None,
+            paper_title=paper.title if paper and include_paper_metadata else None,
+            representation_id=item.representation_id if debug else None,
+            repr_type=item.repr_type if debug else None,
+            chunk=item.representation_text if debug else None,
+            quote=self._build_source_quote(evidence) if debug else None,
+            section=item.section if debug else None,
+            block_type=item.block_type if debug else None,
+            retrieval_scope=item.retrieval_scope if debug else None,
+            retrieval_policy=item.retrieval_policy if debug else None,
+            semantic_role=item.semantic_role if debug else None,
+            page=item.page if include_source_detail else None,
+            bbox=evidence.bbox if include_source_detail else None,
+            block_order=evidence.block_order if debug else None,
+            source_location=(
+                self._source_location(evidence, representation_id=item.representation_id)
+                if debug or include_source_detail
+                else None
             ),
-            confidence=confidence,
+            confidence=confidence if debug else None,
             score_breakdown=(
                 {
                     "dense_score": item.score,
@@ -514,9 +558,12 @@ class AgentApiService:
                 if include_score_breakdown
                 else None
             ),
-            content_url=f"/api/v1/agent/content?evidence_id={item.evidence_id}&before=2&after=2",
-            source_url=f"/api/v1/agent/source/{item.evidence_id}",
-            asset_refs=self._asset_refs(evidence) if include_assets else [],
+            content_url=(
+                f"/api/v1/agent/content?evidence_id={item.evidence_id}&before=2&after=2"
+                if debug
+                else None
+            ),
+            source_url=f"/api/v1/agent/source/{item.evidence_id}" if debug else None,
         )
 
     def _source_location(
@@ -533,12 +580,15 @@ class AgentApiService:
             bbox=evidence.bbox,
             bbox_normalized=bbox_normalized,
             block_order=evidence.block_order,
-            asset_id=evidence.evidence_id if evidence.asset_path else None,
+            asset_id=self._primary_asset_id(evidence.evidence_id),
             asset_path=evidence.asset_path,
         )
 
     def _asset_refs(self, evidence: EvidenceUnit) -> list[AgentAssetRef]:
-        if not evidence.asset_path:
+        assets = AssetRegistryService(self.db, self.settings).list_assets_by_evidence(
+            evidence.evidence_id
+        )
+        if not assets:
             return []
         metadata = evidence.evidence_metadata or {}
         label = (
@@ -547,18 +597,19 @@ class AgentApiService:
             or metadata.get("section_title")
         )
         label = label if isinstance(label, str) else None
-        asset_id = f"virtual_asset_{evidence.evidence_id}"
         return [
             AgentAssetRef(
-                asset_id=asset_id,
-                asset_type=evidence.modality,
-                label=label,
-                file_name=evidence.asset_path,
-                evidence_id=evidence.evidence_id,
-                resource_api=f"/api/v1/agent/resources/{asset_id}",
-                download_available=False,
+                asset_id=asset.asset_id,
+                asset_type=asset.asset_type,
+                variant=asset.variant,
+                mime_type=asset.mime_type,
             )
+            for asset in assets
         ]
+
+    def _primary_asset_id(self, evidence_id: str) -> str | None:
+        assets = AssetRegistryService(self.db, self.settings).list_assets_by_evidence(evidence_id)
+        return assets[0].asset_id if assets else None
 
     def _paper_brief(self, paper: Paper | None, paper_id: str) -> PaperBrief:
         return PaperBrief(
@@ -612,18 +663,22 @@ class AgentApiService:
     def _markdown(self, items: list[AgentEvidencePackItem]) -> str:
         lines = []
         for item in items:
+            source = item.source
+            score_text = (
+                f"; confidence={item.confidence:.4f}" if item.confidence is not None else ""
+            )
             lines.append(
                 "\n".join(
                     [
-                        f"### {item.citation_key} {item.paper_title or item.paper_id}",
+                        f"### {item.citation_key} {item.paper_title or source.paper_id}",
                         f"- claim_id: {item.claim_id}",
                         f"- claim: {item.claim}",
                         f"- query: {item.query}",
                         f"- evidence_id: {item.evidence_id}",
-                        f"- source: paper={item.paper_id}, page={item.page}, bbox={item.bbox}",
+                        f"- source: paper={source.paper_id}, page={source.page}",
                         f"- quote: {item.quote}",
                         f"- summary: {item.usable_summary}",
-                        f"- support_type: {item.support_type}; confidence={item.confidence:.4f}",
+                        f"- support_type: {item.support_type}{score_text}",
                     ]
                 )
             )

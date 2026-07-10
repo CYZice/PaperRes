@@ -5,7 +5,13 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.config import get_settings
 from app.db.base import Base
-from app.models import evidence_embedding, evidence_unit, ingestion_task, paper  # noqa: F401
+from app.models import (  # noqa: F401
+    evidence_embedding,
+    evidence_unit,
+    ingestion_task,
+    paper,
+    resource_asset,
+)
 
 config = context.config
 

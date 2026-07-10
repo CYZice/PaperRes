@@ -9,6 +9,7 @@ from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
+from app.models.resource_asset import ResourceAsset
 from app.services.document_structure_fusion import DocumentIR, DocumentIRBlock
 from app.services.evidence_builder import EvidenceBuildError, EvidenceBuilderService
 
@@ -27,6 +28,7 @@ class FakeSession:
         self.task = task
         self.evidence = evidence or []
         self.representations = []
+        self.assets = []
         self.commits = 0
         self.deletes = 0
         self.executed_tables = []
@@ -55,6 +57,9 @@ class FakeSession:
         if text.startswith(f"delete from {EvidenceRepresentation.__tablename__}"):
             self.executed_tables.append(EvidenceRepresentation.__tablename__)
             self.representations = []
+        if text.startswith(f"delete from {ResourceAsset.__tablename__}"):
+            self.executed_tables.append(ResourceAsset.__tablename__)
+            self.assets = []
         if text.startswith(f"delete from {EvidenceUnit.__tablename__}"):
             self.executed_tables.append(EvidenceUnit.__tablename__)
             self.evidence = []
@@ -64,6 +69,8 @@ class FakeSession:
             self.evidence.append(obj)
         elif isinstance(obj, EvidenceRepresentation):
             self.representations.append(obj)
+        elif isinstance(obj, ResourceAsset):
+            self.assets.append(obj)
         elif isinstance(obj, IngestionTask):
             self.task = obj
 
@@ -111,7 +118,14 @@ def test_build_from_content_list_v2(tmp_path) -> None:
             ],
         ],
     )
-    paper = Paper(paper_id="paper_1", paper_metadata={"parsed_dir": str(parsed_dir)})
+    pdf_path = tmp_path / "pdfs" / "paper_1.pdf"
+    pdf_path.parent.mkdir(parents=True)
+    pdf_path.write_bytes(b"%PDF-")
+    paper = Paper(
+        paper_id="paper_1",
+        pdf_path=str(pdf_path),
+        paper_metadata={"parsed_dir": str(parsed_dir)},
+    )
     task = IngestionTask(task_id="task_1", paper_id="paper_1")
     db = FakeSession(paper=paper, task=task)
 
@@ -134,6 +148,10 @@ def test_build_from_content_list_v2(tmp_path) -> None:
     assert db.evidence[2].exclude_from_retrieval is False
     assert len(db.representations) == 3
     assert db.representations[0].text == "A paragraph."
+    assert any(item.asset_type == "pdf" for item in db.assets)
+    assert any(item.asset_type == "table" and item.variant == "markdown" for item in db.assets)
+    assert any(item.asset_type == "table" and item.variant == "html" for item in db.assets)
+    assert any(item.asset_type == "formula" and item.variant == "latex" for item in db.assets)
     assert task.status == "evidence_built"
 
 
@@ -263,6 +281,10 @@ def test_section_propagation_marks_back_matter_without_disabling_index(tmp_path)
 
 def test_figure_panels_inherit_caption_and_image_source_path(tmp_path) -> None:
     parsed_dir = tmp_path / "parsed" / "paper_1"
+    image_dir = parsed_dir / "images"
+    image_dir.mkdir(parents=True)
+    (image_dir / "panel-a.jpg").write_bytes(b"jpg")
+    (image_dir / "panel-b.jpg").write_bytes(b"jpg")
     write_json(
         parsed_dir / "content_list_v2.json",
         [
@@ -311,6 +333,9 @@ def test_figure_panels_inherit_caption_and_image_source_path(tmp_path) -> None:
     assert panel_b.evidence_metadata["figure_label"] == "Fig. 1"
     assert caption.evidence_metadata["figure_label"] == "Fig. 1"
     assert any(item.evidence_id == panel_a.evidence_id for item in db.representations)
+    figure_assets = [item for item in db.assets if item.asset_type == "figure"]
+    assert len(figure_assets) == 2
+    assert all(item.mime_type == "image/jpeg" for item in figure_assets)
 
 
 def test_section_heading_does_not_create_weak_representation(tmp_path) -> None:
@@ -523,11 +548,13 @@ def test_rebuild_is_idempotent(tmp_path) -> None:
     assert first.evidence_count == 1
     assert second.evidence_count == 1
     assert len(db.evidence) == 1
-    assert db.deletes == 6
+    assert db.deletes == 8
     assert db.executed_tables == [
+        "resource_assets",
         "evidence_embeddings",
         "evidence_representations",
         "evidence_units",
+        "resource_assets",
         "evidence_embeddings",
         "evidence_representations",
         "evidence_units",

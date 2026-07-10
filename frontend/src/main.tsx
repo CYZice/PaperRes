@@ -34,10 +34,22 @@ type Citation = {
   evidence_id: string;
   paper_id: string;
   pdf_url: string | null;
-  page: number | null;
-  page_index: number | null;
-  bbox_normalized: number[] | null;
+  page?: number | null;
+  page_index?: number | null;
   quote: string;
+  highlight: {
+    page: number | null;
+    page_index: number | null;
+    bbox_normalized: number[] | null;
+  };
+  asset_refs: AssetRef[];
+};
+
+type AssetRef = {
+  asset_id: string;
+  asset_type: string;
+  variant: string | null;
+  mime_type: string | null;
 };
 
 type EvidenceDetail = {
@@ -134,13 +146,13 @@ function App() {
     try {
       const safeId = encodeURIComponent(id.trim());
       const [data, detail] = await Promise.all([
-        requestJson<Citation>(`/citations/${safeId}`),
+        requestJson<Citation>(`/api/v1/agent/source/${safeId}`),
         requestJson<EvidenceDetail>(`/evidence/${safeId}`),
       ]);
       setCitation(data);
       setSelectedEvidence(detail);
       setEvidenceId(data.evidence_id);
-      setStatus(data.bbox_normalized ? "Citation resolved with highlight" : "Citation resolved");
+      setStatus(data.highlight?.bbox_normalized ? "Citation resolved with highlight" : "Citation resolved");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Citation resolve failed");
     }
@@ -404,7 +416,8 @@ function PdfPane({
             ? { Authorization: `Bearer ${apiToken.trim()}` }
             : undefined,
         }).promise;
-        const pageNumber = citation.page_index !== null ? citation.page_index + 1 : 1;
+        const pageIndex = citation.highlight?.page_index;
+        const pageNumber = pageIndex !== null && pageIndex !== undefined ? pageIndex + 1 : 1;
         const page = await document.getPage(pageNumber);
         const viewport = page.getViewport({ scale: 1.35 });
         const context = canvas.getContext("2d");
@@ -429,14 +442,14 @@ function PdfPane({
     };
   }, [apiBase, apiToken, citation]);
 
-  const box = citation?.bbox_normalized;
+  const highlightBox = citation?.highlight?.bbox_normalized;
   const highlight =
-    box && canvasSize.width
+    highlightBox && canvasSize.width
       ? {
-          left: `${box[0] * canvasSize.width}px`,
-          top: `${box[1] * canvasSize.height}px`,
-          width: `${(box[2] - box[0]) * canvasSize.width}px`,
-          height: `${(box[3] - box[1]) * canvasSize.height}px`,
+          left: `${highlightBox[0] * canvasSize.width}px`,
+          top: `${highlightBox[1] * canvasSize.height}px`,
+          width: `${(highlightBox[2] - highlightBox[0]) * canvasSize.width}px`,
+          height: `${(highlightBox[3] - highlightBox[1]) * canvasSize.height}px`,
         }
       : null;
 
@@ -444,9 +457,25 @@ function PdfPane({
     <section className="pdf-pane">
       <div className="pdf-meta">
         <h2>PDF Source</h2>
-        <p>{citation ? `${citation.evidence_id} · page ${citation.page ?? "-"}` : "No citation"}</p>
+        <p>
+          {citation
+            ? `${citation.evidence_id} · page ${citation.highlight?.page ?? citation.page ?? "-"}`
+            : "No citation"}
+        </p>
       </div>
       {citation ? <blockquote>{citation.quote}</blockquote> : null}
+      {citation?.asset_refs.length ? (
+        <div className="asset-actions">
+          {citation.asset_refs.map((asset) => (
+            <button
+              key={asset.asset_id}
+              onClick={() => downloadAsset(apiBase, apiToken, asset)}
+            >
+              {asset.asset_type}/{asset.variant || "asset"}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {error ? <p className="error">{error}</p> : null}
       <div className="canvas-wrap">
         <canvas ref={canvasRef} />
@@ -454,6 +483,27 @@ function PdfPane({
       </div>
     </section>
   );
+}
+
+async function downloadAsset(apiBase: string, apiToken: string, asset: AssetRef) {
+  const headers = new Headers();
+  if (apiToken.trim()) {
+    headers.set("Authorization", `Bearer ${apiToken.trim()}`);
+  }
+  const response = await fetch(
+    `${apiBase}/api/v1/agent/resources/${encodeURIComponent(asset.asset_id)}/download`,
+    { headers },
+  );
+  if (!response.ok) {
+    throw new Error(`${response.status} ${await response.text()}`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = asset.asset_id;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 createRoot(document.getElementById("root")!).render(

@@ -7,6 +7,7 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.ingestion_task import IngestionTask
 from app.models.paper import Paper
 from app.models.paper_reference import PaperReference
+from app.models.resource_asset import ResourceAsset
 
 __all__ = [
     "CitationContext",
@@ -16,4 +17,5 @@ __all__ = [
     "IngestionTask",
     "Paper",
     "PaperReference",
+    "ResourceAsset",
 ]

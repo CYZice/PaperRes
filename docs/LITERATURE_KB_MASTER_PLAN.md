@@ -1566,3 +1566,1065 @@ MVP 只保证页码回源，bbox 高亮作为增强项逐步校准。
 高质量成功：
 
 系统能跨多篇论文发现 limitation、future_work 和 research_gap，并为科学假设生成提供可验证 evidence_pack。
+
+
+下面这版可以直接放进计划文档里，作为 **Phase 9.5.7** 的简洁版说明。它不要求现在就定死所有字段，而是让 Codex 先基于现有代码做接口梳理，再给出最小改造方案。
+
+---
+
+# Phase 9.5.7：Agent API Response Contract Slimming
+
+## Summary
+
+在 Phase 9.5.6 完成 Source / Resource 实体化之后，对 Agent API 的返回字段做一次收敛与分层，避免 `search / content / source / evidence_pack / resource` 返回过多重复字段、内部字段和调试字段。
+
+本阶段不新增核心能力，只做 **接口契约瘦身、字段分层、命名统一、默认返回轻量化**，让外部 Agent 更容易调用文献库。
+
+---
+
+## Goal
+
+让 Agent API 形成清晰的三层返回结构：
+
+```text
+search：轻量证据线索
+content：展开上下文
+source：PDF 回源与高亮
+resource：资源元数据与下载
+evidence_pack：可直接用于回答的证据包
+```
+
+Agent 默认只拿到做下一步决策必需的字段；调试字段、内部字段、前端专用字段默认不返回。
+
+---
+
+## Key Principles
+
+### 1. Search 返回轻量 EvidenceHit
+
+`/agent/evidence/search` 默认只返回 Agent 做决策需要的字段。
+
+建议默认字段：
+
+```json
+{
+  "evidence_id": "ev_xxx",
+  "modality": "text | figure | table | formula",
+  "snippet": "...",
+  "score": 0.84,
+  "source": {
+    "paper_id": "paper_xxx",
+    "page": 6
+  },
+  "asset_refs": [
+    {
+      "asset_id": "asset_xxx",
+      "asset_type": "figure | table | formula | pdf",
+      "variant": "original | markdown | html | latex",
+      "mime_type": "image/png"
+    }
+  ]
+}
+```
+
+默认不返回：
+
+```text
+representation_id
+bbox
+bbox_format
+page_size
+sha256
+relative_path
+resource_key
+storage_mode
+score_breakdown
+section_path_key
+parser metadata
+```
+
+这些字段后续只在 `debug=true` 或专门调试接口中返回。
+
+---
+
+### 2. Content 返回上下文，不承担资源下载细节
+
+`/agent/content` 用于读取 evidence 周围上下文。
+
+建议返回：
+
+```json
+{
+  "evidence_id": "ev_xxx",
+  "modality": "figure",
+  "quote": "...",
+  "context_text": "...",
+  "before_blocks": [],
+  "after_blocks": [],
+  "related_evidence_refs": [],
+  "asset_refs": []
+}
+```
+
+职责：
+
+```text
+给 Agent 提供上下文、引用句、相关图表公式线索。
+```
+
+不建议塞入：
+
+```text
+完整 PDF bbox 细节
+内部 representation 调试信息
+资源 relative_path
+过多 paper metadata
+```
+
+---
+
+### 3. Source 返回 PDF 回源信息
+
+`/agent/source/{evidence_id}` 专门用于点击引用后回到 PDF 原文。
+
+建议返回：
+
+```json
+{
+  "evidence_id": "ev_xxx",
+  "paper_id": "paper_xxx",
+  "quote": "...",
+  "highlight": {
+    "page": 6,
+    "page_index": 5,
+    "bbox_normalized": [0.12, 0.20, 0.65, 0.42]
+  },
+  "asset_refs": []
+}
+```
+
+第一版只要求前端稳定使用：
+
+```text
+highlight.bbox_normalized
+```
+
+`bbox / bbox_format / page_size` 可放到 `include_source_detail=true` 后再返回。
+
+---
+
+### 4. Resource 返回资源元数据，download 返回实际内容
+
+`GET /agent/resources/{asset_id}` 只返回资源说明：
+
+```json
+{
+  "asset_id": "asset_xxx",
+  "paper_id": "paper_xxx",
+  "evidence_id": "ev_xxx",
+  "asset_type": "figure",
+  "variant": "original",
+  "mime_type": "image/png",
+  "download_available": true
+}
+```
+
+`GET /agent/resources/{asset_id}/download` 返回真实内容：
+
+```text
+image/png
+text/markdown
+text/x-latex
+application/pdf
+```
+
+默认不返回内部字段：
+
+```text
+relative_path
+content_text
+storage_root
+sha256
+resource_key
+```
+
+---
+
+### 5. EvidencePack 返回可回答证据，不做调试输出
+
+`/agent/evidence_pack` 面向主 Agent 最终回答。
+
+建议 item 结构：
+
+```json
+{
+  "citation_key": "[E1]",
+  "evidence_id": "ev_xxx",
+  "modality": "figure",
+  "quote": "...",
+  "usable_summary": "...",
+  "support_type": "direct | background | unsupported",
+  "source": {
+    "paper_id": "paper_xxx",
+    "page": 6
+  },
+  "asset_refs": []
+}
+```
+
+EvidencePack 不应该默认返回：
+
+```text
+embedding representation 细节
+score_breakdown
+parser metadata
+完整 bbox 坐标
+内部资源路径
+```
+
+---
+
+## Main Cleanup Targets
+
+Codex 需要基于现有代码检查以下问题，并给出最小改造计划。
+
+### 1. 字段重复
+
+重点检查：
+
+```text
+quote vs chunk vs snippet
+source_location vs source vs highlight
+page vs page_index
+asset_id vs download_url
+content_url/source_url vs evidence_id
+paper metadata 是否每条 hit 重复返回
+```
+
+目标：
+
+```text
+search 用 snippet
+content/evidence_pack 用 quote
+source 用 highlight
+resource 用 asset_id
+```
+
+---
+
+### 2. 内部字段泄露
+
+检查这些字段是否在 Agent 默认响应中出现：
+
+```text
+relative_path
+asset_path
+storage path
+sha256
+representation_id
+resource_key
+section_path_key
+bbox_format
+page_size
+score_breakdown
+parser raw metadata
+```
+
+处理原则：
+
+```text
+默认隐藏。
+debug=true 时再返回。
+```
+
+---
+
+### 3. `asset_refs` 统一
+
+所有接口里的 `asset_refs` 使用同一结构：
+
+```json
+{
+  "asset_id": "asset_xxx",
+  "asset_type": "figure | table | formula | pdf",
+  "variant": "original | markdown | html | latex",
+  "mime_type": "image/png"
+}
+```
+
+不要在不同接口里出现不同字段名，例如：
+
+```text
+assets
+resource_refs
+asset_urls
+virtual_asset_id
+file_name
+```
+
+新响应统一返回正式 `asset_id`。
+旧 `virtual_asset_{evidence_id}` 只做输入兼容，不作为新输出。
+
+---
+
+### 4. Debug 字段分层
+
+新增或统一可选参数：
+
+```text
+debug=true
+include_source_detail=true
+include_internal=true
+```
+
+建议含义：
+
+```text
+debug=true：
+  返回 representation_id、score_breakdown、section_path_key 等调试信息。
+
+include_source_detail=true：
+  返回 bbox、bbox_format、page_size 等详细 PDF 坐标信息。
+
+include_internal=true：
+  仅内部开发使用，返回 resource_key、sha256、parser metadata 等。
+```
+
+第一版可以只设计参数，不一定全部实现。
+
+---
+
+## Non-goals
+
+本阶段不做：
+
+```text
+不新增 resource asset 能力
+不做 VLM 图像理解
+不做 table / formula enriched representation
+不做 panel-level evidence
+不做新的检索算法
+不重构数据库主模型
+不改变 Phase 9.5.6 的资源注册逻辑
+```
+
+---
+
+## Suggested Codex Workflow
+
+### Step 1：扫描现有 API 响应模型
+
+让 Codex 先检查：
+
+```text
+AgentEvidenceSearchResponse
+AgentContentResponse
+AgentSourceResponse
+AgentResourceResponse
+EvidencePackResponse
+AssetRef
+SourceLocation
+EvidenceHit
+```
+
+找出：
+
+```text
+哪些字段重复
+哪些字段是内部字段
+哪些字段当前 Agent 实际不需要
+哪些字段前端依赖
+哪些字段测试已经依赖
+```
+
+---
+
+### Step 2：输出字段对照表
+
+要求 Codex 生成一张表：
+
+```text
+字段名
+当前出现在哪些接口
+实际用途
+是否 Agent 默认需要
+是否应移动到 debug/source/resource
+是否保留
+```
+
+---
+
+### Step 3：提出最小改造方案
+
+优先做兼容性改造：
+
+```text
+新增轻量字段
+保留旧字段一段时间
+标记 deprecated
+不要一次性破坏前端和测试
+```
+
+---
+
+### Step 4：更新接口测试
+
+至少覆盖：
+
+```text
+search 默认返回轻量 EvidenceHit
+source 返回 highlight.bbox_normalized
+resource metadata 不暴露 relative_path
+asset_refs 结构一致
+debug=true 时可返回调试字段
+```
+
+---
+
+## Acceptance Criteria
+
+完成后应满足：
+
+```text
+1. /agent/evidence/search 默认响应明显变轻。
+2. Agent 不需要理解 representation_id、bbox_format、relative_path 等内部字段。
+3. 图、表、公式 evidence 都能通过 asset_refs 找到资源。
+4. /agent/source/{evidence_id} 是唯一负责 PDF 高亮细节的接口。
+5. /agent/resources/{asset_id} 不泄露内部存储路径。
+6. EvidencePack item 只包含回答和引用需要的字段。
+7. 旧字段若仍保留，需要标记 deprecated 或仅在 debug 模式下返回。
+```
+
+---
+
+## Final Scope
+
+本阶段的核心不是“删字段”，而是：
+
+```text
+默认返回轻量化；
+展开信息放 content/source/resource；
+内部调试信息放 debug。
+```
+
+最终目标：
+
+```text
+Agent 看到的是 evidence 线索，不是后端数据库结构。
+前端拿到的是 highlight 信息，不是坐标转换细节。
+Resource API 暴露 asset_id，不暴露文件路径。
+```
+
+
+
+
+
+# Phase 10：Hybrid Search + Rerank
+
+## Summary
+
+Phase 10 的目标是提升 `/agent/evidence/search` 的查准率、召回稳定性和证据质量。
+
+当前系统已经有 evidence、representation、embedding、retrieval_scope、section_type、modality、asset_refs 等基础能力。Phase 10 不改变 evidence 数据模型，不改变 Source / Resource 机制，只优化 **Agentic Search 返回哪些 evidence、以什么顺序返回、如何去重和过滤**。
+
+最终目标：
+
+```text
+让 Agent 搜到的是干净、相关、不重复、可回源、可继续下载资源的 EvidenceHit。
+```
+
+---
+
+## Core Goal
+
+把原来的单一路径搜索升级为：
+
+```text
+dense semantic search
++ keyword / PostgreSQL FTS search
++ fusion
++ optional rerank
++ section / modality boost
++ dedup
++ lightweight EvidenceHit response
+```
+
+Phase 10 只负责“搜索质量”。
+返回字段结构遵守 Phase 9.5.7 的轻量 Agent API contract。
+
+---
+
+# Key Principles
+
+## 1. Intent 是可选增强，不是必填参数
+
+Agent 调用 search 时可以不传 `intent`。
+
+默认搜索应支持 broad scientific search：
+
+```json
+{
+  "query": "How does the paper prove robustness?",
+  "paper_ids": ["paper_001"],
+  "top_k": 10
+}
+```
+
+系统内部可以自动判断 intent，但不能要求外部 Agent 必须传。
+
+默认应搜索：
+
+```text
+text
+figure weak representation
+table markdown representation
+formula latex representation
+```
+
+只有用户明确问图、表、公式，或者 Agent 第二轮定向追搜时，才使用：
+
+```json
+{
+  "intent": "figure_query",
+  "filters": {
+    "modalities": ["figure"]
+  }
+}
+```
+
+---
+
+## 2. 结构过滤先于检索和 rerank
+
+默认 `scope=scientific` 时，必须排除：
+
+```text
+references
+author_contributions
+funding
+competing_interests
+acknowledgements
+header/footer
+noise
+```
+
+不能依赖 reranker 去修复结构污染。
+
+References、funding、author contributions 等内容仍然可以被检索，但必须通过明确 scope 或 intent 触发：
+
+```text
+reference_query
+funding_query
+author_contribution_query
+```
+
+---
+
+## 3. Search 默认返回轻量 EvidenceHit
+
+Search 返回给 Agent 的结果不应包含内部调试字段。
+
+默认 EvidenceHit 建议结构：
+
+```json
+{
+  "evidence_id": "ev_xxx",
+  "modality": "text | figure | table | formula",
+  "snippet": "...",
+  "score": 0.84,
+  "source": {
+    "paper_id": "paper_xxx",
+    "page": 6
+  },
+  "asset_refs": [
+    {
+      "asset_id": "asset_xxx",
+      "asset_type": "figure | table | formula | pdf",
+      "variant": "original | markdown | html | latex",
+      "mime_type": "image/png"
+    }
+  ]
+}
+```
+
+默认不返回：
+
+```text
+representation_id
+score_breakdown
+raw dense score
+raw BM25 score
+bbox
+bbox_format
+page_size
+relative_path
+resource_key
+section_path_key
+parser metadata
+```
+
+这些只能在 `debug=true` 时返回。
+
+---
+
+# Recommended Search Pipeline
+
+Phase 10 的完整目标流程是：
+
+```text
+query
+→ normalize query
+→ optional intent detection
+→ scope / section / modality filtering
+→ dense top N
+→ FTS / BM25 top N
+→ RRF fusion
+→ optional rerank
+→ section boost
+→ modality boost
+→ evidence dedup
+→ max_per_paper / diversify_by_paper
+→ assemble lightweight EvidenceHit
+→ return top_k
+```
+
+Codex 不要一开始强行完成全部流程。
+推荐分成 Phase 10.1 和 Phase 10.2。
+
+---
+
+# Phase 10.1：Minimal Hybrid Search
+
+## Goal
+
+先做一个稳定、可测的混合检索版本。
+
+## Tasks
+
+### 1. 保留现有 dense vector search
+
+继续使用现有 embedding / representation 检索逻辑。
+
+Dense search 负责语义召回，适合：
+
+```text
+main result
+method
+limitation
+contribution
+general scientific question
+```
+
+---
+
+### 2. 新增 PostgreSQL FTS / keyword search
+
+新增基于 representation text 的关键词检索。
+
+优先使用 PostgreSQL FTS；如果现有表结构暂时不方便，可先做简单 keyword / ilike fallback，但接口设计要保留 FTS 位置。
+
+Keyword search 负责精确召回，适合：
+
+```text
+dataset name
+metric name
+method name
+Fig. 6
+Table 2
+Equation
+abbreviation
+chemical symbol
+variable name
+```
+
+---
+
+### 3. 做 dense + keyword 结果融合
+
+第一版推荐使用 RRF：
+
+```text
+RRF = Reciprocal Rank Fusion
+```
+
+目的：
+
+```text
+把 dense search 的语义召回和 keyword search 的精确召回合并。
+```
+
+第一版不需要暴露 RRF 细节给 Agent。
+
+---
+
+### 4. 做 evidence dedup
+
+必须按 `evidence_id` 去重。
+
+原因：
+
+```text
+同一个 evidence 可能有 weak representation、context representation、enriched representation 多个检索表达。
+```
+
+返回给 Agent 时，同一个 `evidence_id` 只出现一次。
+
+去重策略：
+
+```text
+同一 evidence 多个 representation 命中：
+保留融合分数最高的一条。
+```
+
+---
+
+### 5. 做 section boost
+
+根据自动识别或显式传入的 intent，对 section 做轻量加权。
+
+第一版只做几个核心 intent：
+
+```text
+main_result
+method
+dataset
+metric
+limitation
+general
+```
+
+建议加权规则：
+
+```text
+main_result:
+  abstract / results / discussion / conclusion 加权
+
+method:
+  method / approach / model / experiment_setup 加权
+
+dataset:
+  dataset / experiment / setup 加权
+
+metric:
+  experiment / results / table / formula 适当加权
+
+limitation:
+  limitation / discussion / conclusion 加权
+
+general:
+  不额外加权或弱加权
+```
+
+注意：boost 是排序加权，不是硬过滤。
+
+---
+
+### 6. 做 modality boost
+
+默认不强制筛 modality。
+
+但当 query 或 intent 明显指向图、表、公式时，进行轻量加权：
+
+```text
+figure_query → figure boost
+table_query → table boost
+formula_query → formula boost
+metric query → table / formula 轻微 boost
+```
+
+默认 broad search 仍然应检索：
+
+```text
+text
+figure
+table
+formula
+```
+
+---
+
+### 7. 返回轻量 EvidenceHit
+
+Phase 10.1 的 search response 必须遵守 Phase 9.5.7 contract。
+
+不要因为加了 hybrid search，就把 dense_score、bm25_score、rrf_score 都默认塞给 Agent。
+
+---
+
+## Phase 10.1 Non-goals
+
+第一版不做：
+
+```text
+不接复杂 reranker
+不做 LLM query rewrite
+不做复杂 intent classifier
+不做 full score_breakdown 默认返回
+不做多轮 agent search planning
+不做 panel-level / table-cell / formula sub-expression 检索
+不重构 EvidenceRepresentation 数据模型
+```
+
+---
+
+# Phase 10.2：Rerank + Quality Optimization
+
+Phase 10.1 稳定后，再做 10.2。
+
+## Tasks
+
+### 1. 接入 reranker
+
+对 fusion 后的候选 evidence 做 rerank。
+
+流程：
+
+```text
+dense top N + FTS top N
+→ fusion candidates
+→ reranker top M
+→ final top_k
+```
+
+Reranker 只负责重排候选，不负责原始召回。
+
+---
+
+### 2. 扩展 query intent
+
+扩展到：
+
+```text
+main_result
+method
+dataset
+metric
+limitation
+future_work
+reference_query
+author_contribution_query
+funding_query
+figure_query
+table_query
+formula_query
+general
+```
+
+Intent detection 可以先用规则，不必第一版上 LLM。
+
+示例规则：
+
+```text
+包含 "main result", "主要结果", "contribution", "贡献" → main_result
+包含 "method", "approach", "how", "方法" → method
+包含 "dataset", "data", "数据集" → dataset
+包含 "metric", "指标", "RMSE", "accuracy" → metric
+包含 "limitation", "局限", "不足" → limitation
+包含 "future work", "未来工作" → future_work
+包含 "figure", "fig.", "图" → figure_query
+包含 "table", "表" → table_query
+包含 "equation", "formula", "公式" → formula_query
+```
+
+---
+
+### 3. max_per_paper / diversify_by_paper
+
+多论文搜索时，避免单篇论文刷屏。
+
+默认建议：
+
+```text
+max_per_paper = 3
+diversify_by_paper = true
+```
+
+单篇论文内搜索时可以关闭或弱化。
+
+---
+
+### 4. score_breakdown debug 预留
+
+只在 `debug=true` 时返回：
+
+```json
+{
+  "score_breakdown": {
+    "dense_rank": 4,
+    "fts_rank": 2,
+    "rrf_score": 0.031,
+    "rerank_score": 0.86,
+    "section_boost": 1.1,
+    "modality_boost": 1.05,
+    "final_score": 0.84
+  }
+}
+```
+
+默认响应只返回：
+
+```json
+{
+  "score": 0.84
+}
+```
+
+---
+
+# Implementation Notes for Codex
+
+Codex 执行前先分析现有代码，不要直接重写搜索系统。
+
+## Step 1：扫描当前搜索链路
+
+检查：
+
+```text
+EvidenceSearchService
+EmbeddingIndexService
+EvidenceRepresentation
+EvidenceEmbedding
+Agent evidence search endpoint
+retrieval_scope / retrieval_policy filter
+modality / section_type filter
+EvidenceHit response model
+```
+
+输出当前链路：
+
+```text
+query 如何 embedding
+搜索哪些 representation
+过滤在哪里做
+score 如何计算
+返回字段在哪里组装
+是否已有 dedup
+是否已有 section/modality filter
+```
+
+---
+
+## Step 2：增加 keyword / FTS search
+
+优先寻找现有 representation text 字段。
+
+需要明确：
+
+```text
+FTS 建在哪张表
+搜索 active/indexable representation 还是 evidence content
+如何复用 retrieval_scope / retrieval_policy filter
+如何按 paper_ids 限制范围
+```
+
+第一版可以先做简单 FTS，不要过早优化索引。
+
+---
+
+## Step 3：实现 fusion
+
+新增内部候选对象：
+
+```text
+candidate:
+  evidence_id
+  representation_id
+  modality
+  section_type
+  dense_rank
+  fts_rank
+  fused_score
+```
+
+fusion 后再 dedup。
+
+---
+
+## Step 4：实现 boost + dedup
+
+先做简单规则：
+
+```text
+final_score = fused_score * section_boost * modality_boost
+```
+
+然后按 `evidence_id` 去重。
+
+---
+
+## Step 5：组装轻量 EvidenceHit
+
+最终 response 不暴露内部候选对象。
+
+只返回 Agent 需要的字段：
+
+```text
+evidence_id
+modality
+snippet
+score
+source.paper_id
+source.page
+asset_refs
+```
+
+debug 字段通过 `debug=true` 返回。
+
+---
+
+# Acceptance Criteria
+
+Phase 10.1 完成后：
+
+```text
+1. /agent/evidence/search 支持 dense + keyword / FTS 混合召回。
+2. 默认 scientific search 不返回 references / funding / author_contributions 等污染内容。
+3. main_result 类问题优先返回 abstract / results / discussion / conclusion。
+4. 指标名、数据集名、Fig./Table/Eq. 编号类 query 比纯 dense 更稳定。
+5. 同一个 evidence 不重复出现。
+6. figure / table / formula evidence 可以通过 weak representation 被召回。
+7. 返回结果包含 asset_refs，但不暴露内部资源路径。
+8. 默认响应保持轻量，不返回 score_breakdown。
+```
+
+Phase 10.2 完成后：
+
+```text
+1. reranker 能提升 top_k 排序质量。
+2. debug=true 可查看 score_breakdown。
+3. 多论文搜索时 max_per_paper / diversify_by_paper 生效。
+4. 扩展 intent 能影响 section boost 和 modality boost。
+```
+
+---
+
+# Final Scope
+
+Phase 10 的本质不是让 Agent 自己处理一堆搜索中间结果。
+
+Phase 10 应该让后端完成：
+
+```text
+召回
+融合
+重排
+过滤
+去重
+加权
+裁剪
+```
+
+然后只把整理好的 evidence 线索返回给 Agent。
+
+最终 Agent 看到的是：
+
+```text
+这个 evidence 是否相关？
+它是什么 modality？
+它在哪篇论文第几页？
+有没有 asset 可以下载？
+下一步是否需要 read_content / get_resource / resolve_source？
+```
+
+这就是 Phase 10 要达到的搜索质量目标。
+

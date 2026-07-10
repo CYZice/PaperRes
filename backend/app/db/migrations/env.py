@@ -6,10 +6,14 @@ from sqlalchemy import engine_from_config, pool
 from app.core.config import get_settings
 from app.db.base import Base
 from app.models import (  # noqa: F401
+    citation_context,
     evidence_embedding,
+    evidence_representation,
     evidence_unit,
     ingestion_task,
     paper,
+    paper_content,
+    paper_reference,
     resource_asset,
 )
 

@@ -1,0 +1,58 @@
+from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
+from app.main import app, create_app
+
+
+def test_every_v1_operation_has_documented_success_and_runtime_errors() -> None:
+    schema = app.openapi()
+    for path, methods in schema["paths"].items():
+        if not path.startswith("/api/v1/"):
+            continue
+        for method, operation in methods.items():
+            if method not in {"get", "post", "put", "patch", "delete"}:
+                continue
+            responses = operation["responses"]
+            success = responses.get("200") or responses.get("201")
+            assert success and success.get("content"), (
+                f"{method.upper()} {path} lacks success schema"
+            )
+            assert "422" not in responses
+            assert operation["summary"]
+            assert operation["description"]
+            assert operation["operationId"]
+            assert operation["tags"]
+            assert operation["security"] == [{"bearerAuth": []}]
+            assert responses["401"]["content"]["application/json"]["schema"]["$ref"].endswith(
+                "/ErrorResponse"
+            )
+
+
+def test_openapi_explains_evidence_search_contract() -> None:
+    schema = app.openapi()
+    request = schema["components"]["schemas"]["EvidenceSearchRequest"]
+    scope = schema["components"]["schemas"]["EvidenceScope"]
+    pagination = schema["components"]["schemas"]["Pagination"]
+    search = schema["paths"]["/api/v1/evidence/search"]["post"]
+
+    assert "candidate pool" in request["description"]
+    assert "before retrieval" in scope["properties"]["paper_ids"]["description"]
+    assert "candidate/result set" in pagination["description"]
+    assert search["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith(
+        "/EvidenceSearchResponse"
+    )
+    assert "verify" in search["description"].lower()
+
+
+def test_reference_is_public_but_business_routes_remain_protected(monkeypatch) -> None:
+    monkeypatch.setenv("API_AUTH_TOKEN", "contract-token")
+    get_settings.cache_clear()
+    protected_app = create_app()
+    client = TestClient(protected_app)
+
+    assert client.get("/openapi.json").status_code == 200
+    assert client.get("/docs").status_code == 200
+    response = client.post("/api/v1/papers/search", json={})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+    get_settings.cache_clear()

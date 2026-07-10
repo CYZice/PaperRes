@@ -9,11 +9,12 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import engine
+from app.schemas.v1 import HealthResponse, SystemHealthResponse
 
-router = APIRouter(tags=["health"])
+router = APIRouter(tags=["System"])
 
 
-@router.get("/health")
+@router.get("/health", response_model=HealthResponse)
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
@@ -37,7 +38,7 @@ def _component(name: str, check) -> dict:
         }
 
 
-@router.get("/api/v1/system/health")
+@router.get("/api/v1/system/health", response_model=SystemHealthResponse)
 def system_health() -> dict:
     """Return dependency readiness without exposing connection strings or secrets."""
     settings = get_settings()

@@ -1,15 +1,16 @@
 import hmac
 import uuid
 
-from fastapi.exceptions import RequestValidationError
-
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routes import health, v1
 from app.core.config import get_settings
+from app.schemas.v1 import ErrorResponse
 
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
@@ -18,7 +19,13 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
         self.token = token
 
     async def dispatch(self, request, call_next):
-        if not self.token or request.url.path == "/health":
+        if (
+            not self.token
+            or request.url.path == "/health"
+            or request.url.path == "/openapi.json"
+            or request.url.path.startswith("/docs")
+            or request.url.path == "/redoc"
+        ):
             return await call_next(request)
 
         authorization = request.headers.get("authorization", "")
@@ -27,7 +34,14 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
         if not supplied or not hmac.compare_digest(supplied, self.token):
             request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
             return JSONResponse(
-                {"error": {"code": "UNAUTHORIZED", "message": "Missing or invalid API token.", "details": {}, "request_id": request_id}},
+                {
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "Missing or invalid API token.",
+                        "details": {},
+                        "request_id": request_id,
+                    }
+                },
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id},
             )
@@ -36,7 +50,38 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, version=settings.app_version)
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        description=(
+            "A versioned local literature evidence API. Read `/openapi.json` for the "
+            "machine-readable contract; business endpoints require Bearer authentication."
+        ),
+        openapi_tags=[
+            {
+                "name": "Catalog",
+                "description": "Paper discovery and metadata capability discovery.",
+            },
+            {
+                "name": "Evidence Retrieval",
+                "description": "Evidence retrieval with explicit scope and filters.",
+            },
+            {
+                "name": "Read & Verify",
+                "description": "Read known content and resolve evidence back to source.",
+            },
+            {
+                "name": "Assets & Relations",
+                "description": "Assets, citations, and paper graph context.",
+            },
+            {
+                "name": "Workflow",
+                "description": "Paper processing tasks, evidence packs, and grounding.",
+            },
+            {"name": "Bibliography", "description": "Reference formatting."},
+            {"name": "System", "description": "Service health and dependency readiness."},
+        ],
+    )
     app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token)
     app.add_middleware(
         CORSMiddleware,
@@ -52,8 +97,239 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=400,
             headers={"X-Request-ID": request_id},
-            content={"error": {"code": "INVALID_ARGUMENT", "message": "Request validation failed.", "details": {"errors": exc.errors()}, "request_id": request_id}},
+            content={
+                "error": {
+                    "code": "INVALID_ARGUMENT",
+                    "message": "Request validation failed.",
+                    "details": {"errors": exc.errors()},
+                    "request_id": request_id,
+                }
+            },
         )
+
+    operation_metadata = {
+        ("get", "/health"): ("System", "Get liveness", "Unauthenticated process liveness check."),
+        ("get", "/api/v1/system/health"): (
+            "System",
+            "Get dependency readiness",
+            "Check configured dependencies without exposing secrets.",
+        ),
+        ("get", "/api/v1/papers/meta-catalog"): (
+            "Catalog",
+            "Discover catalog capabilities",
+            (
+                "Discover filter, operator, sort, and sample-value capabilities "
+                "before constructing searches."
+            ),
+        ),
+        ("post", "/api/v1/papers/search"): (
+            "Catalog",
+            "Search papers",
+            "Find papers by metadata. Use evidence search for content-level questions.",
+        ),
+        ("post", "/api/v1/papers"): (
+            "Workflow",
+            "Upload paper",
+            "Upload a PDF and create its initial paper/task records.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}"): (
+            "Catalog",
+            "Get paper",
+            "Read one paper's summary, processing status, and capabilities.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}/content"): (
+            "Read & Verify",
+            "Read paper content",
+            "Read an offset window for a known paper; this endpoint does not search.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}/evidence"): (
+            "Evidence Retrieval",
+            "Browse paper evidence",
+            "Page ready evidence already belonging to one known paper.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}/assets"): (
+            "Assets & Relations",
+            "Browse paper assets",
+            "List assets attached to a known paper.",
+        ),
+        ("post", "/api/v1/evidence/search"): (
+            "Evidence Retrieval",
+            "Search evidence",
+            (
+                "Retrieve evidence, then call its content or source endpoint to verify "
+                "a returned evidence_id."
+            ),
+        ),
+        ("get", "/api/v1/evidence/{evidence_id}"): (
+            "Read & Verify",
+            "Get evidence",
+            "Read a known evidence record and its compact citation-ready representation.",
+        ),
+        ("get", "/api/v1/evidence/{evidence_id}/content"): (
+            "Read & Verify",
+            "Read evidence context",
+            "Read a context window around a known evidence record; this endpoint does not search.",
+        ),
+        ("get", "/api/v1/evidence/{evidence_id}/source"): (
+            "Read & Verify",
+            "Resolve evidence source",
+            "Resolve a known evidence record to citation data and its PDF asset when available.",
+        ),
+        ("get", "/api/v1/assets/{asset_id}"): (
+            "Assets & Relations",
+            "Get asset",
+            "Read metadata for one known asset.",
+        ),
+        ("get", "/api/v1/assets/{asset_id}/download"): (
+            "Assets & Relations",
+            "Download asset",
+            "Download a known stored asset as binary content.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}/relations"): (
+            "Assets & Relations",
+            "List paper relations",
+            "List references or citations for a known paper.",
+        ),
+        ("get", "/api/v1/papers/{paper_id}/citation-contexts"): (
+            "Assets & Relations",
+            "List citation contexts",
+            "List in-text citation contexts for a known paper.",
+        ),
+        ("post", "/api/v1/bibliography/format"): (
+            "Bibliography",
+            "Format bibliography",
+            "Format explicit paper or reference IDs in a supported style.",
+        ),
+        ("post", "/api/v1/papers/{paper_id}/operations/{operation}"): (
+            "Workflow",
+            "Start paper operation",
+            (
+                "Queue a supported operation; API availability does not guarantee "
+                "an external provider is configured."
+            ),
+        ),
+        ("get", "/api/v1/tasks/{task_id}"): (
+            "Workflow",
+            "Get task",
+            "Read the latest state of a known task.",
+        ),
+        ("post", "/api/v1/tasks/{task_id}/refresh"): (
+            "Workflow",
+            "Refresh task",
+            "Return the current state of a known task.",
+        ),
+        ("post", "/api/v1/evidence/packs"): (
+            "Workflow",
+            "Build evidence pack",
+            (
+                "Build a pack from only the explicit evidence_ids supplied; "
+                "no hidden retrieval is performed."
+            ),
+        ),
+        ("post", "/api/v1/citations/ground"): (
+            "Workflow",
+            "Ground claims",
+            (
+                "Ground claims against only the explicit evidence_ids supplied; "
+                "no hidden retrieval is performed."
+            ),
+        ),
+    }
+    error_statuses = {
+        ("get", "/api/v1/papers/meta-catalog"): [400],
+        ("post", "/api/v1/papers/search"): [400],
+        ("post", "/api/v1/papers"): [400],
+        ("get", "/api/v1/papers/{paper_id}"): [404],
+        ("get", "/api/v1/papers/{paper_id}/content"): [400, 404, 409],
+        ("get", "/api/v1/papers/{paper_id}/evidence"): [400, 404],
+        ("get", "/api/v1/papers/{paper_id}/assets"): [400, 404],
+        ("post", "/api/v1/evidence/search"): [400, 503],
+        ("get", "/api/v1/evidence/{evidence_id}"): [404, 409],
+        ("get", "/api/v1/evidence/{evidence_id}/content"): [400, 404, 409],
+        ("get", "/api/v1/evidence/{evidence_id}/source"): [404],
+        ("get", "/api/v1/assets/{asset_id}"): [404],
+        ("get", "/api/v1/assets/{asset_id}/download"): [404],
+        ("get", "/api/v1/papers/{paper_id}/relations"): [400, 404],
+        ("get", "/api/v1/papers/{paper_id}/citation-contexts"): [400, 404],
+        ("post", "/api/v1/bibliography/format"): [400, 404],
+        ("post", "/api/v1/papers/{paper_id}/operations/{operation}"): [400, 404, 409],
+        ("get", "/api/v1/tasks/{task_id}"): [404],
+        ("post", "/api/v1/tasks/{task_id}/refresh"): [404],
+        ("post", "/api/v1/evidence/packs"): [400, 404],
+        ("post", "/api/v1/citations/ground"): [400, 404, 503],
+    }
+
+    def custom_openapi():
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=app.description,
+            routes=app.routes,
+            tags=app.openapi_tags,
+        )
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        error_schema = ErrorResponse.model_json_schema(ref_template="#/components/schemas/{model}")
+        components.update(error_schema.pop("$defs", {}))
+        components["ErrorResponse"] = error_schema
+        schema["components"].setdefault("securitySchemes", {})["bearerAuth"] = {
+            "type": "http",
+            "scheme": "bearer",
+            "bearerFormat": "API token",
+        }
+        for path, methods in schema["paths"].items():
+            for method, operation in methods.items():
+                if method not in {"get", "post", "put", "patch", "delete"}:
+                    continue
+                key = (method, path)
+                operation.get("responses", {}).pop("422", None)
+                if key in operation_metadata:
+                    tag, summary, description = operation_metadata[key]
+                    operation["tags"] = [tag]
+                    operation["summary"] = summary
+                    operation["description"] = description
+                    operation_slug = path.removeprefix("/api/v1/")
+                    operation_slug = (
+                        operation_slug.replace("/", "_").replace("{", "").replace("}", "")
+                    )
+                    operation["operationId"] = f"{method}_{operation_slug}"
+                if path.startswith("/api/v1/"):
+                    operation["security"] = [{"bearerAuth": []}]
+                    responses = operation.setdefault("responses", {})
+                    if path.endswith("/download"):
+                        responses.get("200", {}).get("content", {}).pop("application/json", None)
+                    responses.setdefault(
+                        "401",
+                        {
+                            "description": "Missing or invalid API token.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                                }
+                            },
+                        },
+                    )
+                    for status_code in error_statuses.get(key, []):
+                        responses.setdefault(
+                            str(status_code),
+                            {
+                                "description": (
+                                    "API error. Correct 400 requests; refresh 401 credentials; "
+                                    "stop using 404 IDs; wait or run prerequisites for 409; "
+                                    "retry 503 with backoff."
+                                ),
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                                    }
+                                },
+                            },
+                        )
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom_openapi
 
     app.include_router(health.router)
     app.include_router(v1.router)

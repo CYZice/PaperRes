@@ -9,9 +9,11 @@ class StrictModel(BaseModel):
 
 
 class Pagination(BaseModel):
-    page: int
-    page_size: int
-    total: int
+    """Pagination over the endpoint's candidate/result set, not a global relevance count."""
+
+    page: int = Field(description="One-based page number.")
+    page_size: int = Field(description="Number of items returned per page.")
+    total: int = Field(description="Size of the filtered candidate/result set.")
     total_pages: int
     has_next: bool
     has_prev: bool
@@ -118,8 +120,22 @@ class PaperSearchRequest(StrictModel):
 
 
 class EvidenceScope(StrictModel):
-    paper_ids: list[str] = Field(default_factory=list, max_length=500)
-    evidence_ids: list[str] = Field(default_factory=list, max_length=2000)
+    """Optional retrieval boundary applied before candidate generation.
+
+    An empty scope searches locally retrievable evidence. When both lists are supplied,
+    evidence IDs must belong to the listed papers; otherwise the request is invalid.
+    """
+
+    paper_ids: list[str] = Field(
+        default_factory=list,
+        max_length=500,
+        description="Restrict candidates to these papers before retrieval.",
+    )
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        max_length=2000,
+        description="Restrict candidates to these known evidence records before retrieval.",
+    )
 
 
 class EvidenceFilters(PaperFilters):
@@ -130,12 +146,28 @@ class EvidenceFilters(PaperFilters):
 
 
 class EvidenceSearchRequest(StrictModel):
-    query: str = Field(min_length=1)
-    scope: EvidenceScope = Field(default_factory=EvidenceScope)
+    """Search evidence and then page the bounded candidate pool.
+
+    `top_k` bounds candidates after scope and filters; `page` and `page_size` only
+    select a page from that pool. Values within one list filter are ORed, while
+    different filter fields are ANDed.
+    """
+
+    query: str = Field(min_length=1, description="Natural-language retrieval query.")
+    scope: EvidenceScope = Field(
+        default_factory=EvidenceScope,
+        description=(
+            "Optional pre-retrieval boundary; omit or leave empty for local ready evidence."
+        ),
+    )
     filters: EvidenceFilters = Field(default_factory=EvidenceFilters)
-    top_k: int = Field(default=50, ge=1, le=100)
-    page: int = Field(default=1, ge=1)
-    page_size: int = Field(default=10, ge=1, le=50)
+    top_k: int = Field(
+        default=50, ge=1, le=100, description="Maximum filtered candidate pool size."
+    )
+    page: int = Field(default=1, ge=1, description="One-based page within the candidate pool.")
+    page_size: int = Field(
+        default=10, ge=1, le=50, description="Items returned from the candidate pool."
+    )
 
 
 class RepresentationRef(BaseModel):
@@ -214,3 +246,205 @@ class TaskResponse(BaseModel):
     updated_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+
+
+class ApiError(BaseModel):
+    code: str = Field(description="Stable machine-readable error code.")
+    message: str = Field(description="Human-readable explanation of the failure.")
+    details: dict = Field(
+        default_factory=dict, description="Endpoint-specific, non-sensitive error details."
+    )
+    request_id: str = Field(
+        description="Request correlation ID; include it when reporting failures."
+    )
+
+
+class ErrorResponse(BaseModel):
+    error: ApiError
+
+
+class MetaCatalogField(BaseModel):
+    name: str
+    type: str
+    description: str | None = None
+    paper_search_filterable: bool
+    evidence_search_filterable: bool
+    sortable: bool
+    operators: list[str]
+    sample_values: list[str | int] | None = None
+
+
+class MetaCatalogResponse(BaseModel):
+    fields: list[MetaCatalogField]
+    sort_fields: list[str]
+    default_sort: SortSpec
+    default_fields: list[str]
+    filter_semantics: str
+
+
+class PaperSearchResponse(BaseModel):
+    items: list[PaperSummary]
+    pagination: Pagination
+
+
+class IngestPaperResponse(BaseModel):
+    paper: PaperSummary
+    task: TaskResponse
+
+
+class PaperContentWindow(BaseModel):
+    text: str
+    char_start: int
+    char_end: int
+    chars_returned: int
+    next_offset: int | None = None
+    more: bool
+
+
+class PaperContentResponse(BaseModel):
+    paper: PaperRef
+    content: PaperContentWindow
+
+
+class EvidenceSearchResponse(BaseModel):
+    items: list[EvidenceHit]
+    pagination: Pagination
+
+
+class EvidenceContentWindow(BaseModel):
+    text: str
+    evidence_char_start: int
+    evidence_char_end: int
+    window_char_start: int
+    window_char_end: int
+    more_before: bool
+    more_after: bool
+
+
+class EvidenceContentResponse(BaseModel):
+    evidence_id: str
+    paper: PaperRef
+    content: EvidenceContentWindow
+    location: SourceLocation | None = None
+    assets: list[AssetRef] = Field(default_factory=list)
+
+
+class EvidenceSourceResponse(BaseModel):
+    citation: EvidenceCitation
+    pdf_asset_id: str | None = None
+
+
+class AssetPageResponse(BaseModel):
+    items: list[AssetRef]
+    pagination: Pagination
+
+
+class AssetDetailResponse(BaseModel):
+    asset_id: str
+    paper: PaperRef
+    asset_type: str
+    mime_type: str | None = None
+    sha256: str | None = None
+    size_bytes: int | None = None
+    caption: str | None = None
+    location: SourceLocation | None = None
+    created_from: str | None = None
+
+
+class RelationItem(BaseModel):
+    relation: Literal["references", "citations"]
+    reference_id: str
+    paper_id: str
+    raw_text: str | None = None
+    parsed_title: str | None = None
+    parsed_authors: list[str] = Field(default_factory=list)
+    parsed_year: int | None = None
+    doi: str | None = None
+    arxiv_id: str | None = None
+    venue: str | None = None
+    target_paper: PaperRef | None = None
+    order_index: int | None = None
+
+
+class RelationPageResponse(BaseModel):
+    items: list[RelationItem]
+    pagination: Pagination
+
+
+class CitationReference(BaseModel):
+    reference_id: str
+    parsed_title: str | None = None
+    parsed_year: int | None = None
+    doi: str | None = None
+    target_paper: PaperRef | None = None
+
+
+class CitationContextContent(BaseModel):
+    quote: str
+    location: SourceLocation | None = None
+
+
+class CitationContextItem(BaseModel):
+    citation_context_id: str
+    paper: PaperRef
+    reference: CitationReference | None = None
+    context: CitationContextContent
+
+
+class CitationContextPageResponse(BaseModel):
+    items: list[CitationContextItem]
+    pagination: Pagination
+
+
+class BibliographyItem(BaseModel):
+    source_type: Literal["paper", "reference"]
+    paper_id: str | None = None
+    reference_id: str | None = None
+    formatted: str
+
+
+class BibliographyFormatResponse(BaseModel):
+    items: list[BibliographyItem]
+    style: str
+
+
+class EvidencePackItem(BaseModel):
+    evidence_id: str
+    support_type: str
+    confidence: float | None = None
+    citation: EvidenceCitation
+
+
+class EvidencePackResponse(BaseModel):
+    pack_id: str
+    question: str
+    items: list[EvidencePackItem]
+
+
+class CitationGroundItem(BaseModel):
+    claim_id: str
+    status: Literal["contradicted", "supported", "partially_supported", "insufficient_evidence"]
+    confidence: float
+    citations: list[EvidenceCitation] = Field(default_factory=list)
+
+
+class CitationGroundResponse(BaseModel):
+    items: list[CitationGroundItem]
+
+
+class HealthResponse(BaseModel):
+    status: str
+
+
+class SystemHealthComponent(BaseModel):
+    name: str
+    status: str
+    latency_ms: int
+    detail: str | int | bool | None = None
+
+
+class SystemHealthResponse(BaseModel):
+    status: str
+    checked_at: str
+    components: list[SystemHealthComponent]
+    capabilities: list[str]

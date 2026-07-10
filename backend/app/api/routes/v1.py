@@ -26,7 +26,41 @@ from app.models.paper_content import PaperContent
 from app.models.paper_reference import PaperReference
 from app.models.paper_task import PaperTask
 from app.models.resource_asset import ResourceAsset
-from app.schemas.v1 import AssetCounts, AssetRef, BibliographyFormatRequest, Capabilities, CitationGroundRequest, EvidenceCitation, EvidenceHit, EvidencePackRequest, EvidenceSearchRequest, OperationRequest, Pagination, PaperQuality, PaperRef, PaperSearchRequest, PaperSummary, ProcessingStatus, RepresentationRef, SourceLocation, TaskResponse
+from app.schemas.v1 import (
+    AssetCounts,
+    AssetDetailResponse,
+    AssetPageResponse,
+    AssetRef,
+    BibliographyFormatRequest,
+    BibliographyFormatResponse,
+    Capabilities,
+    CitationContextPageResponse,
+    CitationGroundRequest,
+    CitationGroundResponse,
+    EvidenceCitation,
+    EvidenceContentResponse,
+    EvidenceHit,
+    EvidencePackRequest,
+    EvidencePackResponse,
+    EvidenceSearchRequest,
+    EvidenceSearchResponse,
+    EvidenceSourceResponse,
+    IngestPaperResponse,
+    MetaCatalogResponse,
+    OperationRequest,
+    Pagination,
+    PaperContentResponse,
+    PaperQuality,
+    PaperRef,
+    PaperSearchRequest,
+    PaperSearchResponse,
+    PaperSummary,
+    ProcessingStatus,
+    RelationPageResponse,
+    RepresentationRef,
+    SourceLocation,
+    TaskResponse,
+)
 from app.services.model_gateway import ModelGatewayError, get_model_gateway
 from app.services.retrieval_service import RetrievalError, RetrievalService
 
@@ -96,18 +130,18 @@ def _paper_statement(filters):
     if filters.ai_ready is False: statement = statement.where(or_(Paper.evidence_status != "ready", Paper.embedding_status != "ready"))
     return statement
 
-@router.get("/papers/meta-catalog")
+@router.get("/papers/meta-catalog", response_model=MetaCatalogResponse)
 def meta_catalog(request: Request, include_sample_values: bool = False, db: Session = Depends(get_db)):
     fields = []
     for name, type_, paper_filter, evidence_filter, sortable, operators in [("year", "integer", True, True, True, ["eq", "gte", "lte"]), ("venue", "string", True, True, False, ["eq", "in", "match_phrase"]), ("doi", "string", True, True, False, ["eq"]), ("language", "enum", True, True, False, ["eq", "in"]), ("publication_type", "enum", True, True, False, ["eq", "in"]), ("has_fulltext", "boolean", True, False, False, ["eq"]), ("ai_ready", "boolean", True, False, False, ["eq"]), ("modality", "enum", False, True, False, ["eq", "in"]), ("block_type", "enum", False, True, False, ["eq", "in"]), ("section_type", "enum", False, True, False, ["eq", "in"]), ("has_assets", "boolean", False, True, False, ["eq"])]:
-        item = {"name": name, "type": type_, "paper_search_filterable": paper_filter, "evidence_search_filterable": evidence_filter, "sortable": sortable, "operators": operators}
+        item = {"name": name, "type": type_, "description": {"has_fulltext": "Paper has readable full text.", "ai_ready": "Evidence and embedding statuses are both ready.", "has_assets": "Evidence has one or more linked assets."}.get(name, f"{name} metadata field."), "paper_search_filterable": paper_filter, "evidence_search_filterable": evidence_filter, "sortable": sortable, "operators": operators}
         if include_sample_values and name in {"venue", "language", "publication_type"}:
             column = getattr(Paper, name)
             item["sample_values"] = [value for value in db.scalars(select(column).where(column.is_not(None)).distinct().limit(20)).all() if value]
         fields.append(item)
-    return _json({"fields": fields, "sort_fields": ["year", "created_at", "updated_at", "paper_quality.score"], "default_sort": {"field": "year", "order": "desc"}}, request)
+    return _json({"fields": fields, "sort_fields": ["year", "created_at", "updated_at", "paper_quality.score"], "default_sort": {"field": "year", "order": "desc"}, "default_fields": ["paper_id", "title", "year", "doi", "venue", "publication_type", "language"], "filter_semantics": "Values within one list filter are ORed; different filter fields are ANDed."}, request)
 
-@router.post("/papers/search")
+@router.post("/papers/search", response_model=PaperSearchResponse)
 def search_papers(body: PaperSearchRequest, request: Request, db: Session = Depends(get_db)):
     statement = _paper_statement(body.filters)
     if body.query and body.query.strip():
@@ -120,7 +154,7 @@ def search_papers(body: PaperSearchRequest, request: Request, db: Session = Depe
     return _json({"items": [_summary(db, row).model_dump() for row in rows], "pagination": _page(body.page, body.page_size, total)}, request)
 
 
-@router.post("/papers", status_code=status.HTTP_201_CREATED)
+@router.post("/papers", status_code=status.HTTP_201_CREATED, response_model=IngestPaperResponse)
 def ingest_paper(request: Request, file: UploadFile = File(...), title: str | None = Form(default=None), db: Session = Depends(get_db)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         return _error(request, "INVALID_ARGUMENT", "Uploaded file must be a PDF.", 400)
@@ -147,7 +181,7 @@ def get_paper(paper_id: str, request: Request, db: Session = Depends(get_db)):
     paper = db.get(Paper, paper_id)
     return _json(_summary(db, paper).model_dump(), request) if paper else _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
 
-@router.get("/papers/{paper_id}/content")
+@router.get("/papers/{paper_id}/content", response_model=PaperContentResponse)
 def get_paper_content(paper_id: str, request: Request, offset: int = 0, limit: int = 2000, db: Session = Depends(get_db)):
     if offset < 0 or not 1 <= limit <= 10000: return _error(request, "INVALID_ARGUMENT", "offset or limit is out of range.", 400)
     paper = db.get(Paper, paper_id)
@@ -157,7 +191,7 @@ def get_paper_content(paper_id: str, request: Request, offset: int = 0, limit: i
     text = content.text[offset:offset + limit]; end = offset + len(text)
     return _json({"paper": _paper_ref(paper).model_dump(), "content": {"text": text, "char_start": offset, "char_end": end, "chars_returned": len(text), "next_offset": end if end < content.char_length else None, "more": end < content.char_length}}, request)
 
-@router.get("/papers/{paper_id}/evidence")
+@router.get("/papers/{paper_id}/evidence", response_model=EvidenceSearchResponse)
 def browse_paper_evidence(paper_id: str, request: Request, modality: str | None = None, block_type: str | None = None, section_type: str | None = None, page: int = 1, page_size: int = 20, db: Session = Depends(get_db)):
     if page < 1 or not 1 <= page_size <= 100: return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
     if not db.get(Paper, paper_id): return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
@@ -169,7 +203,7 @@ def browse_paper_evidence(paper_id: str, request: Request, modality: str | None 
     rows = db.execute(statement.order_by(EvidenceUnit.block_order, EvidenceUnit.evidence_id).offset((page - 1) * page_size).limit(page_size)).all()
     return _json({"items": [_hit(db, evidence, rep).model_dump() for evidence, rep in rows], "pagination": _page(page, page_size, total)}, request)
 
-@router.get("/papers/{paper_id}/assets")
+@router.get("/papers/{paper_id}/assets", response_model=AssetPageResponse)
 def browse_assets(paper_id: str, request: Request, asset_types: str | None = None, page: int = 1, page_size: int = 20, db: Session = Depends(get_db)):
     if page < 1 or not 1 <= page_size <= 100: return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
     if not db.get(Paper, paper_id): return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
@@ -179,7 +213,7 @@ def browse_assets(paper_id: str, request: Request, asset_types: str | None = Non
     rows = db.scalars(statement.order_by(ResourceAsset.asset_id).offset((page - 1) * page_size).limit(page_size)).all()
     return _json({"items": [AssetRef(asset_id=item.asset_id, asset_type=item.asset_type, mime_type=item.mime_type, caption=item.caption, location=_location(item)).model_dump() for item in rows], "pagination": _page(page, page_size, total)}, request)
 
-@router.post("/evidence/search")
+@router.post("/evidence/search", response_model=EvidenceSearchResponse)
 def search_evidence(body: EvidenceSearchRequest, request: Request, db: Session = Depends(get_db)):
     try:
         candidates = RetrievalService(db, get_settings()).search(body)
@@ -196,7 +230,7 @@ def get_evidence(evidence_id: str, request: Request, db: Session = Depends(get_d
     if not rep: return _error(request, "CONTENT_NOT_READY", "Evidence representation is not ready.", 409, evidence_id=evidence_id)
     return _json(_hit(db, evidence, rep).model_dump(exclude={"score"}), request)
 
-@router.get("/evidence/{evidence_id}/content")
+@router.get("/evidence/{evidence_id}/content", response_model=EvidenceContentResponse)
 def get_evidence_content(evidence_id: str, request: Request, before: int = 1200, after: int = 2400, db: Session = Depends(get_db)):
     if before < 0 or after < 0: return _error(request, "INVALID_ARGUMENT", "before and after must be non-negative.", 400)
     evidence = db.get(EvidenceUnit, evidence_id)
@@ -206,7 +240,7 @@ def get_evidence_content(evidence_id: str, request: Request, before: int = 1200,
     start, end = max(0, evidence.char_start - before), min(content.char_length, evidence.char_end + after); paper = db.get(Paper, evidence.paper_id)
     return _json({"evidence_id": evidence_id, "paper": _paper_ref(paper).model_dump(), "content": {"text": content.text[start:end], "evidence_char_start": evidence.char_start, "evidence_char_end": evidence.char_end, "window_char_start": start, "window_char_end": end, "more_before": start > 0, "more_after": end < content.char_length}, "location": _location(evidence).model_dump() if _location(evidence) else None, "assets": [item.model_dump() for item in _asset_refs(db, evidence.paper_id, evidence.asset_ids)]}, request)
 
-@router.get("/evidence/{evidence_id}/source")
+@router.get("/evidence/{evidence_id}/source", response_model=EvidenceSourceResponse)
 def get_evidence_source(evidence_id: str, request: Request, db: Session = Depends(get_db)):
     evidence = db.get(EvidenceUnit, evidence_id)
     if not evidence: return _error(request, "EVIDENCE_NOT_FOUND", "Evidence not found.", 404, evidence_id=evidence_id)
@@ -214,13 +248,16 @@ def get_evidence_source(evidence_id: str, request: Request, db: Session = Depend
     return _json({"citation": _citation(db, evidence).model_dump(), "pdf_asset_id": pdf_asset_id}, request)
 
 
-@router.get("/assets/{asset_id}")
+@router.get("/assets/{asset_id}", response_model=AssetDetailResponse)
 def get_asset(asset_id: str, request: Request, db: Session = Depends(get_db)):
     asset = db.get(ResourceAsset, asset_id)
     if not asset: return _error(request, "ASSET_NOT_FOUND", "Asset not found.", 404, asset_id=asset_id)
     return _json({"asset_id": asset.asset_id, "paper": _paper_ref(db.get(Paper, asset.paper_id)).model_dump(), "asset_type": asset.asset_type, "mime_type": asset.mime_type, "sha256": asset.sha256, "size_bytes": asset.size_bytes, "caption": asset.caption, "location": _location(asset).model_dump() if _location(asset) else None, "created_from": asset.created_from}, request)
 
-@router.get("/assets/{asset_id}/download")
+@router.get(
+    "/assets/{asset_id}/download",
+    responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+)
 def download_asset(asset_id: str, request: Request, db: Session = Depends(get_db)):
     asset = db.get(ResourceAsset, asset_id)
     if not asset or not asset.storage_key: return _error(request, "ASSET_NOT_FOUND", "Asset not found.", 404, asset_id=asset_id)
@@ -230,7 +267,7 @@ def download_asset(asset_id: str, request: Request, db: Session = Depends(get_db
     if not path.is_file(): return _error(request, "ASSET_NOT_FOUND", "Asset not found.", 404, asset_id=asset_id)
     return FileResponse(path, media_type=asset.mime_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=path.name, headers={"X-Request-ID": _request_id(request)})
 
-@router.get("/papers/{paper_id}/relations")
+@router.get("/papers/{paper_id}/relations", response_model=RelationPageResponse)
 def list_relations(paper_id: str, relation: str, request: Request, page: int = 1, page_size: int = 25, db: Session = Depends(get_db)):
     if relation not in {"references", "citations"}: return _error(request, "INVALID_ARGUMENT", "relation must be references or citations.", 400)
     if page < 1 or not 1 <= page_size <= 100: return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
@@ -244,7 +281,7 @@ def list_relations(paper_id: str, relation: str, request: Request, page: int = 1
         items.append({"relation": relation, "reference_id": row.reference_id, "paper_id": row.paper_id, "raw_text": row.raw_text, "parsed_title": row.title, "parsed_authors": names, "parsed_year": row.year, "doi": row.doi, "arxiv_id": row.arxiv_id, "venue": row.venue, "target_paper": _paper_ref(target).model_dump() if target else None, "order_index": row.order_index})
     return _json({"items": items, "pagination": _page(page, page_size, total)}, request)
 
-@router.get("/papers/{paper_id}/citation-contexts")
+@router.get("/papers/{paper_id}/citation-contexts", response_model=CitationContextPageResponse)
 def list_citation_contexts(paper_id: str, request: Request, page: int = 1, page_size: int = 25, db: Session = Depends(get_db)):
     if page < 1 or not 1 <= page_size <= 100: return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
     if not db.get(Paper, paper_id): return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
@@ -254,7 +291,7 @@ def list_citation_contexts(paper_id: str, request: Request, page: int = 1, page_
         items.append({"citation_context_id": row.context_id, "paper": _paper_ref(db.get(Paper, row.paper_id)).model_dump(), "reference": {"reference_id": ref.reference_id, "parsed_title": ref.title, "parsed_year": ref.year, "doi": ref.doi, "target_paper": _paper_ref(target).model_dump() if target else None} if ref else None, "context": {"quote": row.quote, "location": _location(row).model_dump() if _location(row) else None}})
     return _json({"items": items, "pagination": _page(page, page_size, total)}, request)
 
-@router.post("/bibliography/format")
+@router.post("/bibliography/format", response_model=BibliographyFormatResponse)
 def format_bibliography(body: BibliographyFormatRequest, request: Request, db: Session = Depends(get_db)):
     if body.style not in {"gbt7714", "apa", "ieee"}: return _error(request, "INVALID_ARGUMENT", "Unsupported bibliography style.", 400)
     result=[]
@@ -270,7 +307,7 @@ def format_bibliography(body: BibliographyFormatRequest, request: Request, db: S
 def _task(task: PaperTask) -> TaskResponse:
     return TaskResponse(task_id=task.task_id, paper_id=task.paper_id, operation=task.operation, status=task.status, progress=task.progress, error_message=task.error_message, created_at=task.created_at, updated_at=task.updated_at, started_at=task.started_at, finished_at=task.finished_at)
 
-@router.post("/papers/{paper_id}/operations/{operation}")
+@router.post("/papers/{paper_id}/operations/{operation}", response_model=TaskResponse)
 def run_operation(paper_id: str, operation: str, body: OperationRequest, request: Request, db: Session = Depends(get_db)):
     if operation not in {"ingest", "parse", "build_evidence", "embed", "structure", "multimodal"}: return _error(request, "INVALID_ARGUMENT", "Unknown operation.", 400)
     paper=db.get(Paper,paper_id)
@@ -285,23 +322,23 @@ def run_operation(paper_id: str, operation: str, body: OperationRequest, request
     if operation=="embed": paper.embedding_status="building"
     db.add(task);db.commit();return _json(_task(task).model_dump(),request)
 
-@router.get("/tasks/{task_id}")
+@router.get("/tasks/{task_id}", response_model=TaskResponse)
 def get_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     task=db.get(PaperTask,task_id)
     return _json(_task(task).model_dump(),request) if task else _error(request,"TASK_NOT_FOUND","Task not found.",404,task_id=task_id)
 
-@router.post("/tasks/{task_id}/refresh")
+@router.post("/tasks/{task_id}/refresh", response_model=TaskResponse)
 def refresh_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     return get_task(task_id,request,db)
 
-@router.post("/evidence/packs")
+@router.post("/evidence/packs", response_model=EvidencePackResponse)
 def build_pack(body: EvidencePackRequest, request: Request, db: Session = Depends(get_db)):
     rows=db.scalars(select(EvidenceUnit).where(EvidenceUnit.evidence_id.in_(body.evidence_ids))).all(); found={row.evidence_id for row in rows}; missing=[id_ for id_ in body.evidence_ids if id_ not in found]
     if missing: return _error(request,"EVIDENCE_NOT_FOUND","Evidence not found.",404,evidence_ids=missing)
     types={"method":"method","definition":"definition","limitation":"limitation","result":"supporting"}
     return _json({"pack_id":new_id("pack"),"question":body.question,"items":[{"evidence_id":row.evidence_id,"support_type":types.get(row.section_type or "","background"),"confidence":row.confidence,"citation":_citation(db,row).model_dump()} for row in rows]},request)
 
-@router.post("/citations/ground")
+@router.post("/citations/ground", response_model=CitationGroundResponse)
 def ground_citations(body: CitationGroundRequest, request: Request, db: Session = Depends(get_db)):
     rows=db.scalars(select(EvidenceUnit).where(EvidenceUnit.evidence_id.in_(body.evidence_ids))).all(); found={row.evidence_id for row in rows}; missing=[id_ for id_ in body.evidence_ids if id_ not in found]
     if missing: return _error(request,"EVIDENCE_NOT_FOUND","Evidence not found.",404,evidence_ids=missing)

@@ -54,6 +54,7 @@ class MinerUService:
             return self._response(paper, task)
         if task.error_message:
             self._update_metadata(paper, last_parse_error=task.error_message)
+        paper.parse_status = "processing"
         self._set_task(task, "parsing", "mineru_upload_url_requested", 0.05)
         self.db.commit()
 
@@ -157,6 +158,9 @@ class MinerUService:
                 fallback_reason=None if has_content_list else "content_list_missing",
             ),
         )
+        paper.parse_status = "ready"
+        paper.storage_status = "parsed_fulltext"
+        paper.paper_quality = "good" if has_content_list else "suspicious"
         self._set_task(task, "parsed", "mineru_done", 1.0)
         self.db.commit()
         return self._response(paper, task)
@@ -327,6 +331,8 @@ class MinerUService:
         mineru_state: str = "failed",
     ) -> None:
         self._update_metadata(paper, mineru_state=mineru_state)
+        paper.parse_status = "failed"
+        paper.paper_quality = "failed"
         self._update_metadata(
             paper,
             parse_quality=self._parse_quality(

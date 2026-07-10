@@ -82,10 +82,18 @@ class IngestionService:
 
             paper = Paper(
                 paper_id=paper_id,
+                paper_uid=paper_id,
                 title=title,
                 source_type="upload",
+                source_provenance="upload",
                 pdf_path=str(pdf_path),
                 pdf_sha256=pdf_hash,
+                storage_status="local_pdf",
+                parse_status="pending",
+                evidence_status="pending",
+                embedding_status="pending",
+                multimodal_status="pending",
+                paper_quality="unknown",
                 paper_metadata={
                     "original_filename": file.filename,
                     "pdf_sha256": pdf_hash,

@@ -38,6 +38,8 @@ class EnrichmentService:
         resume: bool = True,
         reembed_changed: bool = False,
     ) -> MultimodalEnrichResponse:
+        paper.multimodal_status = "processing"
+        self.db.commit()
         all_multimodal = self.db.scalars(
             select(EvidenceUnit)
             .where(
@@ -121,6 +123,10 @@ class EnrichmentService:
             for item in all_multimodal
             if self._needs_enrichment(item, updated_representations, True)
         )
+        paper.multimodal_status = (
+            "ready" if remaining_count == 0 and failed_count == 0 else "partial"
+        )
+        self.db.commit()
         return MultimodalEnrichResponse(
             paper_id=paper.paper_id,
             enriched_count=len(changed_representation_ids),

@@ -86,6 +86,9 @@ class GrobidService:
         parsed = self.parse_tei(tei)
         self._update_paper(paper, parsed, tei_path)
         self._update_parse_quality(paper, manifest_path)
+        paper.parse_status = "ready"
+        paper.storage_status = "parsed_fulltext"
+        paper.paper_quality = "good"
         references = self._replace_references(paper.paper_id, parsed["references"])
         contexts = self._replace_contexts(
             paper.paper_id, parsed["citation_contexts"], references

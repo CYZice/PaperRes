@@ -1,0 +1,44 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_openapi_exposes_only_v1_literature_contract() -> None:
+    paths = app.openapi()["paths"]
+
+    assert "/api/v1/papers/search" in paths
+    assert "/api/v1/evidence/search" in paths
+    assert "/api/v1/assets/{asset_id}/download" in paths
+    assert "/api/v1/agent/evidence/search" not in paths
+    assert "/papers/meta_search" not in paths
+    assert "/evidence/context_pack" not in paths
+
+
+def test_legacy_paths_return_not_found() -> None:
+    client = TestClient(app)
+
+    assert client.post("/papers/meta_search", json={}).status_code == 404
+    assert client.post("/api/v1/agent/evidence/search", json={}).status_code == 404
+    assert client.get("/files/pdfs/paper_1.pdf").status_code == 404
+
+
+def test_paper_search_rejects_legacy_fields() -> None:
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/papers/search",
+        json={"query": "transformer", "limit": 20, "offset": 0},
+    )
+
+    assert response.status_code == 422
+
+
+def test_v1_search_contract_has_no_legacy_response_fields() -> None:
+    schema = app.openapi()["components"]["schemas"]
+    paper = schema["PaperSummary"]["properties"]
+    evidence = schema["EvidenceHit"]["properties"]
+
+    for forbidden in ("paper_uid", "source_type", "storage_status", "pdf_path", "schema_version"):
+        assert forbidden not in paper
+    for forbidden in ("paper_id", "paper_title", "source", "bbox", "source_location", "debug"):
+        assert forbidden not in evidence

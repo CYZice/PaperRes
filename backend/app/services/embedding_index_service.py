@@ -33,6 +33,7 @@ class EmbeddingIndexService:
     def build_for_paper(
         self, paper: Paper, force_rebuild: bool = False
     ) -> EvidenceEmbeddingBuildResponse:
+        paper.embedding_status = "processing"
         task = self._latest_task(paper.paper_id)
         if task is not None:
             task.status = "embedding"
@@ -46,6 +47,7 @@ class EmbeddingIndexService:
             response = self._build_for_representations(
                 representations, paper.paper_id, force_rebuild=force_rebuild
             )
+            paper.embedding_status = "ready"
             if task is not None:
                 task.status = "completed"
                 task.stage = "embeddings_built"
@@ -252,9 +254,11 @@ class EmbeddingIndexService:
 
     def _fail_task(self, paper_id: str, message: str) -> None:
         task = self._latest_task(paper_id)
-        if task is None:
-            return
-        task.status = "failed"
-        task.stage = "embedding_failed"
-        task.error_message = message
+        if task is not None:
+            task.status = "failed"
+            task.stage = "embedding_failed"
+            task.error_message = message
+        paper = self.db.get(Paper, paper_id)
+        if paper is not None:
+            paper.embedding_status = "failed"
         self.db.commit()

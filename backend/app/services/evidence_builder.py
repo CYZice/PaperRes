@@ -171,6 +171,10 @@ class EvidenceBuilderService:
             paper, units, parsed_dir, document_ir
         )
         paper.paper_metadata = metadata
+        paper.storage_status = "parsed_fulltext"
+        paper.evidence_status = "ready"
+        paper.embedding_status = "pending"
+        paper.paper_quality = metadata["parse_quality"].get("status", "unknown")
         self._update_latest_task(paper.paper_id)
         self.db.commit()
 

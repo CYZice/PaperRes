@@ -9,8 +9,9 @@ from app.models.paper_content import PaperContent
 from app.models.paper_reference import PaperReference
 from app.models.paper_task import PaperTask
 from app.models.resource_asset import ResourceAsset
+from app.models.workflow_run import WorkflowRun
 
 __all__ = [
     "CitationContext", "EvidenceEmbedding", "EvidenceRepresentation", "EvidenceUnit",
-    "Paper", "PaperContent", "PaperReference", "PaperTask", "ResourceAsset",
+    "Paper", "PaperContent", "PaperReference", "PaperTask", "ResourceAsset", "WorkflowRun",
 ]

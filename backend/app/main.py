@@ -50,6 +50,7 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    settings.validate_runtime_config()
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -85,7 +86,7 @@ def create_app() -> FastAPI:
     app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:5174", "http://localhost:5174"],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -204,8 +205,8 @@ def create_app() -> FastAPI:
             "Workflow",
             "Start paper operation",
             (
-                "Queue a supported operation; API availability does not guarantee "
-                "an external provider is configured."
+                "Queue parse, build_evidence, enrich_multimodal, or embed. "
+                "API availability does not guarantee an external provider is configured."
             ),
         ),
         ("get", "/api/v1/tasks/{task_id}"): (
@@ -221,18 +222,17 @@ def create_app() -> FastAPI:
         ("post", "/api/v1/evidence/packs"): (
             "Workflow",
             "Build evidence pack",
-            (
-                "Build a pack from only the explicit evidence_ids supplied; "
-                "no hidden retrieval is performed."
-            ),
+            "Queue a claim-to-evidence workflow; poll the returned run_id for verified evidence.",
         ),
         ("post", "/api/v1/citations/ground"): (
             "Workflow",
             "Ground claims",
-            (
-                "Ground claims against only the explicit evidence_ids supplied; "
-                "no hidden retrieval is performed."
-            ),
+            "Queue a draft-to-citations workflow; poll the returned run_id for the grounded draft.",
+        ),
+        ("get", "/api/v1/workflows/{run_id}"): (
+            "Workflow",
+            "Get workflow run",
+            "Read the status and completed result of an evidence or citation workflow.",
         ),
     }
     error_statuses = {
@@ -255,8 +255,9 @@ def create_app() -> FastAPI:
         ("post", "/api/v1/papers/{paper_id}/operations/{operation}"): [400, 404, 409],
         ("get", "/api/v1/tasks/{task_id}"): [404],
         ("post", "/api/v1/tasks/{task_id}/refresh"): [404],
-        ("post", "/api/v1/evidence/packs"): [400, 404],
-        ("post", "/api/v1/citations/ground"): [400, 404, 503],
+        ("post", "/api/v1/evidence/packs"): [400, 503],
+        ("post", "/api/v1/citations/ground"): [400, 503],
+        ("get", "/api/v1/workflows/{run_id}"): [404],
     }
 
     def custom_openapi():

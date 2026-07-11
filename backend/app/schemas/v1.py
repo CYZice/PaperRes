@@ -201,25 +201,27 @@ class EvidenceCitation(BaseModel):
     assets: list[AssetRef] = Field(default_factory=list)
 
 
+class WorkflowClaim(StrictModel):
+    claim_id: str | None = None
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class EvidencePackRequest(StrictModel):
-    question: str = Field(min_length=1)
-    evidence_ids: list[str] = Field(min_length=1, max_length=200)
-    include_contradictions: bool = True
-
-
-class CitationClaim(StrictModel):
-    claim_id: str
-    text: str = Field(min_length=1)
+    claims: list[WorkflowClaim] = Field(min_length=1, max_length=20)
+    scope: EvidenceScope = Field(default_factory=EvidenceScope)
+    filters: EvidenceFilters = Field(default_factory=EvidenceFilters)
+    top_k_per_claim: int = Field(default=5, ge=1, le=10)
 
 
 class CitationGroundRequest(StrictModel):
-    claims: list[CitationClaim] = Field(min_length=1, max_length=50)
-    evidence_ids: list[str] = Field(min_length=1, max_length=200)
+    draft: str = Field(min_length=1, max_length=20000)
+    scope: EvidenceScope = Field(default_factory=EvidenceScope)
+    filters: EvidenceFilters = Field(default_factory=EvidenceFilters)
+    top_k_per_claim: int = Field(default=5, ge=1, le=10)
 
 
 class OperationRequest(StrictModel):
     force: bool = False
-    provider: str | None = None
     options: dict = Field(default_factory=dict)
 
 
@@ -246,6 +248,7 @@ class TaskResponse(BaseModel):
     updated_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    details: dict = Field(default_factory=dict)
 
 
 class ApiError(BaseModel):
@@ -408,28 +411,25 @@ class BibliographyFormatResponse(BaseModel):
     style: str
 
 
-class EvidencePackItem(BaseModel):
-    evidence_id: str
-    support_type: str
-    confidence: float | None = None
-    citation: EvidenceCitation
+class WorkflowSubmissionResponse(BaseModel):
+    run_id: str
+    workflow: Literal["evidence_pack", "citation_grounding"]
+    status: Literal["queued"]
 
 
-class EvidencePackResponse(BaseModel):
-    pack_id: str
-    question: str
-    items: list[EvidencePackItem]
-
-
-class CitationGroundItem(BaseModel):
-    claim_id: str
-    status: Literal["contradicted", "supported", "partially_supported", "insufficient_evidence"]
-    confidence: float
-    citations: list[EvidenceCitation] = Field(default_factory=list)
-
-
-class CitationGroundResponse(BaseModel):
-    items: list[CitationGroundItem]
+class WorkflowRunResponse(BaseModel):
+    run_id: str
+    workflow: Literal["evidence_pack", "citation_grounding"]
+    status: Literal["queued", "running", "succeeded", "failed"]
+    progress: float
+    request: dict
+    result: dict | None = None
+    details: dict | None = None
+    error_message: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 class HealthResponse(BaseModel):

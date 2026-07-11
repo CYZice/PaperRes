@@ -13,7 +13,7 @@ def test_every_v1_operation_has_documented_success_and_runtime_errors() -> None:
             if method not in {"get", "post", "put", "patch", "delete"}:
                 continue
             responses = operation["responses"]
-            success = responses.get("200") or responses.get("201")
+            success = responses.get("200") or responses.get("201") or responses.get("202")
             assert success and success.get("content"), (
                 f"{method.upper()} {path} lacks success schema"
             )
@@ -42,6 +42,33 @@ def test_openapi_explains_evidence_search_contract() -> None:
         "/EvidenceSearchResponse"
     )
     assert "verify" in search["description"].lower()
+
+
+def test_evidence_scope_owns_paper_ids_not_filters() -> None:
+    schema = app.openapi()["components"]["schemas"]
+
+    assert "paper_ids" in schema["EvidenceScope"]["properties"]
+    assert "paper_ids" not in schema["EvidenceFilters"]["properties"]
+
+
+def test_pack_and_ground_expose_distinct_workflow_inputs() -> None:
+    schema = app.openapi()["components"]["schemas"]
+
+    pack = schema["EvidencePackRequest"]
+    ground = schema["CitationGroundRequest"]
+    assert pack["required"] == ["claims"]
+    assert "evidence_ids" not in pack["properties"]
+    assert "draft" not in pack["properties"]
+    assert ground["required"] == ["draft"]
+    assert "claims" not in ground["properties"]
+    assert "evidence_ids" not in ground["properties"]
+    assert "/api/v1/workflows/{run_id}" in app.openapi()["paths"]
+
+
+def test_multimodal_operation_is_exposed_through_the_v1_task_endpoint() -> None:
+    operation = app.openapi()["paths"]["/api/v1/papers/{paper_id}/operations/{operation}"]["post"]
+
+    assert "enrich_multimodal" in operation["description"]
 
 
 def test_reference_is_public_but_business_routes_remain_protected(monkeypatch) -> None:

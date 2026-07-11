@@ -284,3 +284,23 @@ $Token = $env:LITERATURE_KB_TOKEN
 | 返回 `409 CONTENT_NOT_READY` | 论文尚未完成 parse / build evidence / embed；轮询相应 task 后重试。 |
 | 返回 `401` | 确认请求含 `Authorization: Bearer <API_AUTH_TOKEN>`，且 token 未被引号或换行污染。 |
 | Agent 无法访问本机服务 | `127.0.0.1` 只对本机有效；远程 Agent 必须使用可达的 HTTPS 域名或受控网络通道。 |
+
+## 9. Provider Channels 与 API key
+
+1. 打开 `http://127.0.0.1:5174`，进入左侧 **Admin**。
+2. 输入 `.env` 中的 `ADMIN_API_TOKEN` 并点击“连接 / 刷新”。
+3. 进入 **Channels**，点击“添加渠道”。
+4. 一次填写 Provider、Base URL、需要的 role/model，并逐行粘贴 key；支持 `别名,key` 格式。
+5. 创建后可在同一渠道中测试、禁用或补充 key。同一个渠道的 key 池可服务多个 role。
+
+数据库 key 依赖 `ADMIN_SECRETS_MASTER_KEY` 加密保存；未配置时前端会禁用添加按钮。rerank 仅作为可选精排层，失败、超时或未配置时搜索自动返回原 RRF 结果，并在 `search_info` 中说明降级原因。
+
+## 10. 隔离的本地基础设施测试
+
+在 `backend` 目录执行：
+
+```powershell
+.\scripts\run_local_integration_tests.ps1
+```
+
+脚本使用独立的 `postgres-test:15433` 和 `redis-test:16380`，验证真实 PostgreSQL、Redis、RQ、scheduled job 及容器 stop/start 恢复。测试结束后自动删除测试容器和临时数据，不连接开发文献库。

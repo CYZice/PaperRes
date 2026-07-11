@@ -136,3 +136,24 @@ def test_controlled_provider_retry_rotates_away_from_rate_limited_key(monkeypatc
     assert response.status_code == 200
     assert http.kwargs[0]["headers"]["Authorization"] == "Bearer key-one"
     assert http.kwargs[1]["headers"]["Authorization"] == "Bearer key-two"
+
+
+def test_online_rerank_can_disable_gateway_retries():
+    endpoint = ModelEndpointConfig(
+        role="rerank", provider="dashscope", base_url="https://one",
+        api_key="key-one", model="rerank", credential_id="one",
+    )
+    http = _Http([_Response(429, "0"), _Response(200)])
+    gateway = DashScopeModelGateway(Settings(app_env="test", model_retry_max_attempts=3), http)
+
+    class Control:
+        def lease(self, *_args): return nullcontext()
+        def report_success(self, *_args): pass
+        def report_failure(self, *_args): pass
+        def record_event(self, *_args): pass
+
+    gateway.control = Control()
+    with pytest.raises(ProviderError):
+        gateway._controlled_post(endpoint, "/reranks", "rerank", max_attempts=1, json={})
+
+    assert len(http.kwargs) == 1

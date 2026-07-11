@@ -1,7 +1,17 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -25,15 +35,56 @@ class ProviderConfig(Base):
     breaker_cooldown_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ProviderChannel(Base):
+    __tablename__ = "provider_channels"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    base_url: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ProviderRoleBinding(Base):
+    __tablename__ = "provider_role_bindings"
+
+    binding_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    channel_id: Mapped[str] = mapped_column(ForeignKey("provider_channels.channel_id"), index=True)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rpm_limit: Mapped[int | None] = mapped_column(Integer)
+    tpm_limit: Mapped[int | None] = mapped_column(Integer)
+    breaker_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    breaker_cooldown_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
 
 
 class ProviderCredential(Base):
     __tablename__ = "provider_credentials"
-    __table_args__ = (UniqueConstraint("provider_config_id", "alias", name="uq_provider_credential_alias"),)
+    __table_args__ = (
+        UniqueConstraint("provider_config_id", "alias", name="uq_provider_credential_alias"),
+        UniqueConstraint("channel_id", "alias", name="uq_provider_credential_channel_alias"),
+    )
 
     credential_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    provider_config_id: Mapped[str] = mapped_column(ForeignKey("provider_configs.provider_config_id"), index=True)
+    provider_config_id: Mapped[str | None] = mapped_column(
+        ForeignKey("provider_configs.provider_config_id"), index=True
+    )
+    channel_id: Mapped[str | None] = mapped_column(
+        ForeignKey("provider_channels.channel_id"), index=True
+    )
     alias: Mapped[str] = mapped_column(String(100), nullable=False)
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
     key_suffix: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -46,7 +97,9 @@ class ProviderCredential(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class ProviderCallEvent(Base):
@@ -69,12 +122,18 @@ class ProviderCallEvent(Base):
     run_id: Mapped[str | None] = mapped_column(String(64), index=True)
     tokens_in: Mapped[int | None] = mapped_column(Integer)
     tokens_out: Mapped[int | None] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
 
 
 class ProviderMetricHourly(Base):
     __tablename__ = "provider_metric_hourly"
-    __table_args__ = (UniqueConstraint("bucket_start", "role", "provider", "model", name="uq_provider_metric_bucket"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "bucket_start", "role", "provider", "model", name="uq_provider_metric_bucket"
+        ),
+    )
 
     metric_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -92,7 +151,9 @@ class ProviderMetricHourly(Base):
 
 class ExecutionAttempt(Base):
     __tablename__ = "execution_attempts"
-    __table_args__ = (UniqueConstraint("owner_type", "owner_id", "attempt", name="uq_execution_attempt_owner"),)
+    __table_args__ = (
+        UniqueConstraint("owner_type", "owner_id", "attempt", name="uq_execution_attempt_owner"),
+    )
 
     attempt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_type: Mapped[str] = mapped_column(String(20), index=True)
@@ -118,7 +179,9 @@ class ConfigAuditLog(Base):
     target_id: Mapped[str] = mapped_column(String(64), nullable=False)
     changes: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     request_id: Mapped[str | None] = mapped_column(String(100))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
 
 
 class EvidenceJudgement(Base):

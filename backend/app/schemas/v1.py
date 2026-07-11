@@ -325,6 +325,9 @@ class SearchInfo(BaseModel):
     mode: Literal["lexical", "semantic", "hybrid"]
     index_version: str = "v1"
     semantic_fallback: bool = False
+    rerank_applied: bool = False
+    rerank_candidates: int = 0
+    rerank_degraded_reason: str | None = None
 
 
 class PaperSearchResponse(BaseModel):
@@ -356,6 +359,7 @@ class PaperContentResponse(BaseModel):
 class EvidenceSearchResponse(BaseModel):
     items: list[EvidenceHit]
     pagination: Pagination
+    search_info: SearchInfo | None = None
 
 
 class EvidenceContentWindow(BaseModel):

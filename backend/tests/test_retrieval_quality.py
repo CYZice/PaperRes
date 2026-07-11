@@ -1,15 +1,19 @@
-from sqlalchemy import select
 from types import SimpleNamespace
+
+from sqlalchemy import select
 
 from app.models.evidence_unit import EvidenceUnit
 from app.schemas.v1 import EvidenceSearchRequest
-from app.services.retrieval_service import RetrievalService
+from app.services.model_gateway import RerankResult
+from app.services.retrieval_service import RetrievalCandidate, RetrievalService
 from app.services.workflow_service import EvidencePackWorkflow
 
 
 def test_default_evidence_search_excludes_reference_sections():
     request = EvidenceSearchRequest(query="photocatalytic", scope={}, filters={})
-    statement = RetrievalService.__new__(RetrievalService)._constrained(select(EvidenceUnit), request)
+    statement = RetrievalService.__new__(RetrievalService)._constrained(
+        select(EvidenceUnit), request
+    )
 
     compiled = statement.compile()
     assert "section_type" in str(compiled)
@@ -22,7 +26,9 @@ def test_explicit_reference_filter_is_not_overridden():
     request = EvidenceSearchRequest(
         query="prior work", scope={}, filters={"section_type": ["references"]}
     )
-    statement = RetrievalService.__new__(RetrievalService)._constrained(select(EvidenceUnit), request)
+    statement = RetrievalService.__new__(RetrievalService)._constrained(
+        select(EvidenceUnit), request
+    )
 
     compiled = statement.compile()
     assert compiled.params == {"section_type_1": ["references"]}
@@ -43,9 +49,17 @@ def test_pack_result_uses_normalized_representation_instead_of_raw_mineru_json()
             return Result()
 
     evidence = SimpleNamespace(
-        evidence_id="ev_1", paper_id="paper_1", raw_content='{"image_source": {}}',
-        asset_ids=[], page=1, bbox=[0.1, 0.1, 0.2, 0.2], coordinate_space="normalized",
-        char_start=10, char_end=20, section_title="Results", section_type="body",
+        evidence_id="ev_1",
+        paper_id="paper_1",
+        raw_content='{"image_source": {}}',
+        asset_ids=[],
+        page=1,
+        bbox=[0.1, 0.1, 0.2, 0.2],
+        coordinate_space="normalized",
+        char_start=10,
+        char_end=20,
+        section_title="Results",
+        section_type="body",
     )
     candidate = SimpleNamespace(
         evidence=evidence,
@@ -61,3 +75,25 @@ def test_pack_result_uses_normalized_representation_instead_of_raw_mineru_json()
 
     assert payload["quote"] == "Fig. 1. Electrochemical properties."
     assert "image_source" not in payload["quote"]
+
+
+def test_evidence_rerank_uses_representation_text_and_preserves_missing_candidates():
+    class Gateway:
+        def rerank(self, _query, documents, _top_k):
+            assert documents == ["first", "second"]
+            return [RerankResult(index=1, score=0.9)]
+
+    service = RetrievalService.__new__(RetrievalService)
+    service.model_gateway = Gateway()
+    service.metrics = {}
+    first = RetrievalCandidate(
+        SimpleNamespace(evidence_id="ev_1"), SimpleNamespace(text="first"), 0.2
+    )
+    second = RetrievalCandidate(
+        SimpleNamespace(evidence_id="ev_2"), SimpleNamespace(text="second"), 0.1
+    )
+
+    result = service._rerank("query", [first, second])
+
+    assert [item.evidence.evidence_id for item in result] == ["ev_2", "ev_1"]
+    assert service.metrics["rerank_applied"] is True

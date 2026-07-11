@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from app.core.config import Settings
 from app.services.enrichment_service import EnrichmentService
+from app.services.mineru_representation import mineru_text, multimodal_text
 
 
 class Gateway:
@@ -20,8 +21,13 @@ class Gateway:
 
 def evidence(modality: str, order: int, text: str, page: int = 1):
     return SimpleNamespace(
-        evidence_id=f"ev_{modality}_{order}", modality=modality, block_order=order,
-        raw_content=text, page=page, section_title="Results", asset_ids=[],
+        evidence_id=f"ev_{modality}_{order}",
+        modality=modality,
+        block_order=order,
+        raw_content=text,
+        page=page,
+        section_title="Results",
+        asset_ids=[],
         evidence_metadata={"caption": "Fig. 1 caption", "figure_label": "Fig. 1"},
     )
 
@@ -30,7 +36,10 @@ def test_figure_representation_uses_same_page_text_without_vision():
     gateway = Gateway()
     service = EnrichmentService(None, Settings(app_env="test"), model_gateway=gateway)
     figure = evidence("figure", 10, "panel a")
-    context_pool = [evidence("text", 9, "nearest body evidence"), evidence("text", 3, "far body evidence", page=2)]
+    context_pool = [
+        evidence("text", 9, "nearest body evidence"),
+        evidence("text", 3, "far body evidence", page=2),
+    ]
 
     text, metadata, repr_type = service._representation_input(figure, context_pool)
 
@@ -55,3 +64,18 @@ def test_table_uses_structured_text_model_and_nearby_body_only():
     assert metadata["input"]["context"] == "nearby method details"
     assert gateway.json_calls == 1
     assert gateway.vision_calls == 0
+
+
+def test_mineru_json_is_removed_from_multimodal_representation():
+    raw = "{'image_source': {'path': 'images/a.png'}, 'chart_caption': ['Capacity retention']}"
+
+    assert mineru_text(raw) == "Capacity retention"
+    text = multimodal_text(
+        "figure", raw, caption="Fig. 2", section="Results", context="Cycle stability improved."
+    )
+
+    assert "Fig. 2" in text
+    assert "Capacity retention" in text
+    assert "Cycle stability improved" in text
+    assert "image_source" not in text
+    assert "images/a.png" not in text

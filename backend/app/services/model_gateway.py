@@ -1,10 +1,10 @@
 import base64
 import json
+import json as json_module
 import logging
 import mimetypes
 import random
 import time
-import json as json_module
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -15,8 +15,8 @@ from typing import Any
 import requests
 
 from app.core.config import ModelEndpointConfig, Settings
-from app.services.trace import get_current_trace
 from app.services.provider_control_service import ProviderControlService, ProviderError
+from app.services.trace import get_current_trace
 
 logger = logging.getLogger(__name__)
 trace_logger = logging.getLogger("app.trace")
@@ -70,7 +70,9 @@ class RerankResult:
 
 
 class ModelGateway:
-    def embed_texts(self, texts: list[str], timeout_seconds: int | None = None) -> list[list[float]]:
+    def embed_texts(
+        self, texts: list[str], timeout_seconds: int | None = None
+    ) -> list[list[float]]:
         raise NotImplementedError
 
     def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
@@ -98,7 +100,15 @@ class ModelGatewayRequestError(ModelGatewayError):
     def __init__(self, message: str, provider_error: ProviderError | None = None) -> None:
         super().__init__(message)
         if provider_error:
-            for name in ("role", "provider", "credential_id", "http_status", "error_code", "retryable", "retry_after"):
+            for name in (
+                "role",
+                "provider",
+                "credential_id",
+                "http_status",
+                "error_code",
+                "retryable",
+                "retry_after",
+            ):
                 setattr(self, name, getattr(provider_error, name))
 
 
@@ -168,13 +178,14 @@ class DashScopeModelGateway(ModelGateway):
                 endpoint,
                 "/reranks",
                 "rerank",
+                max_attempts=1,
                 json={
                     "model": endpoint.model,
                     "query": query,
                     "documents": documents,
                     "top_n": min(max(0, top_k), len(documents)),
                 },
-                timeout=(30, endpoint.timeout_seconds),
+                timeout=(3, min(2, endpoint.timeout_seconds)),
             )
             response.raise_for_status()
             body = response.json()
@@ -242,7 +253,6 @@ class DashScopeModelGateway(ModelGateway):
                 stream=self.settings.structured_stream,
                 operation="JSON completion",
             )
-            logger.warning("DASHSCOPE_JSON_RAW content=%s", str(content)[:4000])
             parsed = self._parse_json_content(content)
         except ModelGatewayRequestError:
             _finish_model_trace(span, status="error", error_type="ModelGatewayRequestError")
@@ -256,11 +266,7 @@ class DashScopeModelGateway(ModelGateway):
             _finish_model_trace(span)
             return {"items": parsed}
         if not isinstance(parsed, dict):
-            logger.warning(
-                "DASHSCOPE_JSON_INVALID_TOP_LEVEL type=%s raw=%s",
-                type(parsed).__name__,
-                str(content)[:1000],
-            )
+            logger.warning("DASHSCOPE_JSON_INVALID_TOP_LEVEL type=%s", type(parsed).__name__)
             _finish_model_trace(span, status="error", error_type="ModelGatewayRequestError")
             raise ModelGatewayRequestError(
                 "DashScope JSON completion failed while parsing response: "
@@ -303,8 +309,7 @@ class DashScopeModelGateway(ModelGateway):
     def _require_config(self, endpoint: ModelEndpointConfig) -> None:
         if endpoint.provider.lower() != "dashscope":
             raise ModelGatewayConfigError(
-                f"Provider '{endpoint.provider}' is not implemented for role "
-                f"{endpoint.role}."
+                f"Provider '{endpoint.provider}' is not implemented for role {endpoint.role}."
             )
         prefix = endpoint.role.upper()
         if not endpoint.api_key:
@@ -354,16 +359,27 @@ class DashScopeModelGateway(ModelGateway):
             time.sleep(self._retry_delay_seconds(getattr(last_error, "response", None), attempt))
         raise RuntimeError("Unreachable model retry state")
 
-    def _controlled_post(self, endpoint: ModelEndpointConfig, path: str, operation: str, **kwargs):
-        attempts = max(1, self.settings.model_retry_max_attempts)
+    def _controlled_post(
+        self,
+        endpoint: ModelEndpointConfig,
+        path: str,
+        operation: str,
+        max_attempts: int | None = None,
+        **kwargs,
+    ):
+        attempts = max(1, max_attempts or self.settings.model_retry_max_attempts)
         excluded: set[str] = set()
         last_error: ProviderError | None = None
         for attempt in range(1, attempts + 1):
             retry_sleep = self._retry_delay_seconds(None, attempt - 1)
-            current = endpoint if attempt == 1 else self.control.resolve_endpoint(endpoint.role, excluded)
+            current = (
+                endpoint if attempt == 1 else self.control.resolve_endpoint(endpoint.role, excluded)
+            )
             started = time.perf_counter()
             try:
-                estimated_tokens = len(json_module.dumps(kwargs.get("json") or {}, ensure_ascii=False)) // 4
+                estimated_tokens = (
+                    len(json_module.dumps(kwargs.get("json") or {}, ensure_ascii=False)) // 4
+                )
                 with self.control.lease(current, estimated_tokens):
                     response = self.http.post(
                         f"{current.base_url.rstrip('/')}{path}",
@@ -376,10 +392,18 @@ class DashScopeModelGateway(ModelGateway):
                     self.control.report_success(current)
                     self.control.record_event(current, operation, "success", latency, attempt)
                     return response
-                retry_header = getattr(response, "headers", {}).get("Retry-After") if status == 429 else None
+                retry_header = (
+                    getattr(response, "headers", {}).get("Retry-After") if status == 429 else None
+                )
                 if retry_header:
                     retry_sleep = self._retry_delay_seconds(response, attempt - 1)
-                retry_after = retry_sleep if retry_header else (60, 180, 600)[min(attempt - 1, 2)] if status == 429 else None
+                retry_after = (
+                    retry_sleep
+                    if retry_header
+                    else (60, 180, 600)[min(attempt - 1, 2)]
+                    if status == 429
+                    else None
+                )
                 error = ProviderError(
                     f"Provider returned HTTP {status}.",
                     role=current.role,
@@ -387,9 +411,13 @@ class DashScopeModelGateway(ModelGateway):
                     credential_id=current.credential_id,
                     http_status=status,
                     error_code=(
-                        "PROVIDER_RATE_LIMITED" if status == 429 else
-                        "PROVIDER_AUTH_FAILED" if status in {401, 403} else
-                        "PROVIDER_UNAVAILABLE" if status >= 500 else "PROVIDER_BAD_REQUEST"
+                        "PROVIDER_RATE_LIMITED"
+                        if status == 429
+                        else "PROVIDER_AUTH_FAILED"
+                        if status in {401, 403}
+                        else "PROVIDER_UNAVAILABLE"
+                        if status >= 500
+                        else "PROVIDER_BAD_REQUEST"
                     ),
                     retryable=status == 429 or status >= 500,
                     retry_after=retry_after,
@@ -403,7 +431,11 @@ class DashScopeModelGateway(ModelGateway):
             except ProviderError as exc:
                 last_error = exc
             except requests.RequestException as exc:
-                code = "PROVIDER_TIMEOUT" if isinstance(exc, requests.Timeout) else "PROVIDER_UNAVAILABLE"
+                code = (
+                    "PROVIDER_TIMEOUT"
+                    if isinstance(exc, requests.Timeout)
+                    else "PROVIDER_UNAVAILABLE"
+                )
                 last_error = ProviderError(
                     f"Provider request failed: {exc}",
                     role=current.role,
@@ -414,8 +446,14 @@ class DashScopeModelGateway(ModelGateway):
                 )
                 latency = int((time.perf_counter() - started) * 1000)
                 self.control.report_failure(current, last_error)
-                self.control.record_event(current, operation, "failure", latency, attempt, last_error)
-            if current.credential_id and last_error and last_error.error_code in {"PROVIDER_RATE_LIMITED", "PROVIDER_AUTH_FAILED"}:
+                self.control.record_event(
+                    current, operation, "failure", latency, attempt, last_error
+                )
+            if (
+                current.credential_id
+                and last_error
+                and last_error.error_code in {"PROVIDER_RATE_LIMITED", "PROVIDER_AUTH_FAILED"}
+            ):
                 excluded.add(current.credential_id)
             if attempt == attempts:
                 raise last_error
@@ -423,7 +461,9 @@ class DashScopeModelGateway(ModelGateway):
         raise RuntimeError("Unreachable controlled provider retry state")
 
     def _retry_delay_seconds(self, response, retry_index: int) -> float:
-        header = getattr(response, "headers", {}).get("Retry-After") if response is not None else None
+        header = (
+            getattr(response, "headers", {}).get("Retry-After") if response is not None else None
+        )
         if header:
             try:
                 return max(0.0, float(header))
@@ -497,8 +537,7 @@ class DashScopeModelGateway(ModelGateway):
             path = Path(image_path)
             media_type = mimetypes.guess_type(path.name)[0] or "image/png"
             data_url = (
-                f"data:{media_type};base64,"
-                f"{base64.b64encode(path.read_bytes()).decode('ascii')}"
+                f"data:{media_type};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
             )
             response = self._controlled_post(
                 endpoint,

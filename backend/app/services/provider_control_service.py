@@ -9,8 +9,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import redis
-from rq import get_current_job
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from rq import get_current_job
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,7 +18,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import ModelEndpointConfig, Settings
 from app.core.ids import new_id
 from app.db.session import SessionLocal
-from app.models.operational_control import ProviderCallEvent, ProviderConfig, ProviderCredential, ProviderMetricHourly
+from app.models.operational_control import (
+    ProviderCallEvent,
+    ProviderChannel,
+    ProviderConfig,
+    ProviderCredential,
+    ProviderMetricHourly,
+    ProviderRoleBinding,
+)
 from app.services.trace import get_current_trace
 
 
@@ -98,32 +105,66 @@ class ProviderControlService:
         fallback = getattr(self.settings, f"{role}_endpoint")
         db = SessionLocal()
         try:
-            config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
-            if config is None:
-                return self._env_endpoint(fallback)
-            endpoint = ModelEndpointConfig(
-                role=role,
-                provider=config.provider,
-                base_url=config.base_url,
-                model=config.model,
-                enabled=config.enabled,
-                timeout_seconds=config.timeout_seconds,
-                max_concurrency=config.max_concurrency,
-                rpm_limit=config.rpm_limit,
-                tpm_limit=config.tpm_limit,
-                breaker_threshold=config.breaker_threshold,
-                breaker_cooldown_seconds=config.breaker_cooldown_seconds,
-            )
+            channel_row = db.execute(
+                select(ProviderRoleBinding, ProviderChannel)
+                .join(ProviderChannel, ProviderChannel.channel_id == ProviderRoleBinding.channel_id)
+                .where(ProviderRoleBinding.role == role)
+            ).first()
+            config = None
+            if channel_row:
+                binding, channel = channel_row
+                endpoint = ModelEndpointConfig(
+                    role=role,
+                    provider=channel.provider,
+                    base_url=channel.base_url,
+                    model=binding.model,
+                    enabled=channel.enabled and binding.enabled,
+                    timeout_seconds=binding.timeout_seconds,
+                    max_concurrency=binding.max_concurrency,
+                    rpm_limit=binding.rpm_limit,
+                    tpm_limit=binding.tpm_limit,
+                    breaker_threshold=binding.breaker_threshold,
+                    breaker_cooldown_seconds=binding.breaker_cooldown_seconds,
+                )
+                credential_filter = ProviderCredential.channel_id == channel.channel_id
+            else:
+                config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
+                if config is None:
+                    return self._env_endpoint(fallback)
+                endpoint = ModelEndpointConfig(
+                    role=role,
+                    provider=config.provider,
+                    base_url=config.base_url,
+                    model=config.model,
+                    enabled=config.enabled,
+                    timeout_seconds=config.timeout_seconds,
+                    max_concurrency=config.max_concurrency,
+                    rpm_limit=config.rpm_limit,
+                    tpm_limit=config.tpm_limit,
+                    breaker_threshold=config.breaker_threshold,
+                    breaker_cooldown_seconds=config.breaker_cooldown_seconds,
+                )
+                credential_filter = (
+                    ProviderCredential.provider_config_id == config.provider_config_id
+                )
             credentials = db.scalars(
                 select(ProviderCredential)
                 .where(
-                    ProviderCredential.provider_config_id == config.provider_config_id,
+                    credential_filter,
                     ProviderCredential.status == "active",
                 )
-                .order_by(ProviderCredential.cooldown_until.asc().nullsfirst(), ProviderCredential.last_success_at.asc().nullsfirst())
+                .order_by(
+                    ProviderCredential.cooldown_until.asc().nullsfirst(),
+                    ProviderCredential.last_success_at.asc().nullsfirst(),
+                )
             ).all()
             now = datetime.now(UTC)
-            eligible = [credential for credential in credentials if credential.credential_id not in (exclude or set()) and not (credential.cooldown_until and credential.cooldown_until > now)]
+            eligible = [
+                credential
+                for credential in credentials
+                if credential.credential_id not in (exclude or set())
+                and not (credential.cooldown_until and credential.cooldown_until > now)
+            ]
             if eligible:
                 credential = min(
                     eligible,
@@ -136,13 +177,17 @@ class ProviderControlService:
                 endpoint.credential_id = credential.credential_id
                 return endpoint
             env = self._env_endpoint(fallback)
-            if env.api_key and env.credential_id not in (exclude or set()) and not self._env_cooling(role):
+            if (
+                env.api_key
+                and env.credential_id not in (exclude or set())
+                and not self._env_cooling(role)
+            ):
                 endpoint.api_key, endpoint.credential_id = env.api_key, env.credential_id
                 return endpoint
             raise ProviderError(
                 f"No healthy credential is available for {role}.",
                 role=role,
-                provider=config.provider,
+                provider=endpoint.provider,
                 error_code="PROVIDER_CAPACITY_WAIT",
                 retry_after=60,
             )
@@ -179,7 +224,9 @@ class ProviderControlService:
         credential_key = f"provider:key-leases:{endpoint.credential_id}"
         now_ms = int(time.time() * 1000)
         expires_ms = now_ms + max(30, endpoint.timeout_seconds + 30) * 1000
-        acquired = self.redis.eval(self.ACQUIRE_SCRIPT, 1, key, now_ms, expires_ms, endpoint.max_concurrency, token)
+        acquired = self.redis.eval(
+            self.ACQUIRE_SCRIPT, 1, key, now_ms, expires_ms, endpoint.max_concurrency, token
+        )
         if not acquired:
             raise ProviderError(
                 f"Provider concurrency is exhausted for {endpoint.role}.",
@@ -197,7 +244,11 @@ class ProviderControlService:
             self.BUDGET_SCRIPT, 1, f"provider:rpm:{endpoint.role}:{minute}", 1, endpoint.rpm_limit
         )
         tpm_ok = not endpoint.tpm_limit or self.redis.eval(
-            self.BUDGET_SCRIPT, 1, f"provider:tpm:{endpoint.role}:{minute}", max(1, estimated_tokens), endpoint.tpm_limit
+            self.BUDGET_SCRIPT,
+            1,
+            f"provider:tpm:{endpoint.role}:{minute}",
+            max(1, estimated_tokens),
+            endpoint.tpm_limit,
         )
         if not rpm_ok or not tpm_ok:
             self.redis.zrem(key, token)
@@ -205,8 +256,10 @@ class ProviderControlService:
             self.redis.zrem(credential_key, token)
             raise ProviderError(
                 f"Provider minute budget is exhausted for {endpoint.role}.",
-                role=endpoint.role, provider=endpoint.provider,
-                credential_id=endpoint.credential_id, error_code="PROVIDER_CAPACITY_WAIT",
+                role=endpoint.role,
+                provider=endpoint.provider,
+                credential_id=endpoint.credential_id,
+                error_code="PROVIDER_CAPACITY_WAIT",
                 retry_after=max(1, 60 - int(time.time()) % 60),
             )
         try:
@@ -235,15 +288,25 @@ class ProviderControlService:
         failures = int(self.redis.incr(failures_key))
         self.redis.expire(failures_key, 60)
         if failures >= endpoint.breaker_threshold:
-            self.redis.setex(f"provider:breaker:{endpoint.role}", endpoint.breaker_cooldown_seconds, "1")
+            self.redis.setex(
+                f"provider:breaker:{endpoint.role}", endpoint.breaker_cooldown_seconds, "1"
+            )
         delay = error.retry_after or (60 if error.http_status == 429 else 0)
         if endpoint.credential_id and endpoint.credential_id.startswith("env:"):
             if delay:
-                self.redis.setex(f"provider:cooldown:{endpoint.credential_id}", max(1, int(delay)), str(time.time() + delay))
+                self.redis.setex(
+                    f"provider:cooldown:{endpoint.credential_id}",
+                    max(1, int(delay)),
+                    str(time.time() + delay),
+                )
             return
         db = SessionLocal()
         try:
-            credential = db.get(ProviderCredential, endpoint.credential_id) if endpoint.credential_id else None
+            credential = (
+                db.get(ProviderCredential, endpoint.credential_id)
+                if endpoint.credential_id
+                else None
+            )
             if credential:
                 credential.consecutive_failures += 1
                 credential.last_failure_at = now
@@ -271,23 +334,25 @@ class ProviderControlService:
         function_name = str(job.func_name) if job else ""
         db = SessionLocal()
         try:
-            db.add(ProviderCallEvent(
-                event_id=new_id("pevent"),
-                role=endpoint.role,
-                provider=endpoint.provider,
-                model=endpoint.model,
-                credential_id=endpoint.credential_id,
-                operation=operation,
-                status=status,
-                error_code=error.error_code if error else None,
-                http_status=error.http_status if error else None,
-                latency_ms=latency_ms,
-                attempt=attempt,
-                request_id=trace.request_id if trace else None,
-                trace_id=trace.trace_id if trace else None,
-                task_id=owner_id if function_name.endswith("execute_task") else None,
-                run_id=owner_id if function_name.endswith("execute_workflow") else None,
-            ))
+            db.add(
+                ProviderCallEvent(
+                    event_id=new_id("pevent"),
+                    role=endpoint.role,
+                    provider=endpoint.provider,
+                    model=endpoint.model,
+                    credential_id=endpoint.credential_id,
+                    operation=operation,
+                    status=status,
+                    error_code=error.error_code if error else None,
+                    http_status=error.http_status if error else None,
+                    latency_ms=latency_ms,
+                    attempt=attempt,
+                    request_id=trace.request_id if trace else None,
+                    trace_id=trace.trace_id if trace else None,
+                    task_id=owner_id if function_name.endswith("execute_task") else None,
+                    run_id=owner_id if function_name.endswith("execute_workflow") else None,
+                )
+            )
             db.commit()
         except SQLAlchemyError:
             db.rollback()
@@ -307,30 +372,51 @@ def aggregate_provider_metrics() -> dict:
         bucket = func.date_trunc("hour", ProviderCallEvent.created_at).label("bucket")
         rows = db.execute(
             select(
-                bucket, ProviderCallEvent.role, ProviderCallEvent.provider, ProviderCallEvent.model,
+                bucket,
+                ProviderCallEvent.role,
+                ProviderCallEvent.provider,
+                ProviderCallEvent.model,
                 func.count(),
                 func.count().filter(ProviderCallEvent.status == "success"),
                 func.count().filter(ProviderCallEvent.error_code == "PROVIDER_RATE_LIMITED"),
                 func.count().filter(ProviderCallEvent.error_code == "PROVIDER_TIMEOUT"),
                 func.count().filter(ProviderCallEvent.status == "failure"),
-                func.sum(ProviderCallEvent.latency_ms), func.max(ProviderCallEvent.latency_ms),
-            ).where(ProviderCallEvent.created_at >= cutoff).group_by(bucket, ProviderCallEvent.role, ProviderCallEvent.provider, ProviderCallEvent.model)
+                func.sum(ProviderCallEvent.latency_ms),
+                func.max(ProviderCallEvent.latency_ms),
+            )
+            .where(ProviderCallEvent.created_at >= cutoff)
+            .group_by(
+                bucket, ProviderCallEvent.role, ProviderCallEvent.provider, ProviderCallEvent.model
+            )
         ).all()
         for row in rows:
             values = {
                 "metric_id": f"metric_{hashlib.sha256(f'{row[0]}:{row[1]}:{row[2]}:{row[3]}'.encode()).hexdigest()[:24]}",
-                "bucket_start": row[0], "role": row[1], "provider": row[2], "model": row[3],
-                "total_calls": row[4], "success_calls": row[5], "rate_limited_calls": row[6],
-                "timeout_calls": row[7], "failed_calls": row[8], "latency_sum_ms": row[9] or 0,
+                "bucket_start": row[0],
+                "role": row[1],
+                "provider": row[2],
+                "model": row[3],
+                "total_calls": row[4],
+                "success_calls": row[5],
+                "rate_limited_calls": row[6],
+                "timeout_calls": row[7],
+                "failed_calls": row[8],
+                "latency_sum_ms": row[9] or 0,
                 "latency_max_ms": row[10] or 0,
             }
             statement = insert(ProviderMetricHourly).values(**values)
             statement = statement.on_conflict_do_update(
                 constraint="uq_provider_metric_bucket",
-                set_={key: value for key, value in values.items() if key not in {"metric_id", "bucket_start", "role", "provider", "model"}},
+                set_={
+                    key: value
+                    for key, value in values.items()
+                    if key not in {"metric_id", "bucket_start", "role", "provider", "model"}
+                },
             )
             db.execute(statement)
-        deleted = db.execute(delete(ProviderCallEvent).where(ProviderCallEvent.created_at < cutoff)).rowcount
+        deleted = db.execute(
+            delete(ProviderCallEvent).where(ProviderCallEvent.created_at < cutoff)
+        ).rowcount
         db.commit()
         return {"buckets": len(rows), "deleted_events": deleted}
     finally:

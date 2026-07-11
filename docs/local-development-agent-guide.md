@@ -1,0 +1,286 @@
+# 本地开发与 Agent 接入指南
+
+本文面向需要开发、调试或接入 Literature KB 的同学。目标是让你在本地完整启动服务，并让任意能发 HTTP 请求的 Agent 安全地调用文献库。
+
+> 接口字段、枚举和校验以运行中的 `GET /openapi.json` 为准；接口语义详见 [API 文档](api.md)。
+
+## 1. 架构与调用边界
+
+```mermaid
+flowchart LR
+    A["Agent / 调用方"] -->|"HTTPS + Bearer token"| B["Literature KB API"]
+    B --> C[("PostgreSQL + pgvector")]
+    B --> D[("Redis")]
+    B --> E["storage/ 文件目录"]
+    F["RQ Worker"] --> C
+    F --> D
+    F --> E
+F --> G["MinerU / 模型服务"]
+```
+
+- Agent 只需访问 API；不应直接访问 PostgreSQL、Redis 或 `storage/`。
+- 论文解析、证据构建、向量化和引用工作流是异步任务，必须同时启动 API 和 worker。
+- 前端不是 Agent 接入的必需组件。
+
+## 2. 本地开发前提
+
+- Python 3.12 或更高版本。
+- Docker Desktop（用于 PostgreSQL 和 Redis）。
+- 可访问的 MinerU 与模型服务；运行时会校验所有启用的模型角色配置。
+
+项目根目录为仓库根目录，后文记作 `$RepoRoot`；PowerShell 示例默认在 Windows 下执行。
+
+## 3. 首次本地启动
+
+### 3.1 启动基础依赖
+
+在仓库根目录执行：
+
+```powershell
+docker compose up -d postgres redis
+```
+
+这会启动 PostgreSQL（含 pgvector）和 Redis。文献结构、元数据、参考文献与图表锚点均由 MinerU 原生产物增强；API 和 worker 仍需要 PostgreSQL 与 Redis。
+
+### 3.2 创建 Python 环境并安装后端依赖
+
+```powershell
+Set-Location backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+### 3.3 配置环境变量
+
+复制示例配置：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+至少检查并填写下列配置：
+
+```dotenv
+# 本地也建议开启，避免开发时遗漏鉴权逻辑。
+API_AUTH_TOKEN=replace-with-a-long-local-secret
+
+DATABASE_URL=postgresql+psycopg://literature:literature@localhost:5432/literature_kb
+REDIS_URL=redis://localhost:6379/0
+STORAGE_ROOT=../storage
+
+# 所有 enabled 的模型角色都必须配置真实地址和密钥。
+EMBEDDING_BASE_URL=https://...
+EMBEDDING_API_KEY=...
+STRUCTURED_BASE_URL=https://...
+STRUCTURED_API_KEY=...
+LLM_BASE_URL=https://...
+LLM_API_KEY=...
+VISION_BASE_URL=https://...
+VISION_API_KEY=...
+
+# 不使用 rerank 时，显式关闭；否则也要填 RERANK_BASE_URL/API_KEY。
+RERANK_ENABLED=false
+
+# 使用 MinerU 解析 PDF 时需要。
+MINERU_API_TOKEN=...
+```
+
+不要提交 `.env`，也不要把 token 或上游模型密钥写进 Agent 的 prompt、日志或源码。`EMBEDDING_DIMENSION` 目前必须保持为 `1024`。
+
+### 3.4 初始化或升级数据库
+
+```powershell
+python -m alembic upgrade head
+```
+
+新环境必须先执行迁移。已有开发数据时，这条命令只会向前升级；不要使用重置脚本处理需要保留的数据。
+
+### 3.5 分别启动 API 与 worker
+
+打开两个 PowerShell 窗口，均进入 `backend` 并激活虚拟环境。
+
+窗口 A：
+
+```powershell
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+窗口 B：
+
+```powershell
+python -m app.worker
+```
+
+Windows 上 worker 会使用 `SimpleWorker`；这是项目针对 Windows 本地开发的兼容行为。
+
+## 4. 启动验证与接口发现
+
+设定本地地址和鉴权头：
+
+```powershell
+$BaseUrl = "http://127.0.0.1:8000"
+$Token = "replace-with-a-long-local-secret"
+$Headers = @{ Authorization = "Bearer $Token" }
+```
+
+先验证进程存活（该接口不鉴权）：
+
+```powershell
+Invoke-RestMethod "$BaseUrl/health"
+```
+
+再检查业务依赖是否就绪：
+
+```powershell
+Invoke-RestMethod "$BaseUrl/api/v1/system/health" -Headers $Headers
+```
+
+Agent 或调用程序首次接入应读取运行时契约：
+
+```powershell
+Invoke-RestMethod "$BaseUrl/openapi.json" | ConvertTo-Json -Depth 20
+```
+
+浏览器可打开 `$BaseUrl/docs` 查看 Swagger UI。`/openapi.json` 和 `/docs` 是匿名入口，但所有 `/api/v1/*` 业务路由都需要 Bearer token（当 `API_AUTH_TOKEN` 已设置时）。
+
+## 5. Agent 最小调用链
+
+### 5.1 检索、核验并回源
+
+搜索只返回候选 evidence，不能直接作为最终引用依据。必须继续读取正文上下文和 source。
+
+```powershell
+$searchBody = @{
+  query = "evidence that retrieval improves factual accuracy"
+  scope = @{ paper_ids = @() }
+  filters = @{ modality = @("text") }
+  top_k = 20
+  page = 1
+  page_size = 5
+} | ConvertTo-Json -Depth 8
+
+$search = Invoke-RestMethod `
+  -Uri "$BaseUrl/api/v1/evidence/search" `
+  -Method Post `
+  -Headers $Headers `
+  -ContentType "application/json" `
+  -Body $searchBody
+
+$evidenceId = $search.items[0].evidence_id
+
+$content = Invoke-RestMethod `
+  -Uri "$BaseUrl/api/v1/evidence/$evidenceId/content" `
+  -Headers $Headers
+
+$source = Invoke-RestMethod `
+  -Uri "$BaseUrl/api/v1/evidence/$evidenceId/source" `
+  -Headers $Headers
+```
+
+使用 `$content.content.text` 核验语义，使用 `$source.citation` 中的论文信息、原文和页码/bbox 生成可追溯引用。若返回 `pdf_asset_id`，可继续调用 `GET /api/v1/assets/{asset_id}/download` 下载原始资源。
+
+### 5.2 限定论文范围
+
+当 Agent 已知论文 ID 时，应该用 `scope.paper_ids` 缩小检索范围，避免全库检索：
+
+```json
+{
+  "query": "What limitations do the authors report?",
+  "scope": { "paper_ids": ["paper_abc"] },
+  "filters": { "section_type": ["limitations", "discussion"] },
+  "top_k": 20,
+  "page": 1,
+  "page_size": 10
+}
+```
+
+不确定可用筛选字段时，先调用 `GET /api/v1/papers/meta-catalog`，不要猜测字段或枚举值。
+
+### 5.3 异步工作流：Evidence Pack 与 Citation Grounding
+
+Evidence Pack 接受明确的 `claims[]`；Citation Grounding 接受一整段 `draft`。两者都会先返回 `202` 和 `run_id`，需轮询 workflow：
+
+```powershell
+$packBody = @{
+  claims = @(
+    @{ claim_id = "c1"; text = "Retrieval improves factual accuracy." }
+  )
+  scope = @{ paper_ids = @("paper_abc") }
+  top_k_per_claim = 5
+} | ConvertTo-Json -Depth 8
+
+$submission = Invoke-RestMethod `
+  -Uri "$BaseUrl/api/v1/evidence/packs" `
+  -Method Post `
+  -Headers $Headers `
+  -ContentType "application/json" `
+  -Body $packBody
+
+do {
+  Start-Sleep -Seconds 2
+  $run = Invoke-RestMethod `
+    -Uri "$BaseUrl/api/v1/workflows/$($submission.run_id)" `
+    -Headers $Headers
+} while ($run.status -in @("queued", "running"))
+
+$run
+```
+
+- 论文处理任务使用 `task_id`，查询 `GET /api/v1/tasks/{task_id}`。
+- Evidence Pack / Citation Grounding 使用 `run_id`，查询 `GET /api/v1/workflows/{run_id}`。
+- 不要混用两类 ID；失败时记录响应头或错误体中的 `request_id`，方便排查。
+
+## 6. Agent 实现约定
+
+Agent 应遵循以下规则：
+
+1. 启动时检查 `/api/v1/system/health`；依赖未就绪时不要无限重试。
+2. 首次接入或版本升级后读取 `/openapi.json`；不要把本文中的示例当作不可变 schema。
+3. 将 Base URL 和 token 配置为部署环境变量，例如 `LITERATURE_KB_BASE_URL`、`LITERATURE_KB_TOKEN`。
+4. 每个请求带 `Authorization: Bearer ...`；可选地发送唯一的 `X-Request-ID`，用于跨服务排障。
+5. `evidence/search` 的命中只是候选。要在最终回答中引用时，必须读取 `/content`，必要时再读取 `/source`。
+6. 使用 `scope.paper_ids` 或 `scope.evidence_ids` 约束范围；除非任务明确要求，不进行无边界的全库检索。
+7. 对 `503` 使用指数退避并限制重试次数；对 `400` 修正请求，对 `401` 刷新凭据，对 `404` 停止使用该 ID，对 `409` 等待前置任务完成。
+
+以下是可直接放入 Agent 工具说明的简版约定：
+
+```text
+Literature KB 的 Base URL 和 Bearer token 由环境变量提供。
+先读取 /openapi.json 确认运行时契约。检索时先调用 POST /api/v1/evidence/search；
+每个用于结论或引用的 evidence_id 都必须再调用 GET /content，必要时调用 GET /source。
+异步论文处理轮询 /api/v1/tasks/{task_id}；引用工作流轮询 /api/v1/workflows/{run_id}。
+```
+
+## 7. 接入远程环境
+
+部署到服务器后，外部 Agent 的调用方式与本地完全相同，只需将：
+
+```powershell
+$BaseUrl = "https://kb.example.com"
+$Token = $env:LITERATURE_KB_TOKEN
+```
+
+替换为真实地址和由密钥系统注入的 token。
+
+生产环境必须：
+
+- 仅向公网暴露经反向代理保护的 HTTPS API；不要暴露 PostgreSQL、Redis 端口。
+- 将 API、worker、PostgreSQL 数据卷和 `storage/` 作为同一套持久化服务部署。
+- 在反向代理或网关配置 TLS、请求大小上限、速率限制和访问日志。
+- 将 `API_AUTH_TOKEN`、MinerU token 和模型密钥放入服务器密钥管理或部署环境变量。
+- 限制 `/openapi.json` 与 `/docs` 的访问范围（例如仅内网、VPN 或网关鉴权），若接口定义本身不应公开。
+
+当前服务提供 REST/OpenAPI 接口，并未提供 MCP endpoint。如需在支持 MCP 的客户端中自动发现工具，可额外部署一个 MCP 包装层：该层保存 Bearer token，并把 MCP tool 调用转发到本 API；不要让 MCP 客户端直接获得长期生产 token。
+
+## 8. 常见问题
+
+| 现象 | 优先检查 |
+| --- | --- |
+| API 启动即报模型配置错误 | `.env` 中所有启用角色是否均有真实 `BASE_URL` 和 `API_KEY`；不用 rerank 则设为 `false`。 |
+| workflow/task 一直是 `queued` | worker 是否已启动，Redis 是否可连接。 |
+| evidence search 返回 `503` | embedding 服务、向量库和对应论文 `embedding_status` 是否就绪。 |
+| 返回 `409 CONTENT_NOT_READY` | 论文尚未完成 parse / build evidence / embed；轮询相应 task 后重试。 |
+| 返回 `401` | 确认请求含 `Authorization: Bearer <API_AUTH_TOKEN>`，且 token 未被引号或换行污染。 |
+| Agent 无法访问本机服务 | `127.0.0.1` 只对本机有效；远程 Agent 必须使用可达的 HTTPS 域名或受控网络通道。 |

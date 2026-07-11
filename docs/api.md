@@ -1,4 +1,4 @@
-# Literature KB API 文档（给 agent 开发同学）
+# Literature KB API 文档
 
 本文是面向内部 agent 开发同学的**人类可读接入手册**。它说明：
 

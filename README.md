@@ -1,169 +1,216 @@
 # Literature KB
 
-面向科研 Agent 的可追溯文献 Evidence API。MinerU 是唯一 canonical parser：它生成 `PaperContent`、content-map v2、页码、bbox 与派生资源；GROBID 不参与主文本、字符定位、PDF 高亮或 Grounding。
+Literature KB 是一个面向科研 / 检索型 agent 的文献证据库。它的定位不是“直接回答问题的 agent”，而是给 agent 提供一套稳定的文献基础设施：**论文入库、内容解析、证据检索、正文核验、PDF 回源、引用落地、工作流追踪**。
 
-## 能力边界
+对 agent 来说，这套系统最重要的价值是：
 
-| 层级 | 输入 | 输出 | 职责 |
-| --- | --- | --- | --- |
-| Search / Content / Source / Asset | query、`evidence_id` | 候选证据、上下文、PDF 定位、资源 | Agent 可自由组合的原子能力 |
-| Evidence Pack | 显式 `claims[]` | `claim → verified evidence[]` | 检索、读取 canonical context、核验证据；不拆解问题、不生成答案 |
-| Citation Grounding | `draft` | 原 draft + citation、未验证/矛盾结论 | 后端确定 draft span，LLM 选择可核验 span，内部复用 Evidence Pack |
+- **可检索**：能在论文库中搜索论文与 evidence。
+- **可阅读**：能读取论文正文窗口与 evidence 上下文。
+- **可回源**：能把 evidence 还原到 PDF 页码、bbox 和相关资源。
+- **可核验**：能把 search 命中的候选证据再做正文核验。
+- **可生成引用产物**：能构建 Evidence Pack，也能对 draft 做 Citation Grounding。
+- **可追踪状态**：能区分 paper processing task 与 workflow run，方便外部 agent 做轮询和恢复。
 
-Evidence Pack 和 Citation Grounding 都是异步 workflow tool，而不是 CRUD API。它们只生成验证与引用产物，不修改 canonical paper data。
+如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。
 
-## 当前工具流
+## 1. 它当前能做什么
 
-```text
-上传 PDF → Parse (MinerU) → Build Evidence → Enrich MinerU assets → Embed
-                                                    ↓
-evidence/search → evidence/{evidence_id}/content → workflow run → source | asset
-```
+### 论文与内容层
 
-- `POST /api/v1/evidence/search` 返回可追溯 Evidence hit。
-- `GET /api/v1/evidence/{evidence_id}/content` 返回锚点附近正文，供 Agent 核验。
-- `POST /api/v1/evidence/packs` 以显式 claims 构建并核验证据包。
-- `POST /api/v1/citations/ground` 从 draft 提取待核验 span、复用 Pack 并回填引用。
-- 两个 workflow 均返回 `run_id`；调用 `GET /api/v1/workflows/{run_id}` 查询阶段、重试状态和最终结果。
+- 上传 PDF，创建论文记录。
+- 对论文做 parse，生成 canonical content。
+- 浏览论文摘要、年份、doi、venue、语言、处理状态与能力标记。
+- 分页读取整篇论文正文窗口。
 
-## Citation Grounding 的定位方式
+### Evidence 层
 
-Citation Grounding **不要求 LLM 计算 Python 字符 offset**。这是故障根因：模型容易因 Unicode、标点、复述或 off-by-one 返回错误位置。
+- 按自然语言 query 检索 evidence。
+- 按已知 `paper_id` 浏览该论文已有 evidence。
+- 读取 evidence 的上下文窗口，而不是只看检索 snippet。
+- 将 evidence 回源到 PDF 位置、页码、bbox 与资源。
 
-服务端先用 draft 原文生成不重叠的句子 span：
+### 资源与关系层
 
-```json
-{"span_id":"span_1","text":"The electrolyte is non-flammable.","start":0,"end":33}
-```
+- 浏览论文 assets，例如 pdf、figure、table、formula、image、attachment。
+- 获取单个 asset 的元数据或下载其二进制内容。
+- 浏览论文 references / citations。
+- 浏览文内 citation contexts。
 
-LLM 只返回 `{ "span_id": "span_1", "claim": "..." }`。服务端验证 ID、排序并使用自身保存的 offset 插入 marker。因此 `grounded_answer` 除 `[1]` 或 `[unverified]` 外逐字保持原 draft。每个 span 仅选择最佳 1 条正向 evidence：优先 `supported`，再比较 confidence 和 retrieval score。矛盾证据只在 `contradictory_evidence` 返回，不会作为正向 citation。
+### Agent 工作流层
 
-## 配置与启动
+- **Evidence Pack**：输入显式 `claims[]`，返回 claim 到 evidence 的核验结果。
+- **Citation Grounding**：输入 `draft`，自动抽取可核验 span，复用 Pack 结果并回填 citation marker。
+- bibliography formatting：把显式 `paper_id` / `reference_id` 格式化成引文字符串。
 
-复制 `backend/.env.example` 到 `backend/.env`，填写角色化的真实 provider 配置：
+### 状态与流程控制层
 
-```text
-EMBEDDING_PROVIDER / BASE_URL / API_KEY / MODEL / DIMENSION
-STRUCTURED_PROVIDER / BASE_URL / API_KEY / MODEL
-LLM_PROVIDER / BASE_URL / API_KEY / MODEL
-MINERU_API_TOKEN / MINERU_BASE_URL
-```
+- 对 paper processing 的 `operations` 发起异步任务。
+- 通过 `task_id` 查询 parse / build_evidence / enrich_multimodal / embed 的进度。
+- 通过 `run_id` 查询 evidence pack / citation grounding 的进度与结果。
 
-运行时不允许 fake provider。测试可通过注入 stub，真实 smoke test 使用 `.env`。
+## 2. 给 agent 的典型使用步骤
 
-```powershell
-docker compose up -d postgres redis
-cd backend
-python -m alembic upgrade head
-uvicorn app.main:app --reload
-# 另一个终端：
-python -m app.worker
-```
-
-前端：
-
-```powershell
-cd frontend
-npm install
-npm run dev
-```
-
-## 前端真实使用
-
-1. 在 **Paper Library** 完成 `Parse → Build evidence → Build embedding index`，确认论文可搜索。
-2. 打开 **Agent Studio**，选择 Whole library、Selected paper 或 Custom papers；三个 workflow 都会传递该选择为 `scope.paper_ids`。
-3. 点击 **Load real workflow sample**。它会选择当前可搜索论文，填入 non-flammable electrolyte 示例，并自动设置 Custom scope。
-4. 在 **Evidence Pack** 中每行写一个明确 claim，点击 **Build pack**；界面展示 `run_id`、阶段与每条 quote 的 source metadata。
-5. 在 **Citation Grounding** 中写 draft，点击 **Ground draft**；成功时显示只增加 marker 的正文、citation、未验证 claim 和矛盾证据。
-
-若 workflow 失败，界面保留 `run_id`、workflow stage 和错误信息，便于用 API 继续诊断。
-
-## 外部 Agent 调用
-
-外部 Research Agent 先把研究问题规划为可核验 claims，再提交 Pack：
-
-```json
-POST /api/v1/evidence/packs
-{
-  "claims":[{"text":"Non-flammable electrolyte enables Li-metal batteries with aggressive cathode chemistries."}],
-  "scope":{"paper_ids":["paper_..."]},
-  "filters":{},
-  "top_k_per_claim":5
-}
-```
-
-Grounding 只接收原 draft，不接收调用方给定的 claims 或 evidence IDs：
-
-```json
-POST /api/v1/citations/ground
-{
-  "draft":"Non-flammable electrolyte enables Li-metal batteries with aggressive cathode chemistries.",
-  "scope":{"paper_ids":["paper_..."]},
-  "filters":{},
-  "top_k_per_claim":5
-}
-```
-
-两个提交均返回：
-
-```json
-{"run_id":"run_...","workflow":"citation_grounding","status":"queued"}
-```
-
-轮询：
+### 最短调用链
 
 ```text
-GET /api/v1/workflows/{run_id}
+发现论文 -> 检索 evidence -> 读取 evidence content -> 回源 source -> 视需要调用 pack / ground
 ```
 
-状态会依次经过 `queued`、`running`（`claim_extraction`、`retrieval_and_judging`、`citation_assembly`）和最终 `succeeded` 或 `failed`。临时 provider 失败会记录 `details.queue.last_error` 并保持 `queued` 以供 RQ 重试；只在重试耗尽后才进入 `failed`。
+### 路径 A：检索核验型 agent
 
-Grounding 成功结果包含：
+适合“找到支持 / 反驳某个说法的证据，再给出可追溯出处”的 agent。
 
-- `grounded_answer`：只添加 marker 的原 draft。
-- `draft_spans`：服务端确定的 span 与字符范围。
-- `claims`：复用 Evidence Pack 得到的 claim-evidence map。
-- `citations`：每个 span 的最佳正向 citation。
-- `unverified_claims`：`no_evidence`、`unsupported` 或 `contradicted`。
-- `contradictory_evidence`：不得作为正向引用的矛盾 evidence。
+1. 调 `GET /api/v1/papers/meta-catalog` 看当前可用筛选和排序能力。
+2. 需要先缩小论文范围时，调 `POST /api/v1/papers/search` 收集 `paper_id`。
+3. 调 `POST /api/v1/evidence/search` 检索候选 evidence。
+4. 对候选 evidence 调 `GET /api/v1/evidence/{evidence_id}/content` 做正文核验。
+5. 需要页码、bbox、PDF 资源时，再调 `GET /api/v1/evidence/{evidence_id}/source`。
+6. 如需附图、表格、公式等相关资源，可继续读取 `assets`。
 
-旧格式会被拒绝：Pack 不接受 `question` / draft / 顶层 `evidence_ids`；Grounding 不接受外部 `claims` 或顶层 `evidence_ids`。`scope.evidence_ids` 仍是原子 retrieval 的可选检索边界。
+### 路径 B：引用生成型 agent
 
-## 数据契约
+适合“我已经有明确 claim 或 draft，需要生成可核验引用产物”的 agent。
 
-- 字符范围：Python 0-based 半开区间 `[char_start, char_end)`。
-- bbox：1-based 页码、左上原点、normalized `[left, top, right, bottom]`；非法定位不高亮。
-- content-map 与 `PaperContent` 是唯一 canonical anchor；结构增强只能补充 metadata/reference/citation/callout，不能改写文本或空间锚点。
-- Evidence/Representation/Embedding 采用增量刷新：仅位置变化不会重嵌入，检索文本变化才使对应向量失效。
+1. 如果你已经知道目标论文范围，直接构造 `scope.paper_ids`。
+2. 对显式 claims 调 `POST /api/v1/evidence/packs`。
+3. 对 draft 调 `POST /api/v1/citations/ground`。
+4. 使用 `GET /api/v1/workflows/{run_id}` 轮询结果。
+5. 读取返回的 `claims`、`citations`、`unverified_claims`、`contradictory_evidence`。
 
-## 验证
+### 这两类工作流要特别分清
 
-```powershell
-cd backend
-python -m pytest -q
-cd ..\frontend
-npm run build
+- **Evidence Pack 处理的是显式 claims**。
+- **Citation Grounding 处理的是 draft**。
+- 二者都是**异步 workflow**，提交后拿到的是 `run_id`，不是最终结果。
+- paper processing 用的是 **task**，workflow 用的是 **run**；它们是两套状态体系。
+
+## 3. 关键设计原则
+
+### canonical parser / canonical content 是基础事实源
+
+系统会把论文解析成统一的 canonical content，并在此之上构建 evidence、source location、assets 和后续工作流结果。agent 应把它理解为“可追溯阅读与定位的基础层”。
+
+### 检索与核验分离
+
+`search` 的职责是给出候选证据，不是直接给出最终可引用结论。
+
+- `POST /api/v1/evidence/search` 适合“找候选”。
+- `GET /api/v1/evidence/{evidence_id}/content` / `source` 适合“做核验和回源”。
+
+**search 命中 ≠ 可以直接引用**。要用于最终回答、引用或判断支持/反驳，应该继续读取 content/source。
+
+### 工作流不替调用方做研究规划
+
+Evidence Pack 不回答问题，也不替 agent 规划研究步骤。它只对调用方显式提供的 `claims[]` 做检索与核验。
+
+### Grounding 尽量保持原 draft
+
+Citation Grounding 的目标不是重写你的 draft，而是在服务端确定的 span 上补 citation marker，并输出哪些 claim 被支持、未核验或被反驳。
+
+### scope 是 agent 控制检索边界的主要手段
+
+agent 可以通过 `scope.paper_ids` 或 `scope.evidence_ids` 明确限制候选范围，避免“全库漫游式”检索，提高可控性与可解释性。
+
+## 4. 能力边界 / 非目标
+
+当前系统**不**承担以下职责：
+
+- 不直接生成最终研究结论。
+- 不保证 search 命中就一定能支持某个 claim。
+- 不接受外部调用方伪造 citation grounding 的 span offset。
+- 不把 workflow 的验证结果回写成 canonical paper data。
+- 不替外部 agent 自动决定“该研究问题应该拆成哪些 claims”。
+
+## 5. 你在接入时应该关注哪些对象
+
+### Paper
+
+代表一篇论文本身，关注点通常是：
+
+- `paper_id`
+- 元数据：`title`、`year`、`doi`、`venue`
+- `processing_status`
+- `capabilities`
+- `asset_counts`
+
+### Evidence
+
+代表一个可检索、可定位、可核验的证据单元，关注点通常是：
+
+- `evidence_id`
+- `content.snippet` / `content.quote`
+- `location.page` / `location.bbox`
+- `assets[]`
+- `modality` / `block_type`
+
+### Task
+
+代表 paper processing 的异步任务，例如：
+
+- `ingest`
+- `parse`
+- `build_evidence`
+- `enrich_multimodal`
+- `embed`
+
+### Workflow Run
+
+代表 agent 工作流的异步运行，例如：
+
+- `evidence_pack`
+- `citation_grounding`
+
+## 6. 典型交付方式：agent 怎么与它配合
+
+### 场景 1：先缩小论文范围，再做 evidence 检索
+
+```text
+papers/meta-catalog -> papers/search -> evidence/search -> evidence/{id}/content -> evidence/{id}/source
 ```
 
-迁移测试应使用专用、可删除的 PostgreSQL 数据库；不要让测试迁移指向开发库或生产库。
+### 场景 2：已有论文范围，直接做 claim 核验
 
-## 全流程真实冒烟
-
-冒烟脚本只使用当前 `.env` 的真实 MinerU、Embedding、Structured 与 LLM provider；会检查上传去重、canonical IR、结构增强、多模态、向量 freshness 和 Agent 工具流。
-
-```powershell
-cd backend
-# 可选：重建开发库、清 Redis 与派生 storage；必须显式确认
-.\scripts\reset_development_state.ps1 -ConfirmReset
-
-# API/Worker 已运行时：
-python .\scripts\smoke_v1_real_pipeline.py --pdf-primary "C:\path\to\primary.pdf"
-
-# 脚本自己启动当前源码 API/Worker：
-python .\scripts\smoke_v1_real_pipeline.py --pdf-primary "C:\path\to\primary.pdf" --start-local
-
-# provider 限流或终端中断后恢复：
-python .\scripts\smoke_v1_real_pipeline.py --resume paper_xxx
+```text
+evidence/packs -> workflows/{run_id}
 ```
 
-主 PDF 应包含 figure/chart 和 formula；可用 `--pdf-table` 增加真实 table 覆盖。`--strict` 将 provider 限流、缺失必需 modality 或任何降级视为失败。报告写入 `storage/smoke_v1_real_pipeline_report.json`：退出码 `0` 表示通过，`2` 表示只有外部 provider 临时阻断，`1` 表示应用或数据契约失败。默认保留测试数据；传 `--cleanup-success` 仅在完全成功时删除本次测试论文及派生文件。
+### 场景 3：已有一段 draft，要补引用和未验证标记
+
+```text
+citations/ground -> workflows/{run_id}
+```
+
+### 场景 4：需要自己灌库并等待处理完成
+
+```text
+papers (upload) -> papers/{paper_id}/operations/{operation} -> tasks/{task_id}
+```
+
+## 7. 开发 agent 时建议先看哪里
+
+### 先看本文
+
+先理解：
+
+- 这个系统的定位是什么
+- 它提供哪些能力
+- search、read、source、workflow 分别解决什么问题
+- task 与 workflow 的区别是什么
+
+### 再看 API 文档
+
+详细接口说明见：[`docs/api.md`](docs/api.md)
+
+建议阅读顺序：
+
+1. `docs/api.md` 中的“总览与鉴权”
+2. “Agent 推荐调用顺序”
+3. “横切规则”
+4. 你需要接入的接口分组
+
+### 最后看机器可读契约
+
+- `GET /openapi.json`：唯一机器可读事实源
+- `GET /docs`：Swagger UI
+
+如果你要开发真正调用这套文献库的 agent，**README 帮你理解能力和使用方式，`docs/api.md` 帮你落地具体请求与返回。**

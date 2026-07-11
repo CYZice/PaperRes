@@ -1,18 +1,38 @@
-# Literature KB v1 API Reference
+# Literature KB API 文档（给 agent 开发同学）
 
-`/openapi.json` 是外部 Agent、SDK 生成器和契约测试的唯一机器可读事实来源。本文是与该运行时 OpenAPI 对应的集成指南，不描述已移除的 legacy 或 `/agent/*` 路由。
+本文是面向内部 agent 开发同学的**人类可读接入手册**。它说明：
 
-## 发现、版本与鉴权
+- 稳定 API 有哪些
+- 每个接口何时调用
+- 输入输出有哪些关键字段
+- 异步 `task` / `workflow` 应该怎么轮询
+- 常见错误怎么恢复
 
-- 正式 API 前缀：`/api/v1`。
-- 匿名可发现入口：`GET /openapi.json`、`GET /docs`、`GET /health`。
-- 当设置 `API_AUTH_TOKEN` 后，所有业务 API（包括 `/api/v1/system/health`）都要求：
+> 机器可读事实源始终是 `/openapi.json`。当本文与运行时契约冲突时，以 `/openapi.json` 和真实后端行为为准。
+
+---
+
+## 1. 总览与鉴权
+
+### API 前缀
+
+- 业务接口前缀：`/api/v1`
+- 匿名发现入口：`GET /openapi.json`、`GET /docs`、`GET /health`
+
+### Bearer token
+
+当服务端配置了 `API_AUTH_TOKEN` 后，所有业务接口都要求：
 
 ```http
 Authorization: Bearer <token>
 ```
 
-认证失败返回 `401`：
+包括：
+
+- `GET /api/v1/system/health`
+- 所有 `/api/v1/...` 业务路由
+
+认证失败时返回 `401`：
 
 ```json
 {
@@ -25,95 +45,2021 @@ Authorization: Bearer <token>
 }
 ```
 
-Swagger/OpenAPI 中每个 endpoint 都声明了输入、成功响应、适用错误码和 Bearer security scheme。请以 `/openapi.json` 的字段约束、枚举和示例为准。
+### 文档分工
 
-## Agent 最短工作流
+- `README.md`：回答“这是什么、能做什么、agent 怎么用”。
+- `docs/api.md`：回答“接口怎么调、输入输出是什么、怎么处理异步状态”。
+- `/openapi.json`：回答“运行时真实 schema、校验和枚举是什么”。
+
+---
+
+## 2. Agent 推荐调用顺序
+
+### 最短工作流
 
 ```text
-GET /papers/meta-catalog
-  -> 可选：POST /papers/search
-  -> POST /evidence/search (scope.paper_ids=[...])
-  -> GET /evidence/{evidence_id}/content
-  -> GET /evidence/{evidence_id}/source
-  -> 可选：POST /evidence/packs 或 POST /citations/ground
+GET /api/v1/papers/meta-catalog
+  -> POST /api/v1/papers/search
+  -> POST /api/v1/evidence/search
+  -> GET /api/v1/evidence/{evidence_id}/content
+  -> GET /api/v1/evidence/{evidence_id}/source
+  -> 可选：POST /api/v1/evidence/packs
+  -> 可选：POST /api/v1/citations/ground
+  -> GET /api/v1/workflows/{run_id}
 ```
 
-1. 调用 `GET /api/v1/papers/meta-catalog` 发现可搜索字段、支持的运算符、排序字段及可选的样例值。
-2. 需要先缩小论文集时，调用 `POST /api/v1/papers/search`，从响应 `items[].paper_id` 收集范围。
-3. 调用 `POST /api/v1/evidence/search` 检索可引用证据。它返回 `items[].evidence_id`、论文信息、引用片段、位置和关联资源。
-4. 必须对将要引用的结果调用 `GET /api/v1/evidence/{evidence_id}/content` 核验正文窗口；需要 PDF 页码、bbox 或 PDF asset 时调用 `GET /api/v1/evidence/{evidence_id}/source`。
-5. `POST /api/v1/evidence/packs` 与 `POST /api/v1/citations/ground` 仅处理调用方显式传入的 `evidence_ids`，不会自行扩大范围或再次检索。
+### 按场景推荐
 
-`/papers/{paper_id}/content` 与 `/evidence/{evidence_id}/content` 是已知身份后的定位读取接口，不能替代搜索。
+#### 场景 A：论文发现
 
-## 检索与分页语义
+```text
+GET /api/v1/papers/meta-catalog -> POST /api/v1/papers/search -> GET /api/v1/papers/{paper_id}
+```
 
-### Catalog
+#### 场景 B：evidence 检索与核验
 
-- `POST /papers/search` 仅做论文级发现；内容型问题应继续使用 `POST /evidence/search`。
-- 可用 filters、operators、sort fields 由 `meta-catalog` 返回。
-- 同一 list filter 中多个值为 **OR**；不同 filter 字段之间为 **AND**。
-- `has_fulltext` 表示论文存在可读正文；`ai_ready` 表示 evidence 与 embedding 状态均为 `ready`；`has_assets` 表示 evidence 关联至少一个资源。
+```text
+POST /api/v1/evidence/search -> GET /api/v1/evidence/{evidence_id}/content -> GET /api/v1/evidence/{evidence_id}/source
+```
 
-### Evidence Search
+#### 场景 C：资源回源
+
+```text
+GET /api/v1/evidence/{evidence_id}/source -> GET /api/v1/assets/{asset_id} -> GET /api/v1/assets/{asset_id}/download
+```
+
+#### 场景 D：引用生成
+
+```text
+POST /api/v1/evidence/packs -> GET /api/v1/workflows/{run_id}
+POST /api/v1/citations/ground -> GET /api/v1/workflows/{run_id}
+```
+
+#### 场景 E：自己灌库与处理
+
+```text
+POST /api/v1/papers -> POST /api/v1/papers/{paper_id}/operations/{operation} -> GET /api/v1/tasks/{task_id}
+```
+
+---
+
+## 3. 横切规则
+
+### 3.1 ID 类型不要混用
+
+- `paper_id`：论文 ID
+- `evidence_id`：证据 ID
+- `asset_id`：资源 ID
+- `task_id`：paper processing task ID
+- `run_id`：workflow run ID
+
+**不要把 `task_id` 当成 `run_id`，也不要把 `run_id` 当成 `task_id`。**
+
+### 3.2 search 与 read / verify 分工不同
+
+- `POST /api/v1/evidence/search`：找候选 evidence
+- `GET /api/v1/evidence/{evidence_id}/content`：读正文窗口
+- `GET /api/v1/evidence/{evidence_id}/source`：做 PDF 回源
+
+**search 命中后，推荐继续读 content/source，再决定是否引用。**
+
+### 3.3 scope 的语义
+
+`EvidenceScope` 支持：
+
+- `paper_ids`：先把候选限制在这些论文中
+- `evidence_ids`：先把候选限制在这些已知 evidence 中
+
+注意：
+
+- 空 `scope` 表示在本地可检索 evidence 中搜索
+- 同时提供 `paper_ids` 和 `evidence_ids` 时，`evidence_ids` 必须属于这些论文，否则请求无效
+
+示例：
 
 ```json
 {
-  "query": "What limitation was reported?",
-  "scope": {"paper_ids": ["paper_..."]},
-  "filters": {"section_type": ["limitation"]},
-  "top_k": 50,
-  "page": 1,
-  "page_size": 10
+  "scope": {
+    "paper_ids": ["paper_123"],
+    "evidence_ids": ["ev_1", "ev_2"]
+  }
 }
 ```
 
-- `scope` 可省略；空 scope 在本地满足可检索状态的 evidence 中搜索。
-- `scope.paper_ids` 在候选生成前限制论文；`scope.evidence_ids` 在候选生成前限制已知 evidence。
-- 同时给出两类 ID 时，`evidence_ids` 必须归属给列出的 `paper_ids`；不匹配或不存在 ID 返回 `400 INVALID_ARGUMENT`。
-- filters 与 scope 都在候选生成前生效。
-- `top_k` 是过滤后候选池的最大大小；`page/page_size` 只对该候选池分页。
-- `pagination.total` 是候选池大小，不是全库语义命中总数。
+### 3.4 分页语义
 
-## 领域入口
+通用分页字段：
 
-| Domain | Endpoints | 用途 |
-| --- | --- | --- |
-| Catalog | `/papers/meta-catalog`, `/papers/search`, `/papers/{paper_id}` | 元数据能力发现、论文发现与论文状态读取。 |
-| Evidence Retrieval | `/evidence/search`, `/papers/{paper_id}/evidence` | 语义证据检索或已知论文的 evidence 浏览。 |
-| Read & Verify | `.../content`, `/evidence/{evidence_id}/source` | 内容窗口、证据核验与 PDF 回源。 |
-| Assets & Relations | `/assets`, `/relations`, `/citation-contexts` | 附件、参考关系和文内引用上下文。 |
-| Workflow | 上传、`operations`、`tasks`、`evidence/packs`、`citations/ground` | 导入/处理任务与显式证据驱动的工作流。 |
-| Bibliography | `/bibliography/format` | 将显式 paper/reference ID 格式化为引文。 |
-| System | `/health`, `/api/v1/system/health` | liveness 与依赖就绪状态。 |
+- `page`
+- `page_size`
+- `total`
+- `total_pages`
+- `has_next`
+- `has_prev`
 
-完整路径、参数范围、JSON shape、枚举值和成功响应实例均见 Swagger UI 或 `/openapi.json`。
+注意：
 
-## 错误与恢复
+- `page` 是 **1-based**
+- `pagination.total` 表示**当前过滤 / 候选池**的大小，不是全局语义命中数
 
-所有 JSON 错误响应采用统一结构：
+### 3.5 filters 的语义
+
+- 同一个 list filter 内的多个值：**OR**
+- 不同 filter 字段之间：**AND**
+
+例如：
+
+```json
+{
+  "filters": {
+    "language": ["en", "zh"],
+    "has_assets": true
+  }
+}
+```
+
+表示：`language = en OR zh`，并且 `has_assets = true`。
+
+### 3.6 `top_k` 与 `top_k_per_claim`
+
+- `POST /api/v1/evidence/search` 使用 `top_k`
+- `POST /api/v1/evidence/packs` / `POST /api/v1/citations/ground` 使用 `top_k_per_claim`
+
+含义：
+
+- `top_k`：过滤后候选池的最大大小
+- `top_k_per_claim`：每个 claim 最多拿多少 evidence 候选
+
+当前默认值：
+
+- `top_k = 50`
+- `page = 1`
+- `page_size = 10`
+- `top_k_per_claim = 5`
+
+### 3.7 常见状态值
+
+#### TaskResponse.status
+
+常见值：
+
+- `queued`
+- `running`
+- `succeeded`
+- `failed`
+- `stale`（旧任务被替代时可能出现）
+
+#### WorkflowRunResponse.status
+
+固定值：
+
+- `queued`
+- `running`
+- `succeeded`
+- `failed`
+
+#### Workflow `details.stage`
+
+当前常见 stage：
+
+- `claim_extraction`
+- `retrieval_and_judging`
+- `citation_assembly`
+- `retrying`
+- `succeeded`
+- `failed`
+
+### 3.8 统一错误结构
+
+所有 JSON 错误都使用统一结构：
 
 ```json
 {
   "error": {
     "code": "INVALID_ARGUMENT",
     "message": "Request validation failed.",
-    "details": {"errors": []},
+    "details": {
+      "errors": []
+    },
     "request_id": "req_..."
   }
 }
 ```
 
+### 3.9 常见错误恢复建议
+
 | HTTP | 常见含义 | Agent 建议 |
 | --- | --- | --- |
-| `400` | 请求、filter、scope、分页或 operation 参数无效 | 不要盲目重试；修正请求、ID 或 filter。 |
-| `401` | 缺少或错误的 Bearer token | 更新凭据后重试。 |
-| `404` | paper、evidence、asset、task 或 reference 不存在 | 停止使用该 ID；必要时重新发现资源。 |
-| `409` | 内容/representation 尚未就绪，或 operation 当前不允许 | 查询/触发相应 operation，等待状态推进后再读取。 |
-| `503` | 检索 embedding 或 grounding model backend 不可用 | 使用退避重试；不要改写原始 evidence scope。 |
+| `400` | 参数、filter、scope、分页或 body 不合法 | 修请求，不要盲目重试 |
+| `401` | token 缺失或错误 | 更新凭据再试 |
+| `404` | paper / evidence / asset / task / run 不存在 | 停止使用该 ID，必要时重新发现 |
+| `409` | 内容 / representation 尚未就绪，或当前 operation 不允许 | 等待前置处理完成后再读 |
+| `503` | 检索 / 模型后端暂不可用 | 做退避重试 |
 
-运行时校验失败为 `400 INVALID_ARGUMENT`，不是 FastAPI 默认的 `422`。
+---
 
-## Workflow 边界
+## 4. 旧语义修正（这次必须按新契约接）
 
-API 可发现、可调用不等于底层处理流水线已经生产可用。`/operations`、MinerU、GROBID、Evidence Builder、Embedding 及状态回写仍需分别配置和验证。调用方应依据 Paper `processing_status` / `capabilities` 和 Task `status` 判断是否可继续读内容或检索证据。
+### Evidence Pack 的正确输入
+
+`POST /api/v1/evidence/packs` 当前输入是：
+
+- `claims`
+- `scope`
+- `filters`
+- `top_k_per_claim`
+
+**不是**“只处理显式 `evidence_ids`”。
+
+### Citation Grounding 的正确输入
+
+`POST /api/v1/citations/ground` 当前输入是：
+
+- `draft`
+- `scope`
+- `filters`
+- `top_k_per_claim`
+
+**不接受**调用方传入：
+
+- `claims`
+- 顶层 `evidence_ids`
+
+### 轮询方式
+
+- paper processing：用 `task_id` 查 `GET /api/v1/tasks/{task_id}`
+- workflow：用 `run_id` 查 `GET /api/v1/workflows/{run_id}`
+
+### Grounding 的 span 位置
+
+调用方不需要提供 Python 字符 offset。Citation Grounding 会在服务端拆分 draft span，并由模型返回 `span_id` 级别的选择结果。
+
+---
+
+## 5. 关键返回对象怎么看
+
+### PaperSummary
+
+常用字段：
+
+- `paper_id`
+- `title` / `year` / `doi` / `venue`
+- `processing_status`
+- `capabilities`
+- `asset_counts`
+- `paper_quality`
+
+其中：
+
+- `processing_status` 适合判断 parse / evidence / embedding / multimodal 是否就绪
+- `capabilities` 适合判断能否读 content、检索 evidence、下载 PDF
+
+### EvidenceHit
+
+常用字段：
+
+- `evidence_id`
+- `representation`
+- `paper`
+- `content.snippet`
+- `content.quote`
+- `location`
+- `modality`
+- `block_type`
+- `score`
+- `assets`
+其中：
+
+- `content.snippet` 适合列表展示
+- `content.quote` 适合快速看命中句
+- `location` 适合判断是否已有页码 / bbox 级定位
+- `assets` 适合发现与该 evidence 绑定的图表、公式、PDF 等资源
+
+### EvidenceContentResponse
+
+常用字段：
+
+- `evidence_id`
+- `paper`
+- `content.text`
+- `content.evidence_char_start` / `content.evidence_char_end`
+- `content.window_char_start` / `content.window_char_end`
+- `content.more_before` / `content.more_after`
+- `location`
+- `assets`
+
+适用场景：search 命中后做正文核验，确认 claim 是否真的被该上下文支持。
+
+### EvidenceSourceResponse
+
+常用字段：
+
+- `citation.evidence_id`
+- `citation.paper`
+- `citation.quote`
+- `citation.location.page`
+- `citation.location.bbox`
+- `citation.assets`
+- `pdf_asset_id`
+
+适用场景：把 evidence 还原到 PDF、页码、框选区域和相关资源。
+
+### TaskResponse
+
+常用字段：
+
+- `task_id`
+- `paper_id`
+- `operation`
+- `status`
+- `progress`
+- `error_message`
+- `details`
+
+其中 `details` 常见会带：
+
+- `queue`
+- `provider`
+- `result`
+
+### WorkflowSubmissionResponse
+
+常用字段：
+
+- `run_id`
+- `workflow`
+- `status`
+
+提交 workflow 后通常立刻拿到：
+
+```json
+{
+  "run_id": "run_123",
+  "workflow": "evidence_pack",
+  "status": "queued"
+}
+```
+
+### WorkflowRunResponse
+
+常用字段：
+
+- `run_id`
+- `workflow`
+- `status`
+- `progress`
+- `request`
+- `result`
+- `details`
+- `error_message`
+
+`details.stage` 常见值包括：
+
+- `claim_extraction`
+- `retrieval_and_judging`
+- `citation_assembly`
+- `retrying`
+- `succeeded`
+- `failed`
+
+#### evidence_pack.result 重点看什么
+
+通常重点读取：
+
+- `claims[]`
+  - `claim_id`
+  - `claim`
+  - `status`
+  - `evidence[]`
+- `evidence[]` 内常见字段：
+  - `evidence_id`
+  - `quote`
+  - `paper`
+  - `source_location`
+  - `assets`
+  - `retrieval_score`
+  - `verdict`
+  - `confidence`
+  - `reason`
+
+#### citation_grounding.result 重点看什么
+
+通常重点读取：
+
+- `grounded_answer`
+- `draft_spans`
+- `claims`
+- `citations`
+- `unverified_claims`
+- `contradictory_evidence`
+
+注意：grounding 结果里的 citation marker 是工作流写回的，例如 `[1]`、`[unverified]`；调用方不需要自己提供字符级 span offset。
+
+---
+
+## 6. System
+
+### `GET /health`
+
+**用途**
+
+- 无鉴权基础探活。
+
+**何时调用**
+
+- 容器 / 进程存活检查。
+- 反向代理、负载均衡或本地 smoke test。
+
+**输入参数**
+
+- 无。
+
+**成功响应关键字段**
+
+- `status`
+
+**最小示例**
+
+```json
+{
+  "status": "ok"
+}
+```
+
+---
+
+### `GET /api/v1/system/health`
+
+**用途**
+
+- 带业务语义的系统健康检查。
+
+**何时调用**
+
+- Agent 启动前检查检索、解析、workflow 等能力是否在线。
+
+**输入参数**
+
+- 无。
+
+**成功响应关键字段**
+
+- `status`
+- `checked_at`
+- `components[]`
+- `capabilities[]`
+
+**最小示例**
+
+```json
+{
+  "status": "ok",
+  "checked_at": "2026-07-11T10:00:00Z",
+  "components": [
+    {
+      "name": "database",
+      "status": "ok",
+      "latency_ms": 8,
+      "detail": true
+    }
+  ],
+  "capabilities": ["paper_search", "evidence_search", "workflow"]
+}
+```
+
+**Agent 使用提示**
+
+- 这里更适合做“能不能开始工作”的前置检查；真正排查单个任务失败原因时，还是回到 `task` / `workflow` 详情。
+
+---
+
+## 7. Catalog / Papers
+
+### `GET /api/v1/papers/meta-catalog`
+
+**用途**
+
+- 返回当前可筛选字段、排序字段和过滤语义。
+
+**何时调用**
+
+- 你想动态生成搜索 UI。
+- 你不确定某个字段能否用于 `papers/search` 或 `evidence/search`。
+
+**Query 参数**
+
+- `include_sample_values`：是否附带部分字段示例值。
+
+**成功响应关键字段**
+
+- `fields[]`
+- `sort_fields[]`
+- `default_sort`
+- `default_fields[]`
+- `filter_semantics`
+
+**最小示例**
+
+```json
+{
+  "fields": [
+    {
+      "name": "year",
+      "type": "integer",
+      "paper_search_filterable": true,
+      "evidence_search_filterable": true,
+      "sortable": true,
+      "operators": ["eq", "gte", "lte"]
+    }
+  ],
+  "sort_fields": ["year", "created_at", "updated_at", "paper_quality.score"],
+  "default_sort": {"field": "year", "order": "desc"},
+  "default_fields": ["paper_id", "title", "year"],
+  "filter_semantics": "Values within one list filter are ORed; different filter fields are ANDed."
+}
+```
+
+**Agent 使用提示**
+
+- 如果你的 agent 会自动构造 filters，先看这里比硬编码字段名更稳。
+
+---
+
+### `POST /api/v1/papers/search`
+
+**用途**
+
+- 搜论文元数据，拿到候选 `paper_id`。
+
+**何时调用**
+
+- 你需要先缩小论文范围，再做 evidence 检索。
+- 你要根据标题、年份、venue、doi 等找到目标论文。
+
+**请求体关键字段**
+
+- `query`：可选，自然语言或关键词搜索。
+- `filters.year.gte` / `filters.year.lte`
+- `filters.venue[]`
+- `filters.doi`
+- `filters.language[]`
+- `filters.publication_type[]`
+- `filters.has_fulltext`
+- `filters.ai_ready`
+- `sort.field`：`year` / `created_at` / `updated_at` / `paper_quality.score`
+- `sort.order`：`asc` / `desc`
+- `page`：默认 `1`
+- `page_size`：默认 `20`，最大 `100`
+
+**最小请求示例**
+
+```json
+{
+  "query": "retrieval augmented generation",
+  "filters": {
+    "year": {"gte": 2022},
+    "language": ["en"],
+    "has_fulltext": true
+  },
+  "sort": {
+    "field": "year",
+    "order": "desc"
+  },
+  "page": 1,
+  "page_size": 20
+}
+```
+
+**成功响应关键字段**
+
+- `items[]`：每项是 `PaperSummary`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "paper_id": "paper_123",
+      "title": "Example Paper",
+      "year": 2024,
+      "doi": "10.1000/example",
+      "venue": "ACL",
+      "processing_status": {
+        "parse": "ready",
+        "fulltext": "ready",
+        "evidence": "ready",
+        "embedding": "ready",
+        "multimodal": "ready"
+      },
+      "capabilities": {
+        "has_pdf": true,
+        "has_fulltext": true,
+        "has_evidence": true,
+        "has_embeddings": true,
+        "has_multimodal_assets": true
+      }
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 20,
+    "total": 1,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+
+**Agent 使用提示**
+
+- 如果后续要做 Pack / Ground，先用论文搜索拿到一小组 `paper_ids`，再塞进 `scope.paper_ids`，效果通常比全库开放检索更稳定。
+
+---
+
+### `POST /api/v1/papers`
+
+**用途**
+
+- 上传 PDF，创建论文记录与 PDF asset。
+
+**何时调用**
+
+- 本地库里还没有这篇论文，需要灌库。
+
+**请求方式**
+
+- `multipart/form-data`
+
+**表单字段**
+
+- `file`：必填，PDF 文件。
+- `title`：可选，默认使用文件名。
+
+**成功响应关键字段**
+
+- `paper`：新建或命中的 `PaperSummary`
+- `task`：一次 `ingest` 任务结果
+
+**最小响应示例**
+
+```json
+{
+  "paper": {
+    "paper_id": "paper_123",
+    "title": "uploaded.pdf"
+  },
+  "task": {
+    "task_id": "task_123",
+    "paper_id": "paper_123",
+    "operation": "ingest",
+    "status": "succeeded",
+    "progress": 1.0
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`：不是 PDF、空文件、超过大小限制。
+- `409 INGEST_CONFLICT`：罕见冲突。
+
+**Agent 使用提示**
+
+- 这一步只完成“入库 + PDF 落盘 + 记录创建”。要得到 content / evidence / embedding，还要继续跑后续 `operations`。
+- 如果上传的是重复 PDF，服务端会返回已有 `paper`，并给一个 `duplicate` 语义的 `ingest` task。
+
+---
+
+### `GET /api/v1/papers/{paper_id}`
+
+**用途**
+
+- 读取单篇论文的摘要信息与处理状态。
+
+**何时调用**
+
+- 已经拿到 `paper_id`，想确认它是否 ready、有哪些能力。
+
+**路径参数**
+
+- `paper_id`
+
+**成功响应关键字段**
+
+- 整体就是 `PaperSummary`
+
+**最小响应示例**
+
+```json
+{
+  "paper_id": "paper_123",
+  "title": "Example Paper",
+  "year": 2024,
+  "venue": "ACL",
+  "processing_status": {
+    "parse": "ready",
+    "fulltext": "ready",
+    "evidence": "ready",
+    "embedding": "ready",
+    "multimodal": "ready"
+  },
+  "capabilities": {
+    "has_pdf": true,
+    "has_fulltext": true,
+    "has_evidence": true,
+    "has_embeddings": true,
+    "has_multimodal_assets": true
+  }
+}
+```
+
+**常见错误码**
+
+- `404 PAPER_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 在调用 `/content`、`/evidence`、`/assets` 前，可以先看这里判断是否值得继续读。
+
+---
+
+## 8. Paper Read / Browse
+
+### `GET /api/v1/papers/{paper_id}/content`
+
+**用途**
+
+- 分段读取 canonical paper content。
+
+**何时调用**
+
+- 你要通读正文。
+- 你要在某篇 paper 内做更长窗口的上下文分析。
+
+**路径参数**
+
+- `paper_id`
+
+**Query 参数**
+
+- `offset`：默认 `0`
+- `limit`：默认 `2000`，范围 `1..10000`
+
+**成功响应关键字段**
+
+- `paper`
+- `content.text`
+- `content.char_start` / `content.char_end`
+- `content.chars_returned`
+- `content.next_offset`
+- `content.more`
+
+**最小响应示例**
+
+```json
+{
+  "paper": {
+    "paper_id": "paper_123",
+    "title": "Example Paper"
+  },
+  "content": {
+    "text": "Introduction ...",
+    "char_start": 0,
+    "char_end": 1200,
+    "chars_returned": 1200,
+    "next_offset": 1200,
+    "more": true
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 PAPER_NOT_FOUND`
+- `409 CONTENT_NOT_READY`
+
+**Agent 使用提示**
+
+- 建议按 `next_offset` 滚动读取，不要自己猜下一个 offset。
+
+---
+
+### `GET /api/v1/papers/{paper_id}/evidence`
+
+**用途**
+
+- 浏览某篇论文已经构建好的 evidence。
+
+**何时调用**
+
+- 你已知论文范围，只想在该论文内部看可用证据。
+
+**路径参数**
+
+- `paper_id`
+
+**Query 参数**
+
+- `modality`
+- `block_type`
+- `section_type`
+- `page`：默认 `1`
+- `page_size`：默认 `20`，最大 `100`
+
+**成功响应关键字段**
+
+- `items[]`：每项是 `EvidenceHit`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "evidence_id": "ev_123",
+      "representation": {
+        "representation_id": "repr_123",
+        "type": "canonical"
+      },
+      "paper": {
+        "paper_id": "paper_123",
+        "title": "Example Paper"
+      },
+      "content": {
+        "snippet": "...",
+        "quote": "The method improves accuracy by 4.2%."
+      },
+      "modality": "text",
+      "block_type": "paragraph",
+      "assets": []
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 20,
+    "total": 1,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 PAPER_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 这是“按 paper browse”，不是向量检索；适合已知论文后做结构化浏览。
+
+---
+
+### `GET /api/v1/papers/{paper_id}/assets`
+
+**用途**
+
+- 浏览论文挂载的资源。
+
+**何时调用**
+
+- 你需要图、表、PDF、附件等资源清单。
+
+**路径参数**
+
+- `paper_id`
+
+**Query 参数**
+
+- `asset_types`：逗号分隔，例如 `pdf,figure,table`
+- `page`：默认 `1`
+- `page_size`：默认 `20`，最大 `100`
+
+**成功响应关键字段**
+
+- `items[]`
+  - `asset_id`
+  - `asset_type`
+  - `mime_type`
+  - `caption`
+  - `location`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "asset_id": "asset_pdf_1",
+      "asset_type": "pdf",
+      "mime_type": "application/pdf",
+      "caption": null,
+      "location": null
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 20,
+    "total": 1,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 PAPER_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 如果是 evidence 回源，通常先从 `/evidence/{evidence_id}/source` 发现相关 `asset_id`，再来这里或直接读单个 asset。
+
+---
+
+### `GET /api/v1/papers/{paper_id}/relations`
+
+**用途**
+
+- 读取论文 references 或 citations 关系。
+
+**何时调用**
+
+- 你要做引文网络浏览、追踪参考文献或被引文献。
+
+**路径参数**
+
+- `paper_id`
+
+**Query 参数**
+
+- `relation`：必填，只能是 `references` 或 `citations`
+- `page`：默认 `1`
+- `page_size`：默认 `25`，最大 `100`
+
+**成功响应关键字段**
+
+- `items[]`
+  - `relation`
+  - `reference_id`
+  - `paper_id`
+  - `raw_text`
+  - `parsed_title`
+  - `parsed_authors[]`
+  - `parsed_year`
+  - `doi`
+  - `target_paper`
+  - `order_index`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "relation": "references",
+      "reference_id": "ref_123",
+      "paper_id": "paper_123",
+      "parsed_title": "Prior Work",
+      "parsed_authors": ["Smith"],
+      "parsed_year": 2021,
+      "doi": "10.1000/prior",
+      "target_paper": {
+        "paper_id": "paper_456",
+        "title": "Prior Work"
+      },
+      "order_index": 1
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 25,
+    "total": 1,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 PAPER_NOT_FOUND`
+
+**Agent 使用提示**
+
+- `references` 表示该 paper 引用了谁；`citations` 表示谁引用了该 paper。不要把方向搞反。
+
+---
+
+### `GET /api/v1/papers/{paper_id}/citation-contexts`
+
+**用途**
+
+- 读取论文内的 citation context 窗口。
+
+**何时调用**
+
+- 你想知道某条 reference 在正文中是如何被提及的。
+
+**路径参数**
+
+- `paper_id`
+
+**Query 参数**
+
+- `page`：默认 `1`
+- `page_size`：默认 `25`，最大 `100`
+
+**成功响应关键字段**
+
+- `items[]`
+  - `citation_context_id`
+  - `paper`
+  - `reference`
+  - `context.quote`
+  - `context.location`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "citation_context_id": "ctx_123",
+      "paper": {
+        "paper_id": "paper_123",
+        "title": "Example Paper"
+      },
+      "reference": {
+        "reference_id": "ref_123",
+        "parsed_title": "Prior Work",
+        "parsed_year": 2021,
+        "doi": "10.1000/prior"
+      },
+      "context": {
+        "quote": "Following Prior Work, we ...",
+        "location": {
+          "page": 3,
+          "bbox": [100, 120, 420, 180]
+        }
+      }
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 25,
+    "total": 1,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 PAPER_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 这对“为什么作者在这里引用这篇文献”这类问题很有帮助；它和 bibliography formatting 是不同层面。
+
+---
+
+## 9. Evidence Retrieval / Verify
+
+### `POST /api/v1/evidence/search`
+
+**用途**
+
+- 按自然语言 query 检索 evidence 候选。
+
+**何时调用**
+
+- 你需要找支持 / 反驳某个说法的候选证据。
+
+**请求体关键字段**
+
+- `query`：必填。
+- `scope.paper_ids[]`
+- `scope.evidence_ids[]`
+- `filters.year`
+- `filters.venue[]`
+- `filters.doi`
+- `filters.language[]`
+- `filters.publication_type[]`
+- `filters.modality[]`
+- `filters.block_type[]`
+- `filters.section_type[]`
+- `filters.has_assets`
+- `top_k`：默认 `50`，最大 `100`
+- `page`：默认 `1`
+- `page_size`：默认 `10`，最大 `50`
+
+**最小请求示例**
+
+```json
+{
+  "query": "evidence that retrieval improves factual accuracy",
+  "scope": {
+    "paper_ids": ["paper_123", "paper_456"]
+  },
+  "filters": {
+    "modality": ["text"],
+    "section_type": ["results", "discussion"],
+    "language": ["en"]
+  },
+  "top_k": 20,
+  "page": 1,
+  "page_size": 10
+}
+```
+
+**成功响应关键字段**
+
+- `items[]`：每项是 `EvidenceHit`
+- `pagination`
+
+**最小响应示例**
+
+```json
+{
+  "items": [
+    {
+      "evidence_id": "ev_123",
+      "representation": {
+        "representation_id": "repr_123",
+        "type": "canonical"
+      },
+      "paper": {
+        "paper_id": "paper_123",
+        "title": "Example Paper"
+      },
+      "content": {
+        "snippet": "... improves factual accuracy ...",
+        "quote": "Our retrieval component improves factual accuracy by 6.1%."
+      },
+      "location": {
+        "page": 5,
+        "bbox": [90, 150, 430, 210]
+      },
+      "modality": "text",
+      "block_type": "paragraph",
+      "score": 0.82,
+      "assets": []
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "page_size": 10,
+    "total": 7,
+    "total_pages": 1,
+    "has_next": false,
+    "has_prev": false
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `503 BACKEND_UNAVAILABLE` 或等价后端不可用错误
+
+**Agent 使用提示**
+
+- 命中之后不要直接引用，优先继续调用 `/content` 和 `/source`。
+- `pagination.total` 是过滤后候选池大小，不是“数据库里一共有多少条相似证据”。
+
+---
+
+### `GET /api/v1/evidence/{evidence_id}`
+
+**用途**
+
+- 读取单条 evidence 的基础命中对象。
+
+**何时调用**
+
+- 你已有 `evidence_id`，只想快速取回 `EvidenceHit`。
+
+**路径参数**
+
+- `evidence_id`
+
+**成功响应关键字段**
+
+- 与 `EvidenceHit` 一致，但通常不带 `score`
+
+**最小响应示例**
+
+```json
+{
+  "evidence_id": "ev_123",
+  "representation": {
+    "representation_id": "repr_123",
+    "type": "canonical"
+  },
+  "paper": {
+    "paper_id": "paper_123",
+    "title": "Example Paper"
+  },
+  "content": {
+    "snippet": "...",
+    "quote": "Our retrieval component improves factual accuracy by 6.1%."
+  },
+  "modality": "text",
+  "block_type": "paragraph",
+  "assets": []
+}
+```
+
+**常见错误码**
+
+- `404 EVIDENCE_NOT_FOUND`
+- `409 CONTENT_NOT_READY`
+
+**Agent 使用提示**
+
+- 如果要判断真支持还是伪相关，还是继续读 `/content` 更合适。
+
+---
+
+### `GET /api/v1/evidence/{evidence_id}/content`
+
+**用途**
+
+- 读取某条 evidence 所在正文窗口。
+
+**何时调用**
+
+- search 命中后做人工 / agent 核验。
+
+**路径参数**
+
+- `evidence_id`
+
+**Query 参数**
+
+- `before`：默认 `1200`
+- `after`：默认 `2400`
+
+**成功响应关键字段**
+
+- `content.text`
+- `content.evidence_char_start` / `content.evidence_char_end`
+- `content.window_char_start` / `content.window_char_end`
+- `content.more_before` / `content.more_after`
+- `location`
+- `assets`
+
+**最小响应示例**
+
+```json
+{
+  "evidence_id": "ev_123",
+  "paper": {
+    "paper_id": "paper_123",
+    "title": "Example Paper"
+  },
+  "content": {
+    "text": "... larger context window ...",
+    "evidence_char_start": 5010,
+    "evidence_char_end": 5102,
+    "window_char_start": 3810,
+    "window_char_end": 7502,
+    "more_before": true,
+    "more_after": true
+  },
+  "location": {
+    "page": 5,
+    "bbox": [90, 150, 430, 210]
+  },
+  "assets": []
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+- `404 EVIDENCE_NOT_FOUND`
+- `409 CONTENT_NOT_READY`
+
+**Agent 使用提示**
+
+- `before` / `after` 越大，上下文越完整，但 token 成本也越高；通常先小窗验证，不够再扩大。
+
+---
+
+### `GET /api/v1/evidence/{evidence_id}/source`
+
+**用途**
+
+- 返回可引用的 citation 结构和 PDF 回源信息。
+
+**何时调用**
+
+- 你需要页码、bbox、PDF asset，或者要把 evidence 映射回原论文。
+
+**路径参数**
+
+- `evidence_id`
+
+**成功响应关键字段**
+
+- `citation`
+  - `evidence_id`
+  - `paper`
+  - `quote`
+  - `location`
+  - `assets`
+- `pdf_asset_id`
+
+**最小响应示例**
+
+```json
+{
+  "citation": {
+    "evidence_id": "ev_123",
+    "paper": {
+      "paper_id": "paper_123",
+      "title": "Example Paper"
+    },
+    "quote": "Our retrieval component improves factual accuracy by 6.1%.",
+    "location": {
+      "page": 5,
+      "bbox": [90, 150, 430, 210]
+    },
+    "assets": [
+      {
+        "asset_id": "asset_fig_1",
+        "asset_type": "figure",
+        "mime_type": "image/png",
+        "caption": "Figure 2"
+      }
+    ]
+  },
+  "pdf_asset_id": "asset_pdf_1"
+}
+```
+
+**常见错误码**
+
+- `404 EVIDENCE_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 这是最终“给出处”的关键接口；如果你需要下载整篇 PDF，可继续用 `pdf_asset_id` 调 asset 下载。
+
+---
+
+## 10. Assets
+
+### `GET /api/v1/assets/{asset_id}`
+
+**用途**
+
+- 读取单个 asset 的元数据。
+
+**何时调用**
+
+- 你已有 `asset_id`，想知道它是什么、来自哪篇论文、有没有 location。
+
+**路径参数**
+
+- `asset_id`
+
+**成功响应关键字段**
+
+- `asset_id`
+- `paper`
+- `asset_type`
+- `mime_type`
+- `sha256`
+- `size_bytes`
+- `caption`
+- `location`
+- `created_from`
+
+**最小响应示例**
+
+```json
+{
+  "asset_id": "asset_fig_1",
+  "paper": {
+    "paper_id": "paper_123",
+    "title": "Example Paper"
+  },
+  "asset_type": "figure",
+  "mime_type": "image/png",
+  "sha256": "abc123",
+  "size_bytes": 204800,
+  "caption": "Figure 2",
+  "location": {
+    "page": 5,
+    "bbox": [90, 150, 430, 210]
+  },
+  "created_from": "parse"
+}
+```
+
+**常见错误码**
+
+- `404 ASSET_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 对 agent 来说，`asset_type + mime_type + caption + location` 往往已经足够决定要不要下载。
+
+---
+
+### `GET /api/v1/assets/{asset_id}/download`
+
+**用途**
+
+- 下载 asset 二进制内容。
+
+**何时调用**
+
+- 你真的需要文件本体，例如 PDF、图像、表格裁片。
+
+**路径参数**
+
+- `asset_id`
+
+**响应**
+
+- 成功时直接返回二进制文件，不是 JSON。
+- `Content-Type` 来自 `asset.mime_type` 或文件类型推断。
+
+**常见错误码**
+
+- `404 ASSET_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 先调用 `/assets/{asset_id}` 确认类型再下载，可以避免不必要的大文件传输。
+
+---
+
+## 11. Bibliography
+
+### `POST /api/v1/bibliography/format`
+
+**用途**
+
+- 把 `paper_id` / `reference_id` 批量格式化为引文字符串。
+
+**何时调用**
+
+- 你已经有明确论文或 reference 列表，只需要生成 bibliography 文本。
+
+**请求体关键字段**
+
+- `style`：当前支持 `gbt7714`、`apa`、`ieee`
+- `paper_ids[]`
+- `reference_ids[]`
+
+至少要提供 `paper_ids` 或 `reference_ids` 之一。
+
+**最小请求示例**
+
+```json
+{
+  "style": "apa",
+  "paper_ids": ["paper_123"],
+  "reference_ids": ["ref_456"]
+}
+```
+
+**成功响应关键字段**
+
+- `style`
+- `items[]`
+  - `source_type`
+  - `paper_id` / `reference_id`
+  - `formatted`
+
+**最小响应示例**
+
+```json
+{
+  "style": "apa",
+  "items": [
+    {
+      "source_type": "paper",
+      "paper_id": "paper_123",
+      "formatted": "Smith, J. (2024). Example Paper. ACL. DOI: 10.1000/example."
+    },
+    {
+      "source_type": "reference",
+      "reference_id": "ref_456",
+      "formatted": "Doe, A. (2021). Prior Work."
+    }
+  ]
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`：style 不支持，或两类 ID 都没给。
+- `404 PAPER_NOT_FOUND`
+- `404 REFERENCE_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 这是“格式化输出”，不是“自动找支持证据”；不要把它和 Pack / Ground 混用。
+
+---
+
+## 12. Paper Processing Tasks
+
+### `POST /api/v1/papers/{paper_id}/operations/{operation}`
+
+**用途**
+
+- 对单篇论文发起异步处理任务。
+
+**何时调用**
+
+- 论文刚入库，还没有 parse / evidence / embedding / multimodal 结果。
+
+**路径参数**
+
+- `paper_id`
+- `operation`：只能是 `parse`、`build_evidence`、`enrich_multimodal`、`embed`
+
+**请求体关键字段**
+
+- `force`：默认 `false`
+- `options`：可选扩展参数字典
+
+**最小请求示例**
+
+```json
+{
+  "force": false,
+  "options": {}
+}
+```
+
+**成功响应关键字段**
+
+- 返回 `TaskResponse`
+- 如果同一 `paper_id + operation` 已有 `queued/running` 任务，且 `force=false`，会直接返回当前任务
+
+**最小响应示例**
+
+```json
+{
+  "task_id": "task_123",
+  "paper_id": "paper_123",
+  "operation": "build_evidence",
+  "status": "queued",
+  "progress": 0.0,
+  "details": {
+    "queue": {
+      "attempt": 0,
+      "job_id": "job_123"
+    }
+  }
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`：operation 不支持。
+- `404 PAPER_NOT_FOUND`
+- `409 OPERATION_NOT_ALLOWED`：例如 parse 时没有 PDF。
+
+**Agent 使用提示**
+
+- 常见顺序通常是：`parse -> build_evidence -> enrich_multimodal / embed`。
+- `force=true` 会把当前同操作进行中的任务标为 `stale` 再重提，不要无脑使用。
+
+---
+
+### `GET /api/v1/tasks/{task_id}`
+
+**用途**
+
+- 查询单个 paper processing task 的状态。
+
+**何时调用**
+
+- 轮询 parse / build_evidence / enrich_multimodal / embed 是否完成。
+
+**路径参数**
+
+- `task_id`
+
+**成功响应关键字段**
+
+- `task_id`
+- `paper_id`
+- `operation`
+- `status`
+- `progress`
+- `error_message`
+- `details`
+- `created_at` / `started_at` / `finished_at`
+
+**最小响应示例**
+
+```json
+{
+  "task_id": "task_123",
+  "paper_id": "paper_123",
+  "operation": "parse",
+  "status": "running",
+  "progress": 0.4,
+  "error_message": null,
+  "details": {
+    "queue": {
+      "attempt": 0,
+      "job_id": "job_123"
+    }
+  }
+}
+```
+
+**常见错误码**
+
+- `404 TASK_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 轮询 task 时只用 `task_id`；如果你手里拿的是 `run_id`，应该去查 workflow，不是这里。
+
+---
+
+### `POST /api/v1/tasks/{task_id}/refresh`
+
+**用途**
+
+- 刷新并返回 task 当前状态。
+
+**何时调用**
+
+- 兼容某些客户端希望用 POST 做轮询的场景。
+
+**路径参数**
+
+- `task_id`
+
+**成功响应关键字段**
+
+- 与 `GET /api/v1/tasks/{task_id}` 相同。
+
+**最小响应示例**
+
+```json
+{
+  "task_id": "task_123",
+  "paper_id": "paper_123",
+  "operation": "embed",
+  "status": "succeeded",
+  "progress": 1.0,
+  "details": {}
+}
+```
+
+**常见错误码**
+
+- `404 TASK_NOT_FOUND`
+
+**Agent 使用提示**
+
+- 这是 refresh 别名，不是“重新执行任务”。要重跑任务，还是回到 `POST /papers/{paper_id}/operations/{operation}`。
+
+---
+
+## 13. Agent Workflows
+
+### `POST /api/v1/evidence/packs`
+
+**用途**
+
+- 对显式 `claims[]` 做 evidence 检索、判定和打包。
+
+**何时调用**
+
+- 你已经把问题拆成一组明确 claim，想批量验证每条 claim 是否有支持证据。
+
+**请求体关键字段**
+
+- `claims[]`
+  - `claim_id`：可选
+  - `text`：必填
+- `scope`
+- `filters`
+- `top_k_per_claim`：默认 `5`，最大 `10`
+
+**最小请求示例**
+
+```json
+{
+  "claims": [
+    {
+      "claim_id": "c1",
+      "text": "Retrieval improves factual accuracy in long-form generation."
+    }
+  ],
+  "scope": {
+    "paper_ids": ["paper_123", "paper_456"]
+  },
+  "filters": {
+    "language": ["en"],
+    "modality": ["text"]
+  },
+  "top_k_per_claim": 5
+}
+```
+
+**成功响应关键字段**
+
+- 返回 `202 Accepted`
+- 响应体是 `WorkflowSubmissionResponse`
+
+**最小响应示例**
+
+```json
+{
+  "run_id": "run_123",
+  "workflow": "evidence_pack",
+  "status": "queued"
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+
+**Agent 使用提示**
+
+- 这里的输入是 `claims`，不是“显式 evidence_ids 列表”。
+- 提交后不要期待同步返回结果，必须用 `run_id` 轮询 `/workflows/{run_id}`。
+
+---
+
+### `POST /api/v1/citations/ground`
+
+**用途**
+
+- 对整段 `draft` 自动抽取可核验 span，并回填 citation marker。
+
+**何时调用**
+
+- 你已经有初稿，需要做引用落地和核验标注。
+
+**请求体关键字段**
+
+- `draft`
+- `scope`
+- `filters`
+- `top_k_per_claim`
+
+**最小请求示例**
+
+```json
+{
+  "draft": "Retrieval improves factual accuracy in long-form generation.",
+  "scope": {
+    "paper_ids": ["paper_123", "paper_456"]
+  },
+  "filters": {
+    "language": ["en"],
+    "modality": ["text"]
+  },
+  "top_k_per_claim": 5
+}
+```
+
+**成功响应关键字段**
+
+- 返回 `202 Accepted`
+- 响应体是 `WorkflowSubmissionResponse`
+
+**最小响应示例**
+
+```json
+{
+  "run_id": "run_456",
+  "workflow": "citation_grounding",
+  "status": "queued"
+}
+```
+
+**常见错误码**
+
+- `400 INVALID_ARGUMENT`
+
+**Agent 使用提示**
+
+- Grounding 的输入是 `draft`，**不是** `claims`。
+- Grounding 当前**不接受**调用方传入顶层 `evidence_ids` 或字符级 span offset。
+- 它会尽量保持原 draft，只补 citation marker 和核验结果。
+
+---
+
+### `GET /api/v1/workflows/{run_id}`
+
+**用途**
+
+- 查询 Evidence Pack / Citation Grounding 的运行状态与结果。
+
+**何时调用**
+
+- 提交 workflow 后轮询进度。
+
+**路径参数**
+
+- `run_id`
+
+**成功响应关键字段**
+
+- `run_id`
+- `workflow`
+- `status`
+- `progress`
+- `request`
+- `result`
+- `details`
+- `error_message`
+- `created_at` / `started_at` / `finished_at`
+
+**最小响应示例：运行中**
+
+```json
+{
+  "run_id": "run_123",
+  "workflow": "evidence_pack",
+  "status": "running",
+  "progress": 0.5,
+  "request": {
+    "claims": [
+      {
+        "claim_id": "c1",
+        "text": "Retrieval improves factual accuracy in long-form generation."
+      }
+    ],
+    "scope": {
+      "paper_ids": ["paper_123"]
+    },
+    "filters": {},
+    "top_k_per_claim": 5
+  },
+  "result": null,
+  "details": {
+    "stage": "retrieval_and_judging"
+  },
+  "error_message": null
+}
+```
+
+**最小响应示例：完成后（evidence_pack）**
+
+```json
+{
+  "run_id": "run_123",
+  "workflow": "evidence_pack",
+  "status": "succeeded",
+  "progress": 1.0,
+  "request": {},
+  "result": {
+    "claims": [
+      {
+        "claim_id": "c1",
+        "claim": "Retrieval improves factual accuracy in long-form generation.",
+        "status": "supported",
+        "evidence": [
+          {
+            "evidence_id": "ev_123",
+            "quote": "Our retrieval component improves factual accuracy by 6.1%.",
+            "paper": {
+              "paper_id": "paper_123",
+              "title": "Example Paper"
+            },
+            "source_location": {
+              "page": 5,
+              "bbox": [90, 150, 430, 210]
+            },
+            "assets": [],
+            "retrieval_score": 0.82,
+            "verdict": "support",
+            "confidence": 0.91,
+            "reason": "Direct quantitative support."
+          }
+        ]
+      }
+    ]
+  },
+  "details": {
+    "stage": "succeeded"
+  },
+  "error_message": null
+}
+```
+
+**最小响应示例：完成后（citation_grounding）**
+
+```json
+{
+  "run_id": "run_456",
+  "workflow": "citation_grounding",
+  "status": "succeeded",
+  "progress": 1.0,
+  "request": {},
+  "result": {
+    "grounded_answer": "Retrieval improves factual accuracy in long-form generation [1].",
+    "draft_spans": [],
+    "claims": [],
+    "citations": [
+      {
+        "marker": "[1]",
+        "paper_id": "paper_123",
+        "evidence_id": "ev_123"
+      }
+    ],
+    "unverified_claims": [],
+    "contradictory_evidence": []
+  },
+  "details": {
+    "stage": "succeeded"
+  },
+  "error_message": null
+}
+```
+
+**常见错误码**
+
+- `404 WORKFLOW_NOT_FOUND`
+
+**Agent 使用提示**
+
+- `status=succeeded` 不等于“所有 claim 都被支持”；最终仍要读 `result` 里的 claim 级 verdict。
+- `error_message` 为空时，优先看 `details.stage` 判断卡在哪个阶段。
+
+---
+
+## 14. 轮询与恢复建议
+
+### task 轮询建议
+
+- 适用于：`parse`、`build_evidence`、`enrich_multimodal`、`embed`
+- 轮询接口：`GET /api/v1/tasks/{task_id}` 或 `POST /api/v1/tasks/{task_id}/refresh`
+- 成功条件：`status = succeeded`
+- 失败条件：`status = failed`
+- 替代条件：`status = stale`
+
+### workflow 轮询建议
+
+- 适用于：`evidence_pack`、`citation_grounding`
+- 轮询接口：`GET /api/v1/workflows/{run_id}`
+- 成功条件：`status = succeeded`
+- 失败条件：`status = failed`
+
+### 推荐恢复策略
+
+- `400`：修请求，不要重试同一 payload。
+- `401`：更新 token 后重试。
+- `404`：停止使用该 ID，必要时重新发现对象。
+- `409`：等待前置 processing 完成，再重试读接口。
+- `503`：做指数退避重试。
+
+---
+
+## 15. 给 agent 组的最短导航
+
+如果你是做 agent 接入，通常按下面顺序读文档最省时间：
+
+1. 先读 `README.md` 的“典型使用步骤”和“能力边界”。
+2. 再看本文的：
+   - 第 2 节“Agent 推荐调用顺序”
+   - 第 3 节“横切规则”
+   - 第 12 节“Paper Processing Tasks”
+   - 第 13 节“Agent Workflows”
+3. 若要精确看字段校验，再回到 `/openapi.json`。
+
+最终记住三件事：
+
+- `search` 命中后，最好继续读 `content` / `source` 再引用。
+- Pack 输入是 `claims`；Ground 输入是 `draft`。
+- paper processing 查 `task_id`；workflow 查 `run_id`。

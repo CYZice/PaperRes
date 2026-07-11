@@ -12,7 +12,6 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import exists, func, or_, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -27,6 +26,7 @@ from app.models.paper_reference import PaperReference
 from app.models.paper_task import PaperTask
 from app.models.resource_asset import ResourceAsset
 from app.models.workflow_run import WorkflowRun
+from app.models.import_batch import ImportBatch
 from app.schemas.v1 import (
     AssetCounts,
     AssetDetailResponse,
@@ -45,6 +45,8 @@ from app.schemas.v1 import (
     EvidenceSearchResponse,
     EvidenceSourceResponse,
     IngestPaperResponse,
+    ImportBatchResponse,
+    ImportBatchRetryResponse,
     MetaCatalogResponse,
     OperationRequest,
     Pagination,
@@ -63,12 +65,20 @@ from app.schemas.v1 import (
     WorkflowSubmissionResponse,
 )
 from app.services.task_queue import enqueue_task, enqueue_workflow
+from app.services.batch_import_service import BatchImportService
+from app.services.ingestion_service import IngestionService
+from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
 from app.services.retrieval_service import RetrievalError, RetrievalService
+from app.services.trace import trace_operation
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 def _request_id(request: Request) -> str:
-    return request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+    if request.headers.get("x-request-id"):
+        return request.headers["x-request-id"]
+    if not getattr(request.state, "request_id", None):
+        request.state.request_id = f"req_{uuid.uuid4().hex[:12]}"
+    return request.state.request_id
 
 def _json(data: Any, request: Request, status_code: int = 200) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=jsonable_encoder(data), headers={"X-Request-ID": _request_id(request)})
@@ -97,7 +107,7 @@ def _valid_normalized_bbox(value: Any) -> bool:
     return bool(isinstance(value, list) and len(value) == 4 and all(isinstance(item, int | float) for item in value) and 0 <= value[0] < value[2] <= 1 and 0 <= value[1] < value[3] <= 1)
 
 def _paper_ref(paper: Paper) -> PaperRef:
-    return PaperRef(paper_id=paper.paper_id, title=paper.title, year=paper.year, doi=paper.doi, arxiv_id=paper.arxiv_id, venue=paper.venue, publication_type=paper.publication_type, language=paper.language)
+    return PaperRef(paper_id=paper.paper_id, title=paper.title, year=paper.year, doi=paper.doi, arxiv_id=paper.arxiv_id, venue=paper.venue, publication_type=paper.publication_type, language=paper.language, publication_date=paper.publication_date)
 
 def _asset_refs(db: Session, paper_id: str, ids: list[str] | None = None) -> list[AssetRef]:
     if ids == []: return []
@@ -113,11 +123,12 @@ def _summary(db: Session, paper: Paper) -> PaperSummary:
     pdf_id = db.scalar(select(ResourceAsset.asset_id).where(ResourceAsset.paper_id == paper.paper_id, ResourceAsset.asset_type == "pdf").limit(1))
     processing = ProcessingStatus(fulltext=fulltext, parse=paper.parse_status, evidence=paper.evidence_status, embedding=paper.embedding_status, multimodal=paper.multimodal_status)
     capabilities = Capabilities(has_fulltext=content_ready, can_read_content=content_ready, can_search_evidence=paper.evidence_status == "ready", can_download_pdf=pdf_id is not None, has_assets=any(getattr(asset_counts, key) > 0 for key in ("figure", "table", "formula", "image", "attachment")), ai_ready=paper.evidence_status == "ready" and paper.embedding_status == "ready")
-    return PaperSummary(**_paper_ref(paper).model_dump(), authors=paper.authors, abstract=paper.abstract, keywords=paper.keywords, source_provenance=paper.source_provenance, source_url=paper.source_url, processing_status=processing, capabilities=capabilities, asset_counts=asset_counts, paper_quality=PaperQuality(score=paper.paper_quality_score, signals=paper.paper_quality_signals or {}))
+    return PaperSummary(**_paper_ref(paper).model_dump(), authors=paper.authors, abstract=paper.abstract, keywords=paper.keywords, source_provenance=paper.source_provenance, source_url=paper.source_url, license=paper.license, open_access=paper.open_access, parse_version=paper.parse_version, processing_status=processing, capabilities=capabilities, asset_counts=asset_counts, paper_quality=PaperQuality(score=paper.paper_quality_score, signals=paper.paper_quality_signals or {}))
 
 def _hit(db: Session, evidence: EvidenceUnit, rep: EvidenceRepresentation, score: float | None = None) -> EvidenceHit:
     paper = db.get(Paper, evidence.paper_id)
-    return EvidenceHit(evidence_id=evidence.evidence_id, representation=RepresentationRef(representation_id=rep.representation_id, type=rep.repr_type), paper=_paper_ref(paper), content={"snippet": evidence.raw_content[:500], "quote": evidence.raw_content, "quote_language": paper.language}, location=_location(evidence), modality=evidence.modality, block_type=evidence.block_type, score=score, assets=_asset_refs(db, evidence.paper_id, evidence.asset_ids))
+    display = rep.text if evidence.modality != "text" or evidence.raw_content.lstrip().startswith("{") else evidence.raw_content
+    return EvidenceHit(evidence_id=evidence.evidence_id, representation=RepresentationRef(representation_id=rep.representation_id, type=rep.repr_type), paper=_paper_ref(paper), content={"snippet": display[:500], "quote": display, "quote_language": paper.language}, location=_location(evidence), modality=evidence.modality, block_type=evidence.block_type, score=score, assets=_asset_refs(db, evidence.paper_id, evidence.asset_ids))
 
 def _citation(db: Session, evidence: EvidenceUnit) -> EvidenceCitation:
     paper = db.get(Paper, evidence.paper_id)
@@ -142,66 +153,85 @@ def _paper_statement(filters):
 @router.get("/papers/meta-catalog", response_model=MetaCatalogResponse)
 def meta_catalog(request: Request, include_sample_values: bool = False, db: Session = Depends(get_db)):
     fields = []
-    for name, type_, paper_filter, evidence_filter, sortable, operators in [("year", "integer", True, True, True, ["eq", "gte", "lte"]), ("venue", "string", True, True, False, ["eq", "in", "match_phrase"]), ("doi", "string", True, True, False, ["eq"]), ("language", "enum", True, True, False, ["eq", "in"]), ("publication_type", "enum", True, True, False, ["eq", "in"]), ("has_fulltext", "boolean", True, False, False, ["eq"]), ("ai_ready", "boolean", True, False, False, ["eq"]), ("modality", "enum", False, True, False, ["eq", "in"]), ("block_type", "enum", False, True, False, ["eq", "in"]), ("section_type", "enum", False, True, False, ["eq", "in"]), ("has_assets", "boolean", False, True, False, ["eq"])]:
+    for name, type_, paper_filter, evidence_filter, sortable, operators in [("year", "integer", True, True, True, ["eq", "gte", "lte"]), ("venue", "string", True, True, False, ["eq", "in", "match_phrase"]), ("doi", "string", True, True, False, ["eq"]), ("identifier", "object", True, False, False, ["eq"]), ("authors", "string", True, False, False, ["match_phrase"]), ("keywords", "string", True, False, False, ["match_phrase"]), ("source_provenance", "enum", True, False, False, ["eq", "in"]), ("language", "enum", True, True, False, ["eq", "in"]), ("publication_type", "enum", True, True, False, ["eq", "in"]), ("has_fulltext", "boolean", True, False, False, ["eq"]), ("ai_ready", "boolean", True, False, False, ["eq"]), ("indexed", "boolean", True, False, False, ["eq"]), ("modality", "enum", False, True, False, ["eq", "in"]), ("block_type", "enum", False, True, False, ["eq", "in"]), ("section_type", "enum", False, True, False, ["eq", "in"]), ("has_assets", "boolean", False, True, False, ["eq"])]:
         item = {"name": name, "type": type_, "description": {"has_fulltext": "Paper has readable full text.", "ai_ready": "Evidence and embedding statuses are both ready.", "has_assets": "Evidence has one or more linked assets."}.get(name, f"{name} metadata field."), "paper_search_filterable": paper_filter, "evidence_search_filterable": evidence_filter, "sortable": sortable, "operators": operators}
         if include_sample_values and name in {"venue", "language", "publication_type"}:
             column = getattr(Paper, name)
             item["sample_values"] = [value for value in db.scalars(select(column).where(column.is_not(None)).distinct().limit(20)).all() if value]
         fields.append(item)
-    return _json({"fields": fields, "sort_fields": ["year", "created_at", "updated_at", "paper_quality.score"], "default_sort": {"field": "year", "order": "desc"}, "default_fields": ["paper_id", "title", "year", "doi", "venue", "publication_type", "language"], "filter_semantics": "Values within one list filter are ORed; different filter fields are ANDed."}, request)
+    return _json({"fields": fields, "sort_fields": ["relevance", "year", "publication_date", "created_at", "updated_at", "paper_quality.score"], "default_sort": {"field": "publication_date", "order": "desc"}, "default_fields": ["paper_id", "title", "year", "doi", "venue", "publication_type", "language"], "filter_semantics": "Values within one list filter are ORed; different filter fields are ANDed."}, request)
 
 @router.post("/papers/search", response_model=PaperSearchResponse)
 def search_papers(body: PaperSearchRequest, request: Request, db: Session = Depends(get_db)):
-    statement = _paper_statement(body.filters)
-    if body.query and body.query.strip():
-        pattern = f"%{body.query.strip()}%"
-        statement = statement.where(or_(Paper.title.ilike(pattern), Paper.abstract.ilike(pattern), Paper.doi.ilike(pattern), Paper.venue.ilike(pattern)))
-    sort = {"year": Paper.year, "created_at": Paper.created_at, "updated_at": Paper.updated_at, "paper_quality.score": Paper.paper_quality_score}[body.sort.field]
-    statement = statement.order_by(sort.desc() if body.sort.order == "desc" else sort.asc(), Paper.paper_id)
-    total = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
-    rows = db.scalars(statement.offset((body.page - 1) * body.page_size).limit(body.page_size)).all()
-    return _json({"items": [_summary(db, row).model_dump() for row in rows], "pagination": _page(body.page, body.page_size, total)}, request)
+    query = (body.query or "").strip()
+    with trace_operation(
+        "papers.search",
+        request_id=_request_id(request),
+        search_mode=body.search_mode,
+        filter_fields=sorted(name for name, value in body.filters.model_dump().items() if value is not None),
+        page=body.page,
+        page_size=body.page_size,
+        query_length=len(query),
+        query_sha256=sha256(query.encode()).hexdigest() if query else None,
+    ) as trace:
+        service = PaperSearchService(db, get_settings())
+        candidates, semantic_fallback = service.search(body)
+        trace.record("papers_search_candidates", {**service.metrics, "semantic_fallback": semantic_fallback})
+        total = len(candidates)
+        selected = candidates[(body.page - 1) * body.page_size: body.page * body.page_size]
+        items = []
+        evidence_span = trace.start_span("best_evidence", candidates=len(selected))
+        for candidate in selected:
+            paper = _summary(db, candidate.paper).model_dump()
+            evidence = service.best_evidence(candidate.paper.paper_id, query)
+            highlights = []
+            for field in candidate.matched_fields:
+                value = getattr(candidate.paper, field, None)
+                if value:
+                    highlights.append({"field": field, "text": str(value)[:500]})
+            paper.update({
+                "score": candidate.score,
+                "matched_fields": candidate.matched_fields,
+                "highlights": highlights,
+                "best_evidence": {"evidence_id": evidence.evidence_id, "quote": evidence.raw_content[:1000], "location": _location(evidence).model_dump() if _location(evidence) else None} if evidence else None,
+            })
+            items.append(paper)
+        trace.finish_span(evidence_span, returned=len(items))
+        facets_span = trace.start_span("facets", requested=len(body.facets))
+        facets = service.facets(body.filters, body.facets)
+        trace.finish_span(facets_span, returned=len(facets))
+        trace.record("papers_search_result", {"total_candidates": total, "returned": len(items)})
+        return _json({"items": items, "pagination": _page(body.page, body.page_size, total), "facets": facets, "search_info": {"mode": body.search_mode, "index_version": INDEX_VERSION, "semantic_fallback": semantic_fallback}}, request)
+
+
+@router.get("/import-batches/{batch_id}", response_model=ImportBatchResponse)
+def get_import_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        return _error(request, "IMPORT_BATCH_NOT_FOUND", "Import batch not found.", 404, batch_id=batch_id)
+    return _json({"batch_id": batch.batch_id, "source": batch.source, "status": batch.status, "total_items": batch.total_items, "completed_items": batch.completed_items, "failed_items": batch.failed_items, "created_at": batch.created_at, "updated_at": batch.updated_at}, request)
+
+
+@router.post("/import-batches/{batch_id}/retry-failed", response_model=ImportBatchRetryResponse)
+def retry_import_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        return _error(request, "IMPORT_BATCH_NOT_FOUND", "Import batch not found.", 404, batch_id=batch_id)
+    retried = BatchImportService(db, get_settings()).retry_failed(batch)
+    return _json({"batch_id": batch.batch_id, "retried_items": retried, "status": batch.status}, request)
 
 
 @router.post("/papers", status_code=status.HTTP_201_CREATED, response_model=IngestPaperResponse)
 def ingest_paper(request: Request, file: UploadFile = File(...), title: str | None = Form(default=None), db: Session = Depends(get_db)):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        return _error(request, "INVALID_ARGUMENT", "Uploaded file must be a PDF.", 400)
-    settings, root = get_settings(), Path(get_settings().storage_root).resolve()
-    (root / "pdfs").mkdir(parents=True, exist_ok=True)
-    paper_id, key = new_id("paper"), ""
-    key = f"pdfs/{paper_id}.pdf"; path = root / key; digest = sha256(); size = 0
-    with path.open("wb") as output:
-        while chunk := file.file.read(1024 * 1024):
-            size += len(chunk)
-            if size > settings.max_upload_bytes:
-                path.unlink(missing_ok=True); return _error(request, "INVALID_ARGUMENT", "Uploaded PDF exceeds the configured size limit.", 400)
-            digest.update(chunk); output.write(chunk)
-    if not size:
-        path.unlink(missing_ok=True); return _error(request, "INVALID_ARGUMENT", "Uploaded PDF is empty.", 400)
-    existing = db.scalar(select(Paper).where(Paper.pdf_sha256 == digest.hexdigest()).limit(1))
-    if existing:
-        path.unlink(missing_ok=True)
-        task = PaperTask(task_id=new_id("task"), paper_id=existing.paper_id, operation="ingest", provider="local", status="succeeded", progress=1.0, details={"result": {"duplicate": True, "original_filename": file.filename}})
-        db.add(task); db.commit()
-        return _json({"paper": _summary(db, existing).model_dump(), "task": _task(task).model_dump()}, request)
-    paper = Paper(paper_id=paper_id, title=title or file.filename, source_provenance="user_upload", pdf_storage_key=key, pdf_sha256=digest.hexdigest(), parse_status="not_started", evidence_status="not_started", embedding_status="not_started", multimodal_status="not_started")
-    asset = ResourceAsset(asset_id=new_id("asset"), paper_id=paper_id, evidence_id=None, asset_type="pdf", variant="original", mime_type="application/pdf", storage_key=key, sha256=digest.hexdigest(), size_bytes=size, caption=None, location=None, created_from="upload")
-    task = PaperTask(task_id=new_id("task"), paper_id=paper_id, operation="ingest", provider="local", status="succeeded", progress=1.0, details={})
-    db.add_all([paper, asset, task])
     try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        path.unlink(missing_ok=True)
-        existing = db.scalar(select(Paper).where(Paper.pdf_sha256 == digest.hexdigest()).limit(1))
-        if not existing:
-            return _error(request, "INGEST_CONFLICT", "PDF upload conflicted but no canonical paper was found.", 409)
-        duplicate_task = PaperTask(task_id=new_id("task"), paper_id=existing.paper_id, operation="ingest", provider="local", status="succeeded", progress=1.0, details={"result": {"duplicate": True, "original_filename": file.filename}})
-        db.add(duplicate_task)
-        db.commit()
-        return _json({"paper": _summary(db, existing).model_dump(), "task": _task(duplicate_task).model_dump()}, request)
-    return _json({"paper": _summary(db, paper).model_dump(), "task": _task(task).model_dump()}, request, 201)
+        settings = get_settings()
+        result = IngestionService(db, settings.storage_root, settings.max_upload_bytes).ingest_uploaded_pdf(file, title)
+    except ValueError as exc:
+        return _error(request, "INVALID_ARGUMENT", str(exc), 400)
+    paper, task = db.get(Paper, result.paper_id), db.get(PaperTask, result.task_id)
+    if not paper or not task:
+        return _error(request, "INGEST_CONFLICT", "Ingestion completed without a canonical paper or task.", 409)
+    return _json({"paper": _summary(db, paper).model_dump(), "task": _task(task).model_dump()}, request, 200 if result.status == "duplicate" else 201)
 
 @router.get("/papers/{paper_id}", response_model=PaperSummary)
 def get_paper(paper_id: str, request: Request, db: Session = Depends(get_db)):
@@ -333,11 +363,11 @@ def format_bibliography(body: BibliographyFormatRequest, request: Request, db: S
 
 def _task(task: PaperTask) -> TaskResponse:
     details = task.details or {}
-    return TaskResponse(task_id=task.task_id, paper_id=task.paper_id, operation=task.operation, status=task.status, progress=task.progress, error_message=task.error_message, created_at=task.created_at, updated_at=task.updated_at, started_at=task.started_at, finished_at=task.finished_at, details={key: details[key] for key in ("provider", "result", "queue") if key in details})
+    return TaskResponse(task_id=task.task_id, paper_id=task.paper_id, operation=task.operation, status=task.status, progress=task.progress, error_message=task.error_message, created_at=task.created_at, updated_at=task.updated_at, started_at=task.started_at, finished_at=task.finished_at, details={key: details[key] for key in ("stage", "provider", "result", "queue") if key in details})
 
 @router.post("/papers/{paper_id}/operations/{operation}", response_model=TaskResponse)
 def run_operation(paper_id: str, operation: str, body: OperationRequest, request: Request, db: Session = Depends(get_db)):
-    if operation not in {"parse", "build_evidence", "enrich_multimodal", "embed"}: return _error(request, "INVALID_ARGUMENT", "Only parse, build_evidence, enrich_multimodal, and embed are executable operations.", 400)
+    if operation not in {"parse", "build_evidence", "enrich_multimodal", "embed", "index", "process"}: return _error(request, "INVALID_ARGUMENT", "Only parse, build_evidence, enrich_multimodal, embed, index, and process are executable operations.", 400)
     paper=db.get(Paper,paper_id)
     if not paper: return _error(request,"PAPER_NOT_FOUND","Paper not found.",404,paper_id=paper_id)
     current=db.scalar(select(PaperTask).where(PaperTask.paper_id==paper_id,PaperTask.operation==operation,PaperTask.status.in_(["queued","running"])).limit(1))
@@ -345,11 +375,12 @@ def run_operation(paper_id: str, operation: str, body: OperationRequest, request
     if current: current.status="stale"; current.finished_at=datetime.now(timezone.utc)
     if operation == "parse" and not paper.pdf_storage_key: return _error(request,"OPERATION_NOT_ALLOWED","Paper has no PDF resource.",409,paper_id=paper_id)
     options = {**body.options, "force": body.force}
-    task=PaperTask(task_id=new_id("task"),paper_id=paper_id,operation=operation,provider=None,status="queued",progress=0.0,details={"options":options, "queue": {"attempt": 0}})
+    task=PaperTask(task_id=new_id("task"),paper_id=paper_id,operation=operation,provider=None,status="queued",progress=0.0,details={"options":options, "stage":"queued", "queue": {"attempt": 0, "max_attempts": 4}})
     if operation=="parse": paper.parse_status="queued"
     if operation=="build_evidence": paper.evidence_status="building"
     if operation=="enrich_multimodal": paper.multimodal_status="queued"
     if operation=="embed": paper.embedding_status="building"
+    if operation=="process": paper.parse_status="queued"; paper.evidence_status="building"; paper.embedding_status="building"
     db.add(task);db.commit()
     try:
         job_id = enqueue_task(task.task_id)
@@ -385,7 +416,7 @@ def _workflow(run: WorkflowRun) -> dict:
 def _submit_workflow(workflow: str, payload: dict, request: Request, db: Session):
     run = WorkflowRun(
         run_id=new_id("run"), workflow=workflow, status="queued", progress=0.0,
-        request_payload=payload, details={"queue": {"attempt": 0}},
+        request_payload=payload, details={"stage": "queued", "queue": {"attempt": 0, "max_attempts": 4}},
     )
     db.add(run)
     db.commit()

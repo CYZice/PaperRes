@@ -100,6 +100,7 @@ class MinerUService:
             details["result"] = {"chars": len(text), "skipped": False}
             task.details, task.progress = details, 1.0
             paper.parse_status = "succeeded"
+            paper.parse_version = self.settings.mineru_model_version
             self.db.commit()
             return details["result"]
         raise MinerUError("MinerU parse timed out after 20 minutes.")

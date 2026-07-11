@@ -4,8 +4,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from app.services.grobid_service import GrobidService
-
 IR_VERSION = "document-ir-v1"
 
 
@@ -32,16 +30,11 @@ class DocumentIRFusionHook(Protocol):
 
 
 class DocumentStructureFusionService:
-    def __init__(self, parsed_dir: Path, grobid_service: GrobidService | None = None, hook: DocumentIRFusionHook | None = None) -> None:
+    def __init__(self, parsed_dir: Path, hook: DocumentIRFusionHook | None = None) -> None:
         self.parsed_dir = parsed_dir
-        self.grobid_service = grobid_service
         self.hook = hook
 
-    def build(self, require_grobid: bool = False) -> DocumentIR:
-        grobid = self._grobid_structure()
-        if require_grobid and grobid is None:
-            raise ValueError("GROBID TEI is required for document fusion but was not found.")
-
+    def build(self) -> DocumentIR:
         content_path = self._content_list_path()
         if content_path is None:
             raise ValueError(f"No MinerU content list found under: {self.parsed_dir}")
@@ -59,9 +52,6 @@ class DocumentStructureFusionService:
         else:
             layout_source = None
 
-        if grobid:
-            self._apply_grobid_sections(blocks, grobid)
-            self._apply_grobid_callouts(blocks, grobid)
         self._propagate_figures(blocks)
         document = DocumentIR(
             blocks=blocks,
@@ -72,23 +62,14 @@ class DocumentStructureFusionService:
                 "fusion_sources": {
                     "mineru": content_path.name,
                     "mineru_layout": layout_source,
-                    "grobid": "grobid.tei.xml" if grobid else None,
                 },
                 "fusion_stats": {
                     "blocks": len(blocks),
                     "visual_assets": sum(1 for item in blocks if item.img_path),
-                    "grobid_sections": len(grobid.get("sections", [])) if grobid else 0,
-                    "grobid_callouts": len(grobid.get("callouts", [])) if grobid else 0,
                 },
             },
         )
         return self.hook.apply(document) if self.hook else document
-
-    def _grobid_structure(self) -> dict[str, Any] | None:
-        tei_path = self.parsed_dir / "grobid.tei.xml"
-        if not tei_path.exists() or self.grobid_service is None:
-            return None
-        return self.grobid_service.parse_tei(tei_path.read_text(encoding="utf-8"))
 
     def _blocks_from_content_list(
         self,
@@ -280,51 +261,6 @@ class DocumentStructureFusionService:
         clean = re.sub(r"\s+", " ", clean).strip().lower()
         return clean[:240]
 
-    def _apply_grobid_sections(self, blocks: list[DocumentIRBlock], grobid: dict[str, Any]) -> None:
-        section_rows = [
-            item for item in grobid.get("sections", []) if self._usable_section(item.get("title"))
-        ]
-        if not section_rows:
-            return
-
-        section_index = 0
-        current = section_rows[0]
-        for block in blocks:
-            text = self._clean_heading(block.content)
-            for index, section in enumerate(section_rows[section_index:], start=section_index):
-                if self._same_heading(text, section.get("title")):
-                    section_index = index
-                    current = section
-                    break
-            block.metadata.setdefault("fusion_sources", ["mineru_layout"])
-            if "grobid_tei" not in block.metadata["fusion_sources"]:
-                block.metadata["fusion_sources"].append("grobid_tei")
-            block.metadata["grobid_part"] = current.get("part")
-            block.metadata["grobid_section_title"] = current.get("title")
-            block.metadata["grobid_section_type"] = current.get("section_type")
-            block.metadata["section_path"] = current.get("section_path") or [current.get("title")]
-            block.metadata["section_path_key"] = current.get("section_path_key")
-            block.metadata["structure_source"] = "mineru_grobid_fusion"
-
-    def _apply_grobid_callouts(self, blocks: list[DocumentIRBlock], grobid: dict[str, Any]) -> None:
-        callouts = grobid.get("callouts", [])
-        if not callouts:
-            return
-        for block in blocks:
-            if block.type not in {"text", "paragraph", "title"}:
-                continue
-            norm = self._norm(block.content)
-            linked = []
-            for callout in callouts:
-                context = self._norm(callout.get("context_text"))
-                if context and (norm in context or context in norm):
-                    linked.append(callout)
-            if linked:
-                block.metadata["linked_claim_ids"] = [
-                    item.get("target") or item.get("marker") for item in linked
-                ]
-                block.metadata["grobid_callouts"] = linked
-
     def _propagate_figures(self, blocks: list[DocumentIRBlock]) -> None:
         by_page: dict[int | None, list[DocumentIRBlock]] = {}
         for block in blocks:
@@ -396,24 +332,3 @@ class DocumentStructureFusionService:
             return None
         match = re.match(r"^([a-zA-Z])(?:$|[\s,.)])", clean)
         return match.group(1).lower() if match else None
-
-    def _usable_section(self, title: str | None) -> bool:
-        clean = self._clean_heading(title)
-        return bool(clean and clean.lower() not in {"articles", "received"})
-
-    def _same_heading(self, left: str | None, right: str | None) -> bool:
-        left_norm = self._norm_heading(left)
-        right_norm = self._norm_heading(right)
-        return bool(left_norm and right_norm and left_norm == right_norm)
-
-    def _clean_heading(self, text: str | None) -> str:
-        return re.sub(r"\s+", " ", text or "").strip(" .:-–—")
-
-    def _norm_heading(self, text: str | None) -> str:
-        clean = self._clean_heading(text).lower()
-        clean = re.sub(r"^\d+(\.\d+)*\s+", "", clean)
-        clean = re.sub(r"[^a-z0-9\u4e00-\u9fff ]+", "", clean)
-        return re.sub(r"\s+", " ", clean).strip()
-
-    def _norm(self, text: str | None) -> str:
-        return re.sub(r"\s+", " ", (text or "").lower()).strip()

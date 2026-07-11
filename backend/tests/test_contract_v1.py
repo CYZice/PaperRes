@@ -43,3 +43,14 @@ def test_v1_search_contract_has_no_legacy_response_fields() -> None:
         assert forbidden not in paper
     for forbidden in ("paper_id", "paper_title", "source", "bbox", "source_location", "debug"):
         assert forbidden not in evidence
+
+
+def test_paper_search_supports_hybrid_fields_without_a_new_route() -> None:
+    schema = app.openapi()["components"]["schemas"]
+    request = schema["PaperSearchRequest"]["properties"]
+    response = schema["PaperSearchResponse"]["properties"]
+
+    assert "/api/v1/papers/search" in app.openapi()["paths"]
+    assert set(request["search_mode"]["enum"]) == {"lexical", "semantic", "hybrid"}
+    assert "facets" in request
+    assert {"facets", "search_info"}.issubset(response)

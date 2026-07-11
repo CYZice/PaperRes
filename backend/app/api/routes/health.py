@@ -10,6 +10,8 @@ from sqlalchemy import text
 from app.core.config import get_settings
 from app.db.session import engine
 from app.schemas.v1 import HealthResponse, SystemHealthResponse
+from rq.registry import ScheduledJobRegistry
+from app.services.task_queue import QUEUE_NAMES
 
 router = APIRouter(tags=["System"])
 
@@ -59,7 +61,6 @@ def system_health() -> dict:
         "postgres": lambda: _component("postgres", postgres_check),
         "redis": lambda: _component("redis", lambda: redis.Redis.from_url(settings.redis_url, socket_timeout=2).ping()),
         "mineru": lambda: remote("mineru", settings.mineru_base_url, bool(settings.mineru_api_token)),
-        "grobid": lambda: remote("grobid", settings.grobid_base_url, settings.enable_grobid),
     }
     executor = ThreadPoolExecutor(max_workers=len(jobs))
     futures = {executor.submit(job): name for name, job in jobs.items()}
@@ -85,6 +86,15 @@ def system_health() -> dict:
             "detail": "real providers configured" if configured else "one or more enabled real model endpoints are incomplete",
         }
     )
+    connection = redis.Redis.from_url(settings.redis_url)
+    overdue = sum(len(ScheduledJobRegistry(name, connection=connection).get_expired_job_ids()) for name in QUEUE_NAMES)
+    scheduled = sum(len(ScheduledJobRegistry(name, connection=connection).get_job_ids()) for name in QUEUE_NAMES)
+    checks.append({
+        "name": "rq_scheduler",
+        "status": "unavailable" if overdue else "healthy",
+        "latency_ms": 0,
+        "detail": {"scheduled": scheduled, "overdue": overdue},
+    })
     unavailable = any(item["status"] == "unavailable" for item in checks)
     degraded = unavailable or any(item["status"] == "not_configured" for item in checks)
     return {

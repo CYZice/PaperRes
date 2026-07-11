@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
-
-from sqlalchemy import Select, case, select
+from hashlib import sha256
+from sqlalchemy import Select, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -14,6 +13,7 @@ from app.models.paper import Paper
 from app.schemas.v1 import EvidenceSearchRequest
 from app.services.embedding_index_service import VECTOR_DIMENSION
 from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.paper_search_service import search_terms
 
 
 class RetrievalError(Exception):
@@ -92,6 +92,10 @@ class RetrievalService:
             statement = statement.where(EvidenceUnit.block_type.in_(filters.block_type))
         if filters.section_type:
             statement = statement.where(EvidenceUnit.section_type.in_(filters.section_type))
+        else:
+            statement = statement.where(
+                (EvidenceUnit.section_type.is_(None)) | (~EvidenceUnit.section_type.in_(("references", "reference")))
+            ).where(EvidenceUnit.block_type != "reference_list")
         if filters.has_assets is True:
             statement = statement.where(EvidenceUnit.asset_ids.is_not(None)).where(EvidenceUnit.asset_ids != [])
         if filters.has_assets is False:
@@ -135,8 +139,10 @@ class RetrievalService:
         if not terms:
             return []
         conditions = [EvidenceRepresentation.text.ilike(f"%{term}%") for term in terms]
-        score = sum(case((condition, 1), else_=0) for condition in conditions).label("keyword_score")
-        statement = self._constrained(self._base_statement().add_columns(score), request).where(*conditions)
+        tsquery = func.plainto_tsquery("simple", search_terms(query))
+        fulltext = EvidenceRepresentation.search_vector.op("@@")(tsquery)
+        score = (func.ts_rank_cd(EvidenceRepresentation.search_vector, tsquery) + sum(case((condition, 1), else_=0) for condition in conditions)).label("keyword_score")
+        statement = self._constrained(self._base_statement().add_columns(score), request).where(or_(fulltext, and_(*conditions)))
         rows = self.db.execute(statement.order_by(score.desc(), EvidenceUnit.evidence_id).limit(limit)).all()
         return [RetrievalCandidate(evidence=row[0], representation=row[1], score=float(row[2])) for row in rows]
 
@@ -149,7 +155,21 @@ class RetrievalService:
         for rank, item in enumerate(keyword, start=1):
             combined.setdefault(item.evidence.evidence_id, item)
             scores[item.evidence.evidence_id] = scores.get(item.evidence.evidence_id, 0.0) + 1 / (60 + rank)
-        return [
+        ranked = [
             RetrievalCandidate(item.evidence, item.representation, scores[evidence_id])
             for evidence_id, item in sorted(combined.items(), key=lambda pair: scores[pair[0]], reverse=True)
         ]
+        deduplicated, seen = [], set()
+        for item in ranked:
+            evidence = item.evidence
+            key = (
+                tuple(sorted(evidence.asset_ids or [])),
+                sha256(evidence.raw_content.strip().encode()).hexdigest(),
+                evidence.page,
+                tuple(evidence.bbox or []),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            deduplicated.append(item)
+        return deduplicated

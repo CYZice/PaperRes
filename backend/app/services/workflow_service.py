@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from hashlib import sha256
 from dataclasses import dataclass
 from collections.abc import Callable
 
@@ -9,10 +10,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.ids import new_id
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
 from app.models.resource_asset import ResourceAsset
+from app.models.operational_control import EvidenceJudgement
 from app.schemas.v1 import EvidenceFilters, EvidenceScope, EvidenceSearchRequest, WorkflowClaim
 from app.services.model_gateway import ModelGateway, get_model_gateway
 from app.services.retrieval_service import RetrievalService
@@ -28,6 +31,7 @@ class ExtractedClaim:
 
 
 class EvidencePackWorkflow:
+    prompt_version = "evidence-judge-v2-batch"
     def __init__(
         self, db: Session, settings: Settings, gateway: ModelGateway | None = None
     ) -> None:
@@ -58,10 +62,7 @@ class EvidencePackWorkflow:
                     page_size=top_k_per_claim,
                 )
             )
-            evidence = [
-                self._judge(text, candidate.evidence, candidate.score)
-                for candidate in candidates
-            ]
+            evidence = self._judge_batch(text, candidates[:5])
             states = [item["verdict"] for item in evidence]
             status = (
                 "supported" if "supported" in states else
@@ -73,25 +74,75 @@ class EvidencePackWorkflow:
             )
         return {"claims": results}
 
-    def _judge(self, claim: str, evidence: EvidenceUnit, retrieval_score: float) -> dict:
-        paper = self.db.get(Paper, evidence.paper_id)
-        content = self.db.get(PaperContent, evidence.paper_id)
-        if content is None or evidence.char_start is None or evidence.char_end is None:
-            context = evidence.raw_content
-        else:
-            start = max(0, evidence.char_start - 1200)
-            end = min(content.char_length, evidence.char_end + 2400)
-            context = content.text[start:end]
+    def _judge_batch(self, claim: str, candidates) -> list[dict]:
+        prepared, verdicts, missing = [], {}, []
+        model = self.settings.structured_model
+        for candidate in candidates:
+            evidence = candidate.evidence
+            content_hash = sha256(candidate.representation.text.encode()).hexdigest()
+            claim_hash = sha256(claim.encode()).hexdigest()
+            cache_key = sha256(f"{claim_hash}:{evidence.evidence_id}:{content_hash}:{model}:{self.prompt_version}".encode()).hexdigest()
+            cached = self.db.scalar(select(EvidenceJudgement).where(EvidenceJudgement.cache_key == cache_key))
+            if cached:
+                verdicts[evidence.evidence_id] = cached.result
+                prepared.append((candidate, cache_key, claim_hash, content_hash))
+                continue
+            missing.append(evidence.evidence_id)
+            prepared.append((candidate, cache_key, claim_hash, content_hash))
+        if missing:
+            payload = []
+            for candidate, *_ in prepared:
+                if candidate.evidence.evidence_id in missing:
+                    payload.append({
+                        "evidence_id": candidate.evidence.evidence_id,
+                        "quote": candidate.representation.text,
+                        "context": self._context(candidate.evidence),
+                    })
+            response = self.gateway.complete_json(
+                "You are a scientific evidence judge. Return JSON only as {items: [{evidence_id, verdict, confidence, reason}]}. "
+                "Use only supported, partially_supported, contradicted, or unverified. Copy every evidence_id exactly and judge only against the supplied source text.",
+                json.dumps({"claim": claim, "evidence": payload}, ensure_ascii=False),
+            )
+            rows = response.get("items") if isinstance(response, dict) else None
+            if isinstance(rows, list):
+                verdicts.update({str(row.get("evidence_id")): row for row in rows if isinstance(row, dict) and row.get("evidence_id")})
+        results = []
+        for candidate, cache_key, claim_hash, content_hash in prepared:
+            verdict = verdicts.get(candidate.evidence.evidence_id)
+            if not isinstance(verdict, dict):
+                results.append(self._judge(claim, candidate))
+                continue
+            normalized = self._normalize_verdict(verdict)
+            if self.db.scalar(select(EvidenceJudgement.judgement_id).where(EvidenceJudgement.cache_key == cache_key)) is None:
+                self.db.add(EvidenceJudgement(
+                    judgement_id=new_id("judgement"), cache_key=cache_key, claim_hash=claim_hash,
+                    evidence_id=candidate.evidence.evidence_id, model=model,
+                    prompt_version=self.prompt_version, content_sha256=content_hash, result=normalized,
+                ))
+            results.append(self._result(candidate, normalized))
+        self.db.commit()
+        return results
+
+    def _judge(self, claim: str, candidate) -> dict:
+        evidence = candidate.evidence
+        context = self._context(evidence)
         verdict = self.gateway.complete_json(
             "You are a scientific evidence judge. Return JSON only with verdict "
             "(supported, partially_supported, contradicted, unverified), confidence (0..1), "
-            "and reason. "
-            "Judge only the provided claim against the canonical source text.",
-            json.dumps(
-                {"claim": claim, "quote": evidence.raw_content, "context": context},
-                ensure_ascii=False,
-            ),
+            "and reason. Judge only the provided claim against the canonical source text.",
+            json.dumps({"claim": claim, "quote": candidate.representation.text, "context": context}, ensure_ascii=False),
         )
+        return self._result(candidate, self._normalize_verdict(verdict))
+
+    def _context(self, evidence: EvidenceUnit) -> str:
+        content = self.db.get(PaperContent, evidence.paper_id)
+        if content is None or evidence.char_start is None or evidence.char_end is None:
+            return evidence.raw_content
+        start = max(0, evidence.char_start - 1200)
+        end = min(content.char_length, evidence.char_end + 2400)
+        return content.text[start:end]
+
+    def _normalize_verdict(self, verdict: dict) -> dict:
         state = str(verdict.get("verdict", "unverified"))
         if state == "verified":
             state = "supported"
@@ -99,12 +150,17 @@ class EvidencePackWorkflow:
             state = "unverified"
         confidence = verdict.get("confidence", verdict.get("support_score", 0.0))
         confidence = float(confidence) if isinstance(confidence, int | float) else 0.0
+        return {"verdict": state, "confidence": max(0.0, min(1.0, confidence)), "reason": str(verdict.get("reason", ""))}
+
+    def _result(self, candidate, verdict: dict) -> dict:
+        evidence = candidate.evidence
+        paper = self.db.get(Paper, evidence.paper_id)
         assets = self.db.scalars(
             select(ResourceAsset).where(ResourceAsset.asset_id.in_(evidence.asset_ids or []))
         ).all()
         return {
             "evidence_id": evidence.evidence_id,
-            "quote": evidence.raw_content,
+            "quote": candidate.representation.text,
             "paper": {
                 "paper_id": paper.paper_id,
                 "title": paper.title,
@@ -131,10 +187,8 @@ class EvidencePackWorkflow:
                 }
                 for asset in assets
             ],
-            "retrieval_score": retrieval_score,
-            "verdict": state,
-            "confidence": max(0.0, min(1.0, confidence)),
-            "reason": str(verdict.get("reason", "")),
+            "retrieval_score": candidate.score,
+            **verdict,
         }
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -9,7 +9,7 @@ from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
-from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.model_gateway import ModelGateway, get_model_gateway
 
 VECTOR_DIMENSION = 1024
 
@@ -37,17 +37,18 @@ class EmbeddingIndexService:
             reps = self.db.scalars(select(EvidenceRepresentation).where(EvidenceRepresentation.evidence.has(paper_id=paper.paper_id), EvidenceRepresentation.status == "success", EvidenceRepresentation.is_active.is_(True), EvidenceRepresentation.indexable.is_(True))).all()
             result = self._embed(reps, paper.paper_id, force_rebuild)
             paper.embedding_status = "ready"
-            if task: task.status, task.progress = "succeeded", 1.0
+            # ponytail: the queue owns terminal task status so callers never observe a partial result.
+            if task:
+                task.progress = 0.9
             self.db.commit()
             return result
         except Exception as exc:
             self.db.rollback()
-            paper = self.db.get(Paper, paper.paper_id)
-            if paper: paper.embedding_status = "failed"
-            if task:
-                task.status, task.error_message = "failed", str(exc)
-            self.db.commit()
-            raise EmbeddingIndexError(str(exc)) from exc
+            error = EmbeddingIndexError(str(exc))
+            for name in ("role", "provider", "credential_id", "http_status", "error_code", "retryable", "retry_after"):
+                if hasattr(exc, name):
+                    setattr(error, name, getattr(exc, name))
+            raise error from exc
 
     def build_for_representation_ids(self, representation_ids: list[str], force_rebuild: bool = False) -> EmbeddingBuildResult:
         reps = self.db.scalars(select(EvidenceRepresentation).where(EvidenceRepresentation.representation_id.in_(list(dict.fromkeys(representation_ids))))).all()

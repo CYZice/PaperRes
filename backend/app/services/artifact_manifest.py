@@ -45,9 +45,7 @@ def write_artifact_manifest(
     layout = root / "layout.json"
     mineru_result = root / "mineru_result.json"
     mineru_zip = root / "mineru_result.zip"
-    grobid_tei = root / "grobid.tei.xml"
     mineru_config = parser_config.get("mineru", {})
-    grobid_config = parser_config.get("grobid", {})
     manifest = {
         "schema_version": MANIFEST_VERSION,
         "paper_id": paper_id,
@@ -64,12 +62,6 @@ def write_artifact_manifest(
                 "result_json_path": _relative(
                     root, mineru_result if mineru_result.exists() else None
                 ),
-            },
-            "grobid": {
-                "enabled": bool(grobid_config.get("enabled", grobid_tei.exists())),
-                "version": grobid_config.get("version"),
-                "config_hash": parser_config_hash(grobid_config),
-                "tei_path": _relative(root, grobid_tei if grobid_tei.exists() else None),
             },
         },
         "assets": _assets(root),

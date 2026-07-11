@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -28,6 +28,7 @@ class PaperRef(BaseModel):
     venue: str | None = None
     publication_type: str | None = None
     language: str | None = None
+    publication_date: date | None = None
 
 
 class SourceLocation(BaseModel):
@@ -85,6 +86,9 @@ class PaperSummary(PaperRef):
     keywords: list[str] | None = None
     source_provenance: str | None = None
     source_url: str | None = None
+    license: str | None = None
+    open_access: bool | None = None
+    parse_version: str | None = None
     processing_status: ProcessingStatus
     capabilities: Capabilities
     asset_counts: AssetCounts
@@ -102,19 +106,28 @@ class PaperFilters(StrictModel):
     doi: str | None = None
     language: list[str] = Field(default_factory=list)
     publication_type: list[str] = Field(default_factory=list)
+    authors: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    source_provenance: list[str] = Field(default_factory=list)
+    identifier_type: str | None = None
+    identifier_value: str | None = None
+    parse_status: list[str] = Field(default_factory=list)
+    indexed: bool | None = None
     has_fulltext: bool | None = None
     ai_ready: bool | None = None
 
 
 class SortSpec(StrictModel):
-    field: Literal["year", "created_at", "updated_at", "paper_quality.score"] = "year"
+    field: Literal["relevance", "year", "publication_date", "created_at", "updated_at", "paper_quality.score"] | None = None
     order: Literal["asc", "desc"] = "desc"
 
 
 class PaperSearchRequest(StrictModel):
     query: str | None = None
+    search_mode: Literal["lexical", "semantic", "hybrid"] = "hybrid"
     filters: PaperFilters = Field(default_factory=PaperFilters)
     sort: SortSpec = Field(default_factory=SortSpec)
+    facets: list[Literal["year", "venue", "language", "publication_type", "source_provenance", "has_fulltext", "ai_ready"]] = Field(default_factory=list)
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1, le=100)
 
@@ -285,9 +298,40 @@ class MetaCatalogResponse(BaseModel):
     filter_semantics: str
 
 
+class SearchHighlight(BaseModel):
+    field: str
+    text: str
+
+
+class BestEvidenceRef(BaseModel):
+    evidence_id: str
+    quote: str
+    location: SourceLocation | None = None
+
+
+class PaperSearchHit(PaperSummary):
+    score: float | None = None
+    matched_fields: list[str] = Field(default_factory=list)
+    highlights: list[SearchHighlight] = Field(default_factory=list)
+    best_evidence: BestEvidenceRef | None = None
+
+
+class FacetBucket(BaseModel):
+    value: str | int | bool
+    count: int
+
+
+class SearchInfo(BaseModel):
+    mode: Literal["lexical", "semantic", "hybrid"]
+    index_version: str = "v1"
+    semantic_fallback: bool = False
+
+
 class PaperSearchResponse(BaseModel):
-    items: list[PaperSummary]
+    items: list[PaperSearchHit]
     pagination: Pagination
+    facets: dict[str, list[FacetBucket]] = Field(default_factory=dict)
+    search_info: SearchInfo | None = None
 
 
 class IngestPaperResponse(BaseModel):
@@ -436,11 +480,28 @@ class HealthResponse(BaseModel):
     status: str
 
 
+class ImportBatchResponse(BaseModel):
+    batch_id: str
+    source: str
+    status: str
+    total_items: int
+    completed_items: int
+    failed_items: int
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class ImportBatchRetryResponse(BaseModel):
+    batch_id: str
+    retried_items: int
+    status: str
+
+
 class SystemHealthComponent(BaseModel):
     name: str
     status: str
     latency_ms: int
-    detail: str | int | bool | None = None
+    detail: str | int | bool | dict[str, int] | None = None
 
 
 class SystemHealthResponse(BaseModel):

@@ -19,7 +19,6 @@ class PaperReferenceResponse(BaseModel):
     venue: str | None
     doi: str | None
     url: str | None
-    grobid_bibl_id: str | None
     confidence: float | None
     metadata: dict | None
 

@@ -12,6 +12,12 @@ class ModelEndpointConfig(BaseModel):
     model: str
     enabled: bool = True
     timeout_seconds: int = 60
+    credential_id: str | None = None
+    max_concurrency: int = 1
+    rpm_limit: int | None = None
+    tpm_limit: int | None = None
+    breaker_threshold: int = 5
+    breaker_cooldown_seconds: int = 60
 
 
 class Settings(BaseSettings):
@@ -20,6 +26,8 @@ class Settings(BaseSettings):
     app_name: str = "Literature KB"
     app_version: str = "0.1.0"
     api_auth_token: str | None = None
+    admin_api_token: str | None = None
+    admin_secrets_master_key: str | None = None
     max_upload_bytes: int = 50 * 1024 * 1024
     database_url: str = Field(
         default="postgresql+psycopg://literature:literature@localhost:5432/literature_kb"
@@ -33,9 +41,6 @@ class Settings(BaseSettings):
     mineru_enable_table: bool = True
     mineru_enable_formula: bool = True
     mineru_is_ocr: bool = False
-    enable_grobid: bool = True
-    grobid_base_url: str = "http://localhost:8070"
-    grobid_timeout_seconds: int = 120
 
     app_env: str = "development"
     embedding_provider: str = "dashscope"
@@ -43,6 +48,9 @@ class Settings(BaseSettings):
     embedding_api_key: str | None = None
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1024
+    embedding_timeout_seconds: int = 60
+    paper_search_semantic_timeout_seconds: int = 1
+    model_retry_max_attempts: int = 3
 
     structured_provider: str = "dashscope"
     structured_base_url: str | None = None
@@ -70,6 +78,9 @@ class Settings(BaseSettings):
     rerank_enabled: bool = False
     rerank_timeout_seconds: int = 60
     embedding_batch_size: int = 32
+    batch_active_window: int = 10
+    task_orphan_grace_seconds: int = 300
+    provider_event_retention_days: int = 30
 
     @property
     def embedding_endpoint(self) -> ModelEndpointConfig:
@@ -79,7 +90,7 @@ class Settings(BaseSettings):
             base_url=self.embedding_base_url,
             api_key=self.embedding_api_key,
             model=self.embedding_model,
-            timeout_seconds=60,
+            timeout_seconds=self.embedding_timeout_seconds,
         )
 
     @property

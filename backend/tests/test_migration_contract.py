@@ -24,3 +24,24 @@ def test_workflow_runs_are_a_dedicated_persistent_table():
     assert '"workflow_runs"' in source
     assert '"request_payload"' in source
     assert '"result_payload"' in source
+
+
+def test_metasearch_migration_adds_search_and_batch_primitives():
+    source = (Path(__file__).parents[1] / "app/db/migrations/versions/0004_metasearch_and_batch_import.py").read_text(encoding="utf-8")
+
+    for value in ("paper_identifiers", "paper_search_documents", "import_batches", "import_batch_items", "pg_trgm", "hnsw"):
+        assert value in source
+
+
+def test_evidence_fulltext_migration_maintains_the_search_vector():
+    source = (Path(__file__).parents[1] / "app/db/migrations/versions/0005_evidence_fulltext_index.py").read_text(encoding="utf-8")
+
+    assert "search_vector" in source
+    assert "evidence_representation_search_vector_trigger" in source
+
+
+def test_operational_control_migration_adds_provider_and_attempt_tables():
+    source = (Path(__file__).parents[1] / "app/db/migrations/versions/0006_operational_control_plane.py").read_text(encoding="utf-8")
+
+    for table in ("provider_configs", "provider_credentials", "provider_call_events", "execution_attempts", "evidence_judgements"):
+        assert table in source

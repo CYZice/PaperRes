@@ -8,17 +8,24 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.routes import health, v1
+from app.api.routes import admin, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
 
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, token: str | None) -> None:
+    def __init__(self, app, token: str | None, admin_token: str | None) -> None:
         super().__init__(app)
         self.token = token
+        self.admin_token = admin_token
 
     async def dispatch(self, request, call_next):
+        if request.url.path.startswith("/api/v1/admin/"):
+            supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+            if not self.admin_token or not supplied or not hmac.compare_digest(supplied, self.admin_token):
+                request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+                return JSONResponse({"error": {"code": "ADMIN_UNAUTHORIZED", "message": "Missing or invalid admin token.", "details": {}, "request_id": request_id}}, status_code=401, headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id})
+            return await call_next(request)
         if (
             not self.token
             or request.url.path == "/health"
@@ -83,7 +90,7 @@ def create_app() -> FastAPI:
             {"name": "System", "description": "Service health and dependency readiness."},
         ],
     )
-    app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token)
+    app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token, admin_token=settings.admin_api_token)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:5174", "http://localhost:5174"],
@@ -126,7 +133,13 @@ def create_app() -> FastAPI:
         ("post", "/api/v1/papers/search"): (
             "Catalog",
             "Search papers",
-            "Find papers by metadata. Use evidence search for content-level questions.",
+            "Search local papers with metadata, full-text lexical, and optional semantic retrieval.",
+        ),
+        ("get", "/api/v1/import-batches/{batch_id}"): (
+            "Workflow", "Get import batch", "Read progress and failures for a queued local import batch."
+        ),
+        ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): (
+            "Workflow", "Retry failed import items", "Queue only failed import items that already have a canonical paper."
         ),
         ("post", "/api/v1/papers"): (
             "Workflow",
@@ -238,6 +251,8 @@ def create_app() -> FastAPI:
     error_statuses = {
         ("get", "/api/v1/papers/meta-catalog"): [400],
         ("post", "/api/v1/papers/search"): [400],
+        ("get", "/api/v1/import-batches/{batch_id}"): [404],
+        ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): [404],
         ("post", "/api/v1/papers"): [400],
         ("get", "/api/v1/papers/{paper_id}"): [404],
         ("get", "/api/v1/papers/{paper_id}/content"): [400, 404, 409],
@@ -279,6 +294,9 @@ def create_app() -> FastAPI:
             "scheme": "bearer",
             "bearerFormat": "API token",
         }
+        schema["components"]["securitySchemes"]["adminBearerAuth"] = {
+            "type": "http", "scheme": "bearer", "bearerFormat": "Admin API token",
+        }
         for path, methods in schema["paths"].items():
             for method, operation in methods.items():
                 if method not in {"get", "post", "put", "patch", "delete"}:
@@ -296,7 +314,8 @@ def create_app() -> FastAPI:
                     )
                     operation["operationId"] = f"{method}_{operation_slug}"
                 if path.startswith("/api/v1/"):
-                    operation["security"] = [{"bearerAuth": []}]
+                    operation.setdefault("description", operation.get("summary", "Versioned API operation."))
+                    operation["security"] = [{"adminBearerAuth": []}] if path.startswith("/api/v1/admin/") else [{"bearerAuth": []}]
                     responses = operation.setdefault("responses", {})
                     if path.endswith("/download"):
                         responses.get("200", {}).get("content", {}).pop("application/json", None)
@@ -334,6 +353,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(v1.router)
+    app.include_router(admin.router)
 
     return app
 

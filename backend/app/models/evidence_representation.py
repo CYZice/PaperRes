@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -15,6 +15,7 @@ class EvidenceRepresentation(Base):
     evidence_id: Mapped[str] = mapped_column(ForeignKey("evidence_units.evidence_id"), index=True)
     repr_type: Mapped[str] = mapped_column(String(50), index=True)
     text: Mapped[str] = mapped_column(Text)
+    search_vector: Mapped[object] = mapped_column(TSVECTOR, nullable=False)
     model_name: Mapped[str | None] = mapped_column(String(100))
     prompt_version: Mapped[str | None] = mapped_column(String(100))
     text_hash: Mapped[str] = mapped_column(String(64), index=True)

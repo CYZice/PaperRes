@@ -22,7 +22,12 @@ def test_every_v1_operation_has_documented_success_and_runtime_errors() -> None:
             assert operation["description"]
             assert operation["operationId"]
             assert operation["tags"]
-            assert operation["security"] == [{"bearerAuth": []}]
+            expected_security = (
+                [{"adminBearerAuth": []}]
+                if path.startswith("/api/v1/admin/")
+                else [{"bearerAuth": []}]
+            )
+            assert operation["security"] == expected_security
             assert responses["401"]["content"]["application/json"]["schema"]["$ref"].endswith(
                 "/ErrorResponse"
             )

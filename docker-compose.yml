@@ -29,12 +29,6 @@ services:
       timeout: 5s
       retries: 5
 
-  grobid:
-    image: lfoppiano/grobid:0.8.1
-    container_name: literature-kb-grobid
-    ports:
-      - "8070:8070"
-
 volumes:
   postgres_data:
   redis_data:

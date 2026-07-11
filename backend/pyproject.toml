@@ -31,6 +31,9 @@ literature-kb-import = "app.cli:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+  "integration: requires real isolated Redis/PostgreSQL infrastructure",
+]
 
 [tool.ruff]
 line-length = 100

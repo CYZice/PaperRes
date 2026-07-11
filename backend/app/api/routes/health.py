@@ -73,7 +73,7 @@ def system_health() -> dict:
         checks.extend({"name": name, "status": "unavailable", "latency_ms": 2500, "detail": "health check timeout"} for name in pending)
         executor.shutdown(wait=False, cancel_futures=True)
     configured = all(
-        endpoint.provider == "fake" or (endpoint.base_url and endpoint.api_key)
+        endpoint.provider != "fake" and endpoint.base_url and endpoint.api_key
         for endpoint in settings.model_endpoints
         if endpoint.enabled
     )
@@ -82,7 +82,7 @@ def system_health() -> dict:
             "name": "model_gateway",
             "status": "healthy" if configured else "not_configured",
             "latency_ms": 0,
-            "detail": "configured" if configured else "one or more enabled model endpoints are incomplete",
+            "detail": "real providers configured" if configured else "one or more enabled real model endpoints are incomplete",
         }
     )
     unavailable = any(item["status"] == "unavailable" for item in checks)

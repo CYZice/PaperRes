@@ -94,132 +94,15 @@ class ModelGatewayRequestError(ModelGatewayError):
     pass
 
 
-class FakeModelGateway(ModelGateway):
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-
-    def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        span = _start_model_trace("embed_texts", "fake", self.settings.embedding_model)
-        try:
-            result = [self._embedding(text) for text in texts]
-        except Exception as exc:
-            _finish_model_trace(span, status="error", error_type=type(exc).__name__)
-            raise
-        _finish_model_trace(span)
-        return result
-
-    def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
-        span = _start_model_trace("rerank", "fake", self.settings.rerank_model)
-        query_terms = set(query.lower().split())
-        results = []
-        for index, document in enumerate(documents):
-            document_terms = set(document.lower().split())
-            overlap = len(query_terms & document_terms)
-            score = overlap / max(1, len(query_terms))
-            results.append(RerankResult(index=index, score=score))
-        result = sorted(results, key=lambda item: (-item.score, item.index))[: max(0, top_k)]
-        _finish_model_trace(span)
-        return result
-
-    def complete_text(self, system: str, user: str) -> str:
-        span = _start_model_trace("complete_text", "fake", self.settings.llm_model)
-        result = f"fake completion: {user}"
-        _finish_model_trace(span)
-        return result
-
-    def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        span = _start_model_trace("complete_json", "fake", self.settings.structured_model)
-        if "科学文献证据核验器" in system:
-            result = self._fake_verifier_json(user)
-            _finish_model_trace(span)
-            return result
-        result = {
-            "provider": "fake",
-            "system": system,
-            "user": user,
-        }
-        _finish_model_trace(span)
-        return result
-
-    def describe_image(self, image_path: str, context: str | None = None) -> str:
-        span = _start_model_trace("describe_image", "fake", self.settings.vision_model)
-        name = Path(image_path).name
-        if context:
-            result = f"fake image description for {name}: {context}"
-        else:
-            result = f"fake image description for {name}"
-        _finish_model_trace(span)
-        return result
-
-    def _fake_verifier_json(self, user: str) -> dict[str, Any]:
-        try:
-            payload = json.loads(user)
-        except json.JSONDecodeError:
-            return {
-                "verdict": "unverified",
-                "support_type": "unsupported",
-                "support_score": 0.0,
-                "reason": "Verifier input was invalid.",
-            }
-        claim = str(payload.get("claim") or "")
-        text = " ".join(
-            str(payload.get(key) or "")
-            for key in ("evidence_quote", "evidence_context")
-        )
-        claim_lower = claim.lower()
-        text_lower = text.lower()
-        if claim_lower and claim_lower in text_lower:
-            return {
-                "verdict": "verified",
-                "support_type": "direct",
-                "support_score": 0.95,
-                "reason": "Evidence directly contains the claim.",
-            }
-        claim_terms = set(claim_lower.split())
-        text_terms = set(text_lower.split())
-        overlap = len(claim_terms & text_terms) / max(1, len(claim_terms))
-        if (
-            any(term in claim_lower for term in ("reduce", "reduces", "reduced", "lower"))
-            and any(term in text_lower for term in ("higher", "increase", "requires higher"))
-        ):
-            return {
-                "verdict": "contradicted",
-                "support_type": "contradictory",
-                "support_score": 0.8,
-                "reason": "Evidence appears to contradict the claim.",
-            }
-        if overlap >= 0.35:
-            return {
-                "verdict": "partially_supported",
-                "support_type": "background",
-                "support_score": max(0.55, min(0.8, overlap)),
-                "reason": "Evidence is related but incomplete.",
-            }
-        return {
-            "verdict": "unverified",
-            "support_type": "unsupported",
-            "support_score": max(0.0, min(0.5, overlap)),
-            "reason": "Evidence does not establish the claim.",
-        }
-
-    def _embedding(self, text: str) -> list[float]:
-        digest = sha256(text.encode("utf-8")).digest()
-        dimension = self.settings.embedding_dimension
-        return [(digest[index % len(digest)] / 255.0) * 2.0 - 1.0 for index in range(dimension)]
-
-
 class DashScopeModelGateway(ModelGateway):
     def __init__(self, settings: Settings, http_client=requests) -> None:
         self.settings = settings
         self.http = http_client
-        self.fake = FakeModelGateway(settings)
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
         endpoint = self.settings.embedding_endpoint
-        if endpoint.provider.lower() == "fake":
-            return self.fake.embed_texts(texts)
         span = _start_model_trace("embed_texts", endpoint.provider, endpoint.model)
         self._require_config_with_trace(endpoint, span)
 
@@ -260,8 +143,8 @@ class DashScopeModelGateway(ModelGateway):
 
     def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
         endpoint = self.settings.rerank_endpoint
-        if not endpoint.enabled or endpoint.provider.lower() == "fake":
-            return self.fake.rerank(query, documents, top_k)
+        if not endpoint.enabled:
+            return []
         span = _start_model_trace("rerank", endpoint.provider, endpoint.model)
         self._require_config_with_trace(endpoint, span)
         if not documents:
@@ -309,8 +192,6 @@ class DashScopeModelGateway(ModelGateway):
 
     def complete_text(self, system: str, user: str) -> str:
         endpoint = self.settings.llm_endpoint
-        if endpoint.provider.lower() == "fake":
-            return self.fake.complete_text(system, user)
         span = _start_model_trace("complete_text", endpoint.provider, endpoint.model)
         self._require_config_with_trace(endpoint, span)
         try:
@@ -334,8 +215,6 @@ class DashScopeModelGateway(ModelGateway):
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         endpoint = self.settings.structured_endpoint
-        if endpoint.provider.lower() == "fake":
-            return self.fake.complete_json(system, user)
         span = _start_model_trace("complete_json", endpoint.provider, endpoint.model)
         self._require_config_with_trace(endpoint, span)
 
@@ -487,8 +366,6 @@ class DashScopeModelGateway(ModelGateway):
 
     def describe_image(self, image_path: str, context: str | None = None) -> str:
         endpoint = self.settings.vision_endpoint
-        if endpoint.provider.lower() == "fake":
-            return self.fake.describe_image(image_path, context)
         span = _start_model_trace("describe_image", endpoint.provider, endpoint.model)
         self._require_config_with_trace(endpoint, span)
         try:
@@ -535,18 +412,17 @@ class DashScopeModelGateway(ModelGateway):
 
 
 def get_model_gateway(settings: Settings, http_client=requests) -> ModelGateway:
+    settings.validate_runtime_config()
     endpoints = [
         endpoint
         for endpoint in settings.model_endpoints
         if endpoint.enabled or endpoint.role != "rerank"
     ]
     providers = {endpoint.provider.lower() for endpoint in endpoints}
-    unsupported = sorted(providers - {"fake", "dashscope"})
+    unsupported = sorted(providers - {"dashscope"})
     if unsupported:
         raise NotImplementedError(
             f"Model provider(s) {', '.join(unsupported)!r} are not implemented yet. "
-            "Use role-specific providers fake or dashscope."
+            "Use the supported role-specific dashscope provider."
         )
-    if providers == {"fake"}:
-        return FakeModelGateway(settings)
     return DashScopeModelGateway(settings, http_client=http_client)

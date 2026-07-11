@@ -1,0 +1,48 @@
+import json
+
+from app.core.config import Settings
+from app.services.mineru_service import MinerUService
+from app.services.mineru_structure_enhancer import MinerUNativeStructureEnhancer, NoopMinerUStructureEnhancer, StructureEnhancementInput
+
+
+def test_nested_mineru_content_map_keeps_page_and_normalized_bbox(tmp_path):
+    parsed = tmp_path / "parsed" / "paper_test"
+    parsed.mkdir(parents=True)
+    (parsed / "sample_content_list_v2.json").write_text(json.dumps([
+        [{"type": "paragraph", "content": {"paragraph_content": [{"type": "text", "content": "page one"}]}, "bbox": [0, 100, 1000, 200]}],
+        [{"type": "paragraph", "content": {"paragraph_content": [{"type": "text", "content": "page two"}]}, "bbox": [100, 200, 900, 300]}],
+    ]), encoding="utf-8")
+    service = MinerUService(None, Settings(storage_root=str(tmp_path)))
+    _, key, text = service._build_content("paper_test", parsed)
+    payload = json.loads((tmp_path / key).read_text(encoding="utf-8"))
+
+    assert text == "page one\n\npage two"
+    assert payload["version"] == 2
+    assert [item["page"] for item in payload["blocks"]] == [1, 2]
+    assert payload["blocks"][1]["normalized_bbox"] == [0.1, 0.2, 0.9, 0.3]
+
+
+def test_noop_structure_enhancer_preserves_canonical_anchors():
+    source = StructureEnhancementInput("paper", "text", {"blocks": [{"char_start": 0, "char_end": 4, "content": "text"}]}, {}, ())
+    assert NoopMinerUStructureEnhancer().enhance(source).sections == []
+
+
+def test_mineru_native_structure_enhancer_adds_only_anchored_metadata():
+    text = "Introduction\n\nFig. 1 shows the result [1].\n\nReferences\n\n[1] Example work. doi:10.1000/example"
+    blocks = [
+        {"source_block_id": "p0_b0", "char_start": 0, "char_end": 12, "content": "Introduction", "type": "title", "page": 1, "normalized_bbox": [0.1, 0.1, 0.4, 0.2]},
+        {"source_block_id": "p0_b1", "char_start": 14, "char_end": 42, "content": "Fig. 1 shows the result [1].", "type": "paragraph", "page": 1, "normalized_bbox": [0.1, 0.3, 0.8, 0.4]},
+        {"source_block_id": "p0_b2", "char_start": 44, "char_end": 54, "content": "References", "type": "title", "page": 2, "normalized_bbox": [0.1, 0.1, 0.4, 0.2]},
+        {"source_block_id": "p0_b3", "char_start": 56, "char_end": len(text), "content": "[1] Example work. doi:10.1000/example", "type": "paragraph", "page": 2, "normalized_bbox": [0.1, 0.3, 0.8, 0.4]},
+    ]
+    source = StructureEnhancementInput("paper", text, {"blocks": blocks}, {}, ())
+
+    result = MinerUNativeStructureEnhancer().enhance(source)
+
+    assert [section.section_type for section in result.sections] == ["introduction", "references"]
+    assert result.callouts[0].kind == "fig"
+    assert result.citation_contexts[0].marker == "[1]"
+    assert result.references[0].doi == "10.1000/example"
+    for item in [*result.sections, *result.callouts, *result.citation_contexts, *result.references]:
+        anchor = item.anchor
+        assert text[anchor.char_start:anchor.char_end]

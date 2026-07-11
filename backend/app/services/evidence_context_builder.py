@@ -29,11 +29,10 @@ EQUATION_PATTERNS = [
 CONTEXT_BLOCK_TYPES = {
     "title",
     "section_heading",
-    "text",
+    "paragraph",
     "list",
-    "code",
-    "reference_list",
-    "footnote",
+    "table",
+    "equation_interline",
 }
 
 
@@ -71,7 +70,7 @@ class EvidenceContextBuilder:
             if item.repr_type == "weak" and item.status == "success"
         }
 
-        caption = weak_text.get(evidence.evidence_id) or evidence.content
+        caption = weak_text.get(evidence.evidence_id) or evidence.raw_content
         label = self.extract_label(evidence.modality, caption)
         before_blocks, after_blocks = self.neighbor_blocks(
             evidence, all_evidence, active_text, before_k=before_k, after_k=after_k
@@ -94,7 +93,7 @@ class EvidenceContextBuilder:
             "evidence_id": evidence.evidence_id,
             "paper_id": evidence.paper_id,
             "paper_title": paper.title if paper is not None else None,
-            "section": evidence.section,
+            "section": evidence.section_title,
             "label": label,
             "caption": caption,
             "before_blocks": before_blocks,
@@ -158,7 +157,7 @@ class EvidenceContextBuilder:
             and not item.exclude_from_retrieval
             and item.block_type in CONTEXT_BLOCK_TYPES
             and item.block_order is not None
-            and (not evidence.section or not item.section or item.section == evidence.section)
+            and (not evidence.section_title or not item.section_title or item.section_title == evidence.section_title)
         ]
         before = sorted(
             [item for item in candidates if item.block_order < evidence.block_order],
@@ -193,7 +192,7 @@ class EvidenceContextBuilder:
                 continue
             if item.block_type not in CONTEXT_BLOCK_TYPES:
                 continue
-            text = active_text.get(item.evidence_id) or item.content or ""
+            text = active_text.get(item.evidence_id) or item.raw_content or ""
             sentences = re.split(r"(?<=[。！？.!?])\s+", text)
             for sentence in [*sentences, text]:
                 lowered = sentence.lower()
@@ -252,7 +251,7 @@ class EvidenceContextBuilder:
         limit = 1000 if evidence.modality == "formula" else 1500
         parts = [
             f"Paper title: {paper.title}" if paper is not None and paper.title else "",
-            f"Section: {evidence.section}" if evidence.section else "",
+            f"Section: {evidence.section_title}" if evidence.section_title else "",
             f"Caption/content: {caption}" if caption else "",
         ]
         parts.extend(f"Reference sentence: {item['sentence']}" for item in reference_sentences)
@@ -283,7 +282,7 @@ class EvidenceContextBuilder:
         active_text: dict[str, str],
         origin_order: int,
     ) -> dict[str, Any]:
-        text = (active_text.get(item.evidence_id) or item.content or "").strip()
+        text = (active_text.get(item.evidence_id) or item.raw_content or "").strip()
         return {
             "evidence_id": item.evidence_id,
             "text": re.sub(r"\s+", " ", text)[:800],
@@ -297,7 +296,7 @@ class EvidenceContextBuilder:
         relation: str,
         distance: float,
     ) -> dict[str, Any]:
-        text = (active_text.get(item.evidence_id) or item.content or "").strip()
+        text = (active_text.get(item.evidence_id) or item.raw_content or "").strip()
         return {
             "evidence_id": item.evidence_id,
             "text": re.sub(r"\s+", " ", text)[:800],

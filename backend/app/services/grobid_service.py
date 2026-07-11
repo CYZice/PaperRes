@@ -71,6 +71,9 @@ class GrobidService:
 
     @traced_operation("parse.grobid.enrich")
     def enrich(self, paper: Paper) -> PaperStructureEnrichResponse:
+        raise GrobidConfigError(
+            "GROBID enrichment is disabled until its legacy ORM writes are migrated to the v1 contract."
+        )
         if not self.settings.enable_grobid:
             raise GrobidConfigError("ENABLE_GROBID is false.")
         if not paper.pdf_path:

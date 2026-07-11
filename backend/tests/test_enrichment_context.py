@@ -1,0 +1,57 @@
+from types import SimpleNamespace
+
+from app.core.config import Settings
+from app.services.enrichment_service import EnrichmentService
+
+
+class Gateway:
+    def __init__(self) -> None:
+        self.json_calls = 0
+        self.vision_calls = 0
+
+    def complete_json(self, system: str, user: str) -> dict:
+        self.json_calls += 1
+        return {"embedding_text": "Structured MinerU summary"}
+
+    def describe_image(self, *_args, **_kwargs):
+        self.vision_calls += 1
+        raise AssertionError("Vision must not be called by text-only enrichment")
+
+
+def evidence(modality: str, order: int, text: str, page: int = 1):
+    return SimpleNamespace(
+        evidence_id=f"ev_{modality}_{order}", modality=modality, block_order=order,
+        raw_content=text, page=page, section_title="Results", asset_ids=[],
+        evidence_metadata={"caption": "Fig. 1 caption", "figure_label": "Fig. 1"},
+    )
+
+
+def test_figure_representation_uses_same_page_text_without_vision():
+    gateway = Gateway()
+    service = EnrichmentService(None, Settings(app_env="test"), model_gateway=gateway)
+    figure = evidence("figure", 10, "panel a")
+    context_pool = [evidence("text", 9, "nearest body evidence"), evidence("text", 3, "far body evidence", page=2)]
+
+    text, metadata, repr_type = service._representation_input(figure, context_pool)
+
+    assert repr_type == "figure_caption_context"
+    assert "nearest body evidence" in text
+    assert "far body evidence" not in text
+    assert metadata["vision_called"] is False
+    assert gateway.json_calls == 0
+    assert gateway.vision_calls == 0
+
+
+def test_table_uses_structured_text_model_and_nearby_body_only():
+    gateway = Gateway()
+    service = EnrichmentService(None, Settings(app_env="test"), model_gateway=gateway)
+    table = evidence("table", 10, "MinerU table values")
+    context_pool = [evidence("text", 9, "nearby method details")]
+
+    text, metadata, repr_type = service._representation_input(table, context_pool)
+
+    assert text == "Structured MinerU summary"
+    assert repr_type == "table_structured"
+    assert metadata["input"]["context"] == "nearby method details"
+    assert gateway.json_calls == 1
+    assert gateway.vision_calls == 0

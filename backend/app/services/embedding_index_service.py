@@ -57,13 +57,15 @@ class EmbeddingIndexService:
         current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == self.settings.embedding_model)).all()} if reps else {}
         targets = [rep for rep in reps if force or not self._fresh(current.get(rep.representation_id), rep)]
         if not targets: return EmbeddingBuildResult(paper_id, 0, len(reps))
-        vectors = self.model_gateway.embed_texts([rep.text for rep in targets])
-        if len(vectors) != len(targets) or any(len(vector) != VECTOR_DIMENSION for vector in vectors):
-            raise EmbeddingIndexError("Embedding backend returned invalid vectors.")
-        for rep, vector in zip(targets, vectors, strict=True):
-            old = current.get(rep.representation_id)
-            if old: self.db.delete(old)
-            self.db.add(EvidenceEmbedding(representation_id=rep.representation_id, embedding_model=self.settings.embedding_model, text_hash=rep.text_hash, embedding_dim=VECTOR_DIMENSION, status="success", embedding=vector, error_message=None))
+        for offset in range(0, len(targets), self.settings.embedding_batch_size):
+            batch = targets[offset : offset + self.settings.embedding_batch_size]
+            vectors = self.model_gateway.embed_texts([rep.text for rep in batch])
+            if len(vectors) != len(batch) or any(len(vector) != VECTOR_DIMENSION for vector in vectors):
+                raise EmbeddingIndexError("Embedding backend returned invalid vectors.")
+            for rep, vector in zip(batch, vectors, strict=True):
+                old = current.get(rep.representation_id)
+                if old: self.db.delete(old)
+                self.db.add(EvidenceEmbedding(representation_id=rep.representation_id, embedding_model=self.settings.embedding_model, text_hash=rep.text_hash, embedding_dim=VECTOR_DIMENSION, status="success", embedding=vector, error_message=None))
         self.db.commit()
         return EmbeddingBuildResult(paper_id, len(targets), len(reps) - len(targets))
 

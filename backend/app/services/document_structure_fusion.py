@@ -2,7 +2,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from app.services.grobid_service import GrobidService
 
@@ -25,10 +25,17 @@ class DocumentIR:
     metadata: dict[str, Any]
 
 
+class DocumentIRFusionHook(Protocol):
+    """Future structure enhancers may add metadata but must not move MinerU anchors."""
+
+    def apply(self, document: DocumentIR) -> DocumentIR: ...
+
+
 class DocumentStructureFusionService:
-    def __init__(self, parsed_dir: Path, grobid_service: GrobidService | None = None) -> None:
+    def __init__(self, parsed_dir: Path, grobid_service: GrobidService | None = None, hook: DocumentIRFusionHook | None = None) -> None:
         self.parsed_dir = parsed_dir
         self.grobid_service = grobid_service
+        self.hook = hook
 
     def build(self, require_grobid: bool = False) -> DocumentIR:
         grobid = self._grobid_structure()
@@ -56,7 +63,7 @@ class DocumentStructureFusionService:
             self._apply_grobid_sections(blocks, grobid)
             self._apply_grobid_callouts(blocks, grobid)
         self._propagate_figures(blocks)
-        return DocumentIR(
+        document = DocumentIR(
             blocks=blocks,
             metadata={
                 "document_ir_version": IR_VERSION,
@@ -75,6 +82,7 @@ class DocumentStructureFusionService:
                 },
             },
         )
+        return self.hook.apply(document) if self.hook else document
 
     def _grobid_structure(self) -> dict[str, Any] | None:
         tei_path = self.parsed_dir / "grobid.tei.xml"
@@ -91,12 +99,14 @@ class DocumentStructureFusionService:
         blocks = []
         if filename.endswith("content_list_v2.json"):
             pages = data if isinstance(data, list) else []
+            global_index = 0
             for page_index, page in enumerate(pages, start=1):
                 if not isinstance(page, list):
                     continue
-                for index, block in enumerate(page):
+                for block in page:
                     if isinstance(block, dict):
-                        blocks.append(self._content_list_block(block, page_index, index, source))
+                        blocks.append(self._content_list_block(block, page_index, global_index, source))
+                        global_index += 1
             return blocks
 
         rows = data if isinstance(data, list) else []
@@ -129,6 +139,7 @@ class DocumentStructureFusionService:
                 "fusion_sources": [source],
                 "mineru_content_type": raw_type,
                 "mineru_block_index": index,
+                "source_block_id": f"p0_b{index}",
                 "bbox_source": source,
             },
         )

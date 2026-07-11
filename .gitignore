@@ -11,6 +11,8 @@ dist/
 frontend/node_modules/
 frontend/dist/
 *.local*.log
+backend/.runtime/
+storage/backups/
 
 docs/pdf_structure_smoke_report_*.md
 storage/smoke_pdf_structure_report*.json
@@ -18,6 +20,9 @@ storage/smoke_pdf_structure_report*.json
 storage/pdfs/*
 storage/parsed/*
 storage/assets/*
+storage/.reupload-staging/
+storage/smoke_v1_real_pipeline_report.json
+frontend/.*.png
 !storage/pdfs/.gitkeep
 !storage/parsed/.gitkeep
 !storage/assets/.gitkeep

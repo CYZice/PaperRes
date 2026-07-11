@@ -1,4 +1,10 @@
+import os
+
 import pytest
+
+
+# This is set while pytest imports the app; runtime configurations never permit fake providers.
+os.environ.setdefault("APP_ENV", "test")
 
 
 @pytest.fixture(autouse=True)

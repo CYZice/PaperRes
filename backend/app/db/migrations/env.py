@@ -10,7 +10,7 @@ from app.models import (  # noqa: F401
     evidence_embedding,
     evidence_representation,
     evidence_unit,
-    ingestion_task,
+    paper_task,
     paper,
     paper_content,
     paper_reference,

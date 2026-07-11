@@ -15,7 +15,7 @@ class ModelEndpointConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="forbid")
 
     app_name: str = "Literature KB"
     app_version: str = "0.1.0"
@@ -37,37 +37,39 @@ class Settings(BaseSettings):
     grobid_base_url: str = "http://localhost:8070"
     grobid_timeout_seconds: int = 120
 
-    embedding_provider: str = "fake"
+    app_env: str = "development"
+    embedding_provider: str = "dashscope"
     embedding_base_url: str | None = None
     embedding_api_key: str | None = None
-    embedding_model: str = "fake-embedding-1024"
+    embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1024
 
-    structured_provider: str = "fake"
+    structured_provider: str = "dashscope"
     structured_base_url: str | None = None
     structured_api_key: str | None = None
-    structured_model: str = "fake-structured"
+    structured_model: str = "qwen3.7-plus"
     structured_timeout_seconds: int = 180
     structured_stream: bool = True
 
-    llm_provider: str = "fake"
+    llm_provider: str = "dashscope"
     llm_base_url: str | None = None
     llm_api_key: str | None = None
-    llm_model: str = "fake-llm"
+    llm_model: str = "qwen3.7-plus"
     llm_timeout_seconds: int = 180
     llm_stream: bool = True
 
-    vision_provider: str = "fake"
+    vision_provider: str = "dashscope"
     vision_base_url: str | None = None
     vision_api_key: str | None = None
-    vision_model: str = "fake-vision"
+    vision_model: str = "gemini-3.5-flash"
 
-    rerank_provider: str = "fake"
+    rerank_provider: str = "dashscope"
     rerank_base_url: str | None = None
     rerank_api_key: str | None = None
     rerank_model: str = "qwen3-rerank"
     rerank_enabled: bool = False
     rerank_timeout_seconds: int = 60
+    embedding_batch_size: int = 32
 
     @property
     def embedding_endpoint(self) -> ModelEndpointConfig:
@@ -134,6 +136,20 @@ class Settings(BaseSettings):
             self.vision_endpoint,
             self.rerank_endpoint,
         ]
+
+    def validate_runtime_config(self) -> None:
+        """Reject test doubles and incomplete provider settings outside tests."""
+        if self.embedding_dimension != 1024:
+            raise ValueError("EMBEDDING_DIMENSION must be 1024 for the current pgvector schema.")
+        if self.app_env.lower() == "test":
+            return
+        for endpoint in self.model_endpoints:
+            if not endpoint.enabled:
+                continue
+            if endpoint.provider.lower() == "fake":
+                raise ValueError(f"{endpoint.role} provider cannot be fake outside tests.")
+            if not endpoint.base_url or not endpoint.api_key:
+                raise ValueError(f"{endpoint.role} provider requires base_url and api_key.")
 
 
 @lru_cache

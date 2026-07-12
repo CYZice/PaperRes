@@ -105,52 +105,26 @@ class ProviderControlService:
         fallback = getattr(self.settings, f"{role}_endpoint")
         db = SessionLocal()
         try:
-            channel_row = db.execute(
-                select(ProviderRoleBinding, ProviderChannel)
-                .join(ProviderChannel, ProviderChannel.channel_id == ProviderRoleBinding.channel_id)
-                .where(ProviderRoleBinding.role == role)
-            ).first()
-            config = None
-            if channel_row:
-                binding, channel = channel_row
-                endpoint = ModelEndpointConfig(
-                    role=role,
-                    provider=channel.provider,
-                    base_url=channel.base_url,
-                    model=binding.model,
-                    enabled=channel.enabled and binding.enabled,
-                    timeout_seconds=binding.timeout_seconds,
-                    max_concurrency=binding.max_concurrency,
-                    rpm_limit=binding.rpm_limit,
-                    tpm_limit=binding.tpm_limit,
-                    breaker_threshold=binding.breaker_threshold,
-                    breaker_cooldown_seconds=binding.breaker_cooldown_seconds,
-                )
-                credential_filter = ProviderCredential.channel_id == channel.channel_id
-            else:
-                config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
-                if config is None:
-                    return self._env_endpoint(fallback)
-                endpoint = ModelEndpointConfig(
-                    role=role,
-                    provider=config.provider,
-                    base_url=config.base_url,
-                    model=config.model,
-                    enabled=config.enabled,
-                    timeout_seconds=config.timeout_seconds,
-                    max_concurrency=config.max_concurrency,
-                    rpm_limit=config.rpm_limit,
-                    tpm_limit=config.tpm_limit,
-                    breaker_threshold=config.breaker_threshold,
-                    breaker_cooldown_seconds=config.breaker_cooldown_seconds,
-                )
-                credential_filter = (
-                    ProviderCredential.provider_config_id == config.provider_config_id
-                )
+            config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
+            if config is None:
+                return self._env_endpoint(fallback)
+            endpoint = ModelEndpointConfig(
+                role=role,
+                provider=config.provider,
+                base_url=config.base_url,
+                model=config.model,
+                enabled=config.enabled,
+                timeout_seconds=config.timeout_seconds,
+                max_concurrency=config.max_concurrency,
+                rpm_limit=config.rpm_limit,
+                tpm_limit=config.tpm_limit,
+                breaker_threshold=config.breaker_threshold,
+                breaker_cooldown_seconds=config.breaker_cooldown_seconds,
+            )
             credentials = db.scalars(
                 select(ProviderCredential)
                 .where(
-                    credential_filter,
+                    ProviderCredential.provider_config_id == config.provider_config_id,
                     ProviderCredential.status == "active",
                 )
                 .order_by(
@@ -176,14 +150,6 @@ class ProviderControlService:
                 endpoint.api_key = self.cipher.decrypt(credential.encrypted_api_key)
                 endpoint.credential_id = credential.credential_id
                 return endpoint
-            env = self._env_endpoint(fallback)
-            if (
-                env.api_key
-                and env.credential_id not in (exclude or set())
-                and not self._env_cooling(role)
-            ):
-                endpoint.api_key, endpoint.credential_id = env.api_key, env.credential_id
-                return endpoint
             raise ProviderError(
                 f"No healthy credential is available for {role}.",
                 role=role,
@@ -191,9 +157,16 @@ class ProviderControlService:
                 error_code="PROVIDER_CAPACITY_WAIT",
                 retry_after=60,
             )
-        except SQLAlchemyError:
+        except SQLAlchemyError as exc:
             db.rollback()
-            return self._env_endpoint(fallback)
+            raise ProviderError(
+                f"Provider configuration is unavailable for {role}.",
+                role=role,
+                provider=fallback.provider,
+                error_code="PROVIDER_CONFIGURATION_UNAVAILABLE",
+                retryable=True,
+                retry_after=60,
+            ) from exc
         finally:
             db.close()
 
@@ -253,7 +226,6 @@ class ProviderControlService:
         if not rpm_ok or not tpm_ok:
             self.redis.zrem(key, token)
             self.redis.zrem(credential_key, token)
-            self.redis.zrem(credential_key, token)
             raise ProviderError(
                 f"Provider minute budget is exhausted for {endpoint.role}.",
                 role=endpoint.role,
@@ -266,6 +238,7 @@ class ProviderControlService:
             yield
         finally:
             self.redis.zrem(key, token)
+            self.redis.zrem(credential_key, token)
 
     def report_success(self, endpoint: ModelEndpointConfig) -> None:
         self.redis.delete(f"provider:failures:{endpoint.role}")

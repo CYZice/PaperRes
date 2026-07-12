@@ -1,4 +1,6 @@
 import hmac
+import hashlib
+import logging
 import uuid
 
 from fastapi import FastAPI
@@ -11,6 +13,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.api.routes import admin, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
+
+logger = logging.getLogger(__name__)
 
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
@@ -58,6 +62,11 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
 def create_app() -> FastAPI:
     settings = get_settings()
     settings.validate_runtime_config()
+    if settings.admin_api_token:
+        logger.info(
+            "Admin token loaded from local settings (fingerprint=%s).",
+            hashlib.sha256(settings.admin_api_token.encode()).hexdigest()[:10],
+        )
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -214,14 +223,6 @@ def create_app() -> FastAPI:
             "Format bibliography",
             "Format explicit paper or reference IDs in a supported style.",
         ),
-        ("post", "/api/v1/papers/{paper_id}/operations/{operation}"): (
-            "Workflow",
-            "Start paper operation",
-            (
-                "Queue parse, build_evidence, enrich_multimodal, or embed. "
-                "API availability does not guarantee an external provider is configured."
-            ),
-        ),
         ("get", "/api/v1/tasks/{task_id}"): (
             "Workflow",
             "Get task",
@@ -267,7 +268,6 @@ def create_app() -> FastAPI:
         ("get", "/api/v1/papers/{paper_id}/relations"): [400, 404],
         ("get", "/api/v1/papers/{paper_id}/citation-contexts"): [400, 404],
         ("post", "/api/v1/bibliography/format"): [400, 404],
-        ("post", "/api/v1/papers/{paper_id}/operations/{operation}"): [400, 404, 409],
         ("get", "/api/v1/tasks/{task_id}"): [404],
         ("post", "/api/v1/tasks/{task_id}/refresh"): [404],
         ("post", "/api/v1/evidence/packs"): [400, 503],

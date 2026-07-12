@@ -88,7 +88,7 @@ class ProviderCredential(Base):
     alias: Mapped[str] = mapped_column(String(100), nullable=False)
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
     key_suffix: Mapped[str] = mapped_column(String(8), nullable=False)
-    key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    key_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="active", index=True)
     weight: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

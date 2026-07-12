@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     embedding_timeout_seconds: int = 60
     paper_search_semantic_timeout_seconds: int = 1
     model_retry_max_attempts: int = 3
+    workflow_job_timeout_seconds: int = 900
 
     structured_provider: str = "dashscope"
     structured_base_url: str | None = None
@@ -81,6 +82,27 @@ class Settings(BaseSettings):
     batch_active_window: int = 10
     task_orphan_grace_seconds: int = 300
     provider_event_retention_days: int = 30
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        """Keep only the local administrator credential deterministic.
+
+        A developer shell can retain an ``ADMIN_API_TOKEN`` from an older
+        launch.  Values explicitly recorded in ``backend/.env`` take
+        precedence for that one setting, while every other setting retains the
+        standard process-environment-over-dotenv precedence.
+        """
+        def dotenv_admin_token():
+            values = dotenv_settings()
+            return (
+                {"admin_api_token": values["admin_api_token"]}
+                if "admin_api_token" in values
+                else {}
+            )
+
+        return init_settings, dotenv_admin_token, env_settings, dotenv_settings, file_secret_settings
 
     @property
     def embedding_endpoint(self) -> ModelEndpointConfig:

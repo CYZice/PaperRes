@@ -10,15 +10,13 @@ from pydantic import BaseModel, Field
 from rq import Queue, Worker
 from rq.job import Job
 from rq.registry import FailedJobRegistry, ScheduledJobRegistry, StartedJobRegistry
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.ids import new_id
 from app.db.session import get_db
-from app.models.evidence_representation import EvidenceRepresentation
-from app.models.evidence_unit import EvidenceUnit
 from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.operational_control import (
     ConfigAuditLog,
@@ -29,12 +27,20 @@ from app.models.operational_control import (
     ProviderCredential,
     ProviderRoleBinding,
 )
+from app.models.paper import Paper
 from app.models.paper_task import PaperTask
 from app.services.provider_control_service import ProviderControlService
-from app.services.task_queue import QUEUE_NAMES, enqueue_task, watchdog
+from app.services.task_queue import (
+    PROCESS_OPERATION,
+    QUEUE_NAMES,
+    enqueue_submitted_process,
+    submit_process_task,
+    watchdog,
+)
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
 ROLES = {"embedding", "structured", "llm", "vision", "rerank"}
+RETRYABLE_TERMINAL_STATUSES = {"failed", "interrupted", "cancelled"}
 
 
 class ProviderPatch(BaseModel):
@@ -60,6 +66,12 @@ class CredentialPatch(BaseModel):
     alias: str | None = Field(default=None, min_length=1, max_length=100)
     api_key: str | None = Field(default=None, min_length=8)
     weight: float | None = Field(default=None, gt=0, le=100)
+
+
+class ProviderSetup(ProviderPatch):
+    """Save a role configuration and its initial/additional keys as one transaction."""
+
+    keys: list[CredentialCreate] = Field(default_factory=list, max_length=100)
 
 
 class ChannelRole(BaseModel):
@@ -96,16 +108,33 @@ class ChannelTest(BaseModel):
     credential_id: str
 
 
-class RepresentationRepair(BaseModel):
-    paper_ids: list[str] = Field(default_factory=list, max_length=500)
+class BulkTaskRetry(BaseModel):
     dry_run: bool = True
+    include_non_retryable: bool = False
+    confirm: bool = False
 
 
 def _connection():
     return redis.Redis.from_url(get_settings().redis_url)
 
 
-def _credential(row: ProviderCredential) -> dict:
+def _credential(row: ProviderCredential, calls: dict | None = None) -> dict:
+    now = datetime.now(UTC)
+    latest_activity = max(
+        (value for value in (row.last_success_at, row.last_failure_at) if value is not None),
+        default=None,
+    )
+    health = (
+        "disabled"
+        if row.status == "disabled"
+        else "cooldown"
+        if row.cooldown_until and row.cooldown_until > now
+        else "unhealthy"
+        if row.last_failure_at and row.last_failure_at > (row.last_success_at or datetime.min.replace(tzinfo=UTC))
+        else "healthy"
+        if row.last_success_at
+        else "unverified"
+    )
     return {
         "credential_id": row.credential_id,
         "alias": row.alias,
@@ -117,8 +146,50 @@ def _credential(row: ProviderCredential) -> dict:
         "last_error_code": row.last_error_code,
         "last_success_at": row.last_success_at,
         "last_failure_at": row.last_failure_at,
+        "health": health,
+        "last_activity_at": latest_activity,
+        "calls": calls or {"total": 0, "success": 0, "failure": 0},
         "created_at": row.created_at,
     }
+
+
+def _new_provider_credential(
+    config: ProviderConfig, body: CredentialCreate
+) -> ProviderCredential:
+    control = ProviderControlService(get_settings())
+    try:
+        encrypted = control.cipher.encrypt(body.api_key)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "ADMIN_MASTER_KEY_NOT_CONFIGURED", "message": str(exc)},
+        ) from exc
+    return ProviderCredential(
+        credential_id=new_id("credential"),
+        provider_config_id=config.provider_config_id,
+        alias=body.alias,
+        encrypted_api_key=encrypted,
+        key_suffix=body.api_key[-4:],
+        key_fingerprint=control.fingerprint(body.api_key),
+        weight=body.weight,
+    )
+
+
+def _latest_process_by_paper(rows: list[PaperTask]) -> dict[str, PaperTask]:
+    latest: dict[str, PaperTask] = {}
+    for task in rows:
+        if task.paper_id:
+            latest.setdefault(task.paper_id, task)
+    return latest
+
+
+def _latest_process_task(db: Session, paper_id: str) -> PaperTask | None:
+    return db.scalar(
+        select(PaperTask)
+        .where(PaperTask.paper_id == paper_id, PaperTask.operation == PROCESS_OPERATION)
+        .order_by(PaperTask.created_at.desc())
+        .limit(1)
+    )
 
 
 def _channel(db: Session, row: ProviderChannel) -> dict:
@@ -226,6 +297,61 @@ def _audit(
     )
 
 
+def _external_retryable(task: PaperTask) -> bool:
+    if task.status == "interrupted":
+        return True
+    error_code = ((task.details or {}).get("queue") or {}).get("error_code")
+    return error_code in {
+        "PROVIDER_RATE_LIMITED",
+        "PROVIDER_TIMEOUT",
+        "PROVIDER_UNAVAILABLE",
+        "QUEUE_UNAVAILABLE",
+    }
+
+
+def _provider_probe(config: ProviderConfig, key: str) -> tuple[object, str]:
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if config.role == "embedding":
+        return requests.post(
+            f"{config.base_url.rstrip('/')}/embeddings",
+            headers=headers,
+            json={"model": config.model, "input": ["healthcheck"]},
+            timeout=(3, min(10, config.timeout_seconds)),
+        ), "embedding"
+    if config.role == "rerank":
+        return requests.post(
+            f"{config.base_url.rstrip('/')}/reranks",
+            headers=headers,
+            json={"model": config.model, "query": "healthcheck", "documents": ["ok"], "top_n": 1},
+            timeout=(3, min(10, config.timeout_seconds)),
+        ), "rerank"
+    return requests.post(
+        f"{config.base_url.rstrip('/')}/chat/completions",
+        headers=headers,
+        json={"model": config.model, "messages": [{"role": "user", "content": "Reply OK"}], "max_tokens": 2},
+        timeout=(3, min(10, config.timeout_seconds)),
+    ), "chat"
+
+
+def _record_manual_probe(
+    row: ProviderCredential, status_code: int | None, error_code: str | None
+) -> None:
+    now = datetime.now(UTC)
+    if status_code is not None and status_code < 400:
+        row.consecutive_failures = 0
+        row.last_success_at = now
+        row.last_error_code = None
+        row.cooldown_until = None
+        return
+    row.consecutive_failures += 1
+    row.last_failure_at = now
+    row.last_error_code = error_code or "PROVIDER_UNAVAILABLE"
+    if status_code in {401, 403}:
+        row.status = "disabled"
+    elif status_code == 429:
+        row.cooldown_until = now + timedelta(seconds=60)
+
+
 @router.get("/overview")
 def overview(db: Session = Depends(get_db)):
     since = datetime.now(UTC) - timedelta(hours=24)
@@ -283,6 +409,56 @@ def overview(db: Session = Depends(get_db)):
             }
             for batch in recent_batches
         ],
+    }
+
+
+@router.get("/processing")
+def processing_tasks(
+    status: str | None = None, page: int = 1, page_size: int = 100, db: Session = Depends(get_db)
+):
+    if page < 1 or not 1 <= page_size <= 200:
+        raise HTTPException(status_code=400, detail="Invalid pagination.")
+    rows = db.execute(
+        select(PaperTask, Paper.title)
+        .join(Paper, Paper.paper_id == PaperTask.paper_id)
+        .where(PaperTask.operation == PROCESS_OPERATION)
+        .order_by(PaperTask.paper_id, PaperTask.created_at.desc())
+    ).all()
+    latest = {}
+    for task, title in rows:
+        latest.setdefault(task.paper_id, (task, title))
+    items = list(latest.values())
+    if status:
+        items = [item for item in items if item[0].status == status]
+    counts = {}
+    for task, _title in latest.values():
+        counts[task.status] = counts.get(task.status, 0) + 1
+    total = len(items)
+    items = items[(page - 1) * page_size : page * page_size]
+    return {
+        "counts": counts,
+        "items": [
+            {
+                "task_id": task.task_id,
+                "paper_id": task.paper_id,
+                "title": title,
+                "status": task.status,
+                "stage": (task.details or {}).get("failed_stage")
+                if task.status in RETRYABLE_TERMINAL_STATUSES
+                else (task.details or {}).get("stage"),
+                "progress": task.progress,
+                "error_code": ((task.details or {}).get("queue") or {}).get("error_code"),
+                "error_message": task.error_message,
+                "attempt": ((task.details or {}).get("queue") or {}).get("attempt", 0),
+                "max_attempts": ((task.details or {}).get("queue") or {}).get("max_attempts", 0),
+                "next_retry_at": ((task.details or {}).get("queue") or {}).get("next_retry_at"),
+                "manual_retryable": task.status in RETRYABLE_TERMINAL_STATUSES,
+                "external_retryable": _external_retryable(task),
+                "updated_at": task.updated_at,
+            }
+            for task, title in items
+        ],
+        "pagination": {"page": page, "page_size": page_size, "total": total},
     }
 
 
@@ -395,31 +571,128 @@ def retry_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     task = db.get(PaperTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
-    task.status, task.error_message, task.finished_at, task.cancel_requested_at = (
-        "queued",
-        None,
-        None,
-        None,
+    if task.operation != PROCESS_OPERATION:
+        raise HTTPException(status_code=409, detail="Only complete processing tasks can be retried.")
+    latest = _latest_process_task(db, task.paper_id) if task.paper_id else None
+    if latest is None or latest.task_id != task.task_id:
+        raise HTTPException(status_code=409, detail="Historical or superseded tasks cannot be retried.")
+    if task.status not in RETRYABLE_TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail="Task is not in a retryable terminal state.")
+    retry, created = submit_process_task(
+        db, task.paper_id, provider="admin", details={"retry_of": task.task_id}
     )
-    task.details = {
-        **dict(task.details or {}),
-        "stage": "queued",
-        "queue": {**dict((task.details or {}).get("queue") or {}), "next_retry_at": None},
-    }
-    item_id = (task.details or {}).get("batch_item_id")
-    if item_id:
-        item = db.get(ImportBatchItem, item_id)
-        if item:
-            item.status, item.error_message = "queued", None
-            batch = db.get(ImportBatch, item.batch_id)
-            if batch:
-                batch.status = "processing"
-    _audit(db, request, "task.retry", "task", task_id)
+    if created:
+        retry = enqueue_submitted_process(db, retry)
+    _audit(db, request, "task.retry_process", "task", retry.task_id, {"retry_of": task.task_id})
     db.commit()
     return {
-        "task_id": task_id,
-        "job_id": enqueue_task(task_id, f"{task_id}-manual-{new_id('job')}"),
+        "task_id": retry.task_id,
+        "retry_of": task.task_id,
+        "already_active": not created,
     }
+
+
+@router.post("/papers/{paper_id}/retry-process")
+def retry_paper_process(paper_id: str, request: Request, db: Session = Depends(get_db)):
+    if not db.get(Paper, paper_id):
+        raise HTTPException(status_code=404, detail="Paper not found.")
+    latest = _latest_process_task(db, paper_id)
+    if not latest:
+        raise HTTPException(status_code=409, detail="Paper has no complete processing task to retry.")
+    if latest.status not in RETRYABLE_TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail="Paper processing is not in a retryable terminal state.")
+    retry, created = submit_process_task(
+        db, paper_id, provider="admin", details={"retry_of": latest.task_id}
+    )
+    if created:
+        retry = enqueue_submitted_process(db, retry)
+    _audit(db, request, "paper.retry_process", "paper", paper_id, {"retry_of": latest.task_id})
+    db.commit()
+    return {"paper_id": paper_id, "task_id": retry.task_id, "already_active": not created}
+
+
+@router.post("/tasks/retry-failed")
+@router.post("/tasks/retry-interrupted")
+def retry_interrupted_tasks(
+    body: BulkTaskRetry, request: Request, db: Session = Depends(get_db)
+):
+    if body.include_non_retryable and not body.dry_run and not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Retrying all failures requires an explicit administrator confirmation.",
+        )
+    recovered = []
+    if not body.dry_run:
+        recovered = watchdog().get("recovered", [])
+    rows = db.scalars(
+        select(PaperTask)
+        .where(PaperTask.operation == PROCESS_OPERATION)
+        .order_by(PaperTask.created_at.desc())
+    ).all()
+    latest_by_paper = _latest_process_by_paper(rows)
+    candidates = [
+        task for task in latest_by_paper.values() if task.status in RETRYABLE_TERMINAL_STATUSES
+    ]
+    selected = [
+        task
+        for task in candidates
+        if body.include_non_retryable or _external_retryable(task)
+    ]
+    titles = (
+        dict(
+            db.execute(
+                select(Paper.paper_id, Paper.title).where(Paper.paper_id.in_(list(latest_by_paper)))
+            ).all()
+        )
+        if latest_by_paper
+        else {}
+    )
+    selected_ids = {task.task_id for task in selected}
+    preview_items = []
+    for task in candidates:
+        queue = (task.details or {}).get("queue") or {}
+        automatic = _external_retryable(task)
+        preview_items.append(
+            {
+                "task_id": task.task_id,
+                "paper_id": task.paper_id,
+                "title": titles.get(task.paper_id or ""),
+                "status": task.status,
+                "stage": (task.details or {}).get("failed_stage")
+                or (task.details or {}).get("stage"),
+                "error_code": queue.get("error_code"),
+                "selected": task.task_id in selected_ids,
+                "external_retryable": automatic,
+                "reason": "外部暂态错误" if automatic else "需在修复原因后确认重试",
+            }
+        )
+    result = {
+        "dry_run": body.dry_run,
+        "include_non_retryable": body.include_non_retryable,
+        "recovered_task_ids": recovered,
+        "candidate_count": len(candidates),
+        "retry_count": len(selected),
+        "skipped_active_count": 0,
+        "skipped_non_retryable_count": len(candidates) - len(selected),
+        "historical_task_count": max(0, len(rows) - len(latest_by_paper)),
+        "by_operation": {PROCESS_OPERATION: len(selected)},
+        "task_ids": [task.task_id for task in selected],
+        "items": preview_items,
+    }
+    if body.dry_run or not selected:
+        return result
+    task_ids = []
+    for task in selected:
+        retry, created = submit_process_task(
+            db, task.paper_id, provider="admin", details={"retry_of": task.task_id}
+        )
+        if created:
+            retry = enqueue_submitted_process(db, retry)
+        task_ids.append(retry.task_id)
+        _audit(db, request, "task.bulk_retry_process", "task", retry.task_id, {"retry_of": task.task_id})
+    db.commit()
+    result["task_ids"] = task_ids
+    return result
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -427,10 +700,13 @@ def cancel_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     task = db.get(PaperTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+    if task.operation != PROCESS_OPERATION:
+        raise HTTPException(status_code=409, detail="Only complete processing tasks can be cancelled.")
     task.cancel_requested_at = datetime.now(UTC)
     if task.status in {"queued", "retrying"}:
-        task.status, task.finished_at = "failed", datetime.now(UTC)
+        task.status, task.finished_at = "cancelled", datetime.now(UTC)
         task.error_message = "Task was cancelled by an administrator."
+        task.details = {**dict(task.details or {}), "stage": "cancelled"}
     _audit(db, request, "task.cancel", "task", task_id)
     db.commit()
     return {"task_id": task_id, "status": task.status, "cancel_requested": True}
@@ -656,78 +932,6 @@ def test_provider_channel(channel_id: str, body: ChannelTest, db: Session = Depe
         }
 
 
-@router.post("/representations/repair")
-def repair_representations(body: RepresentationRepair, db: Session = Depends(get_db)):
-    signature = or_(
-        EvidenceRepresentation.text.ilike('%"image_source"%'),
-        EvidenceRepresentation.text.ilike("%{'image_source'%"),
-    )
-    base = (
-        select(EvidenceUnit.paper_id, EvidenceRepresentation.representation_id)
-        .join(
-            EvidenceRepresentation, EvidenceRepresentation.evidence_id == EvidenceUnit.evidence_id
-        )
-        .where(EvidenceRepresentation.is_active.is_(True), signature)
-    )
-    if body.paper_ids:
-        base = base.where(EvidenceUnit.paper_id.in_(body.paper_ids))
-    rows = db.execute(base).all()
-    affected = sorted({row.paper_id for row in rows})
-    if body.dry_run:
-        return {
-            "dry_run": True,
-            "representation_count": len(rows),
-            "paper_count": len(affected),
-            "paper_ids": affected,
-        }
-    targets = list(dict.fromkeys(body.paper_ids or affected))
-    task_ids = []
-    for paper_id in targets:
-        current = db.scalar(
-            select(PaperTask)
-            .where(
-                PaperTask.paper_id == paper_id,
-                PaperTask.operation == "repair_representations",
-                PaperTask.status.in_(("queued", "running", "retrying")),
-            )
-            .limit(1)
-        )
-        if current:
-            task_ids.append(current.task_id)
-            continue
-        task = PaperTask(
-            task_id=new_id("task"),
-            paper_id=paper_id,
-            operation="repair_representations",
-            provider=None,
-            status="queued",
-            progress=0.0,
-            details={
-                "stage": "queued",
-                "options": {"force": True},
-                "queue": {"attempt": 0, "max_attempts": 4},
-            },
-        )
-        db.add(task)
-        db.commit()
-        try:
-            job_id = enqueue_task(task.task_id)
-            task.details = {
-                **dict(task.details or {}),
-                "queue": {**dict((task.details or {}).get("queue") or {}), "job_id": job_id},
-            }
-        except Exception as exc:
-            task.status, task.error_message = "failed", f"Task queue unavailable: {exc}"
-        db.commit()
-        task_ids.append(task.task_id)
-    return {
-        "dry_run": False,
-        "representation_count": len(rows),
-        "paper_count": len(targets),
-        "task_ids": task_ids,
-    }
-
-
 @router.get("/providers")
 def providers(db: Session = Depends(get_db)):
     settings = get_settings()
@@ -735,10 +939,19 @@ def providers(db: Session = Depends(get_db)):
     items = []
     for role in sorted(ROLES):
         row, env = rows.get(role), getattr(settings, f"{role}_endpoint")
+        key_count = int(
+            db.scalar(
+                select(func.count())
+                .select_from(ProviderCredential)
+                .where(ProviderCredential.provider_config_id == row.provider_config_id)
+            )
+            or 0
+        ) if row else 0
         items.append(
             {
                 "role": role,
                 "source": "database" if row else "env",
+                "key_mode": "console_pool" if row else "env_single",
                 "provider": row.provider if row else env.provider,
                 "base_url": row.base_url if row else env.base_url,
                 "model": row.model if row else env.model,
@@ -752,6 +965,8 @@ def providers(db: Session = Depends(get_db)):
                 "breaker_threshold": row.breaker_threshold if row else 5,
                 "breaker_cooldown_seconds": row.breaker_cooldown_seconds if row else 60,
                 "breaker_open": bool(_connection().get(f"provider:breaker:{role}")),
+                "key_count": key_count,
+                "env_key_configured": bool(getattr(settings, f"{role}_endpoint").api_key),
             }
         )
     return {"items": items}
@@ -785,12 +1000,58 @@ def update_provider(
     return {"role": role, "config_version": row.config_version}
 
 
+@router.put("/providers/{role}/setup")
+def setup_provider(
+    role: str, body: ProviderSetup, request: Request, db: Session = Depends(get_db)
+):
+    """Atomically configure a model type and append every submitted API key."""
+    if role not in ROLES:
+        raise HTTPException(status_code=404, detail="Unknown provider role.")
+    aliases = [item.alias for item in body.keys]
+    if len(aliases) != len(set(aliases)):
+        raise HTTPException(status_code=400, detail="Each submitted API key needs a unique alias.")
+    row = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
+    if row is None and not body.keys:
+        raise HTTPException(status_code=400, detail="At least one API key is required when taking over a role.")
+    values = body.model_dump(exclude={"keys"})
+    try:
+        if row is None:
+            row = ProviderConfig(provider_config_id=new_id("provider"), role=role, **values)
+            db.add(row)
+            db.flush()
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+            row.config_version += 1
+        for item in body.keys:
+            db.add(_new_provider_credential(row, item))
+        _audit(
+            db,
+            request,
+            "provider.setup",
+            "provider",
+            role,
+            {"key_count_added": len(body.keys), "model": row.model},
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="API key alias already exists for this model type.") from exc
+    _connection().incr("provider:config:version")
+    return {
+        "role": role,
+        "config_version": row.config_version,
+        "key_count_added": len(body.keys),
+    }
+
+
 @router.get("/providers/{role}/keys")
 def provider_keys(role: str, db: Session = Depends(get_db)):
     config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
     if not config:
         return {
             "items": [],
+            "source": "env",
             "env_key_configured": bool(getattr(get_settings(), f"{role}_endpoint").api_key),
         }
     rows = db.scalars(
@@ -798,8 +1059,18 @@ def provider_keys(role: str, db: Session = Depends(get_db)):
         .where(ProviderCredential.provider_config_id == config.provider_config_id)
         .order_by(ProviderCredential.created_at)
     ).all()
+    credential_ids = [row.credential_id for row in rows]
+    calls = {credential_id: {"total": 0, "success": 0, "failure": 0} for credential_id in credential_ids}
+    if credential_ids:
+        for event in db.scalars(
+            select(ProviderCallEvent).where(ProviderCallEvent.credential_id.in_(credential_ids))
+        ).all():
+            summary = calls[event.credential_id]
+            summary["total"] += 1
+            summary["success" if event.status == "success" else "failure"] += 1
     return {
-        "items": [_credential(row) for row in rows],
+        "items": [_credential(row, calls[row.credential_id]) for row in rows],
+        "source": "database",
         "env_key_configured": bool(getattr(get_settings(), f"{role}_endpoint").api_key),
     }
 
@@ -811,16 +1082,7 @@ def add_provider_key(
     config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
     if not config:
         raise HTTPException(status_code=400, detail="Create the provider configuration first.")
-    control = ProviderControlService(get_settings())
-    row = ProviderCredential(
-        credential_id=new_id("credential"),
-        provider_config_id=config.provider_config_id,
-        alias=body.alias,
-        encrypted_api_key=control.cipher.encrypt(body.api_key),
-        key_suffix=body.api_key[-4:],
-        key_fingerprint=control.fingerprint(body.api_key),
-        weight=body.weight,
-    )
+    row = _new_provider_credential(config, body)
     db.add(row)
     _audit(
         db,
@@ -890,22 +1152,34 @@ def test_provider_key(credential_id: str, db: Session = Depends(get_db)):
     if not row:
         raise HTTPException(status_code=404, detail="Credential not found.")
     config = db.get(ProviderConfig, row.provider_config_id)
+    if not config:
+        raise HTTPException(status_code=400, detail="Credential is not assigned to a provider config.")
     key = ProviderControlService(get_settings()).cipher.decrypt(row.encrypted_api_key)
     started = datetime.now(UTC)
     try:
-        response = requests.get(
-            f"{config.base_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=(3, 10),
-        )
+        response, operation = _provider_probe(config, key)
+        status_code = response.status_code
+        _record_manual_probe(row, status_code, None if status_code < 400 else f"HTTP_{status_code}")
+        db.commit()
         return {
             "credential_id": credential_id,
-            "healthy": response.status_code < 400,
-            "status_code": response.status_code,
+            "role": config.role,
+            "operation": operation,
+            "healthy": status_code < 400,
+            "status_code": status_code,
             "latency_ms": int((datetime.now(UTC) - started).total_seconds() * 1000),
+            "credential": _credential(row),
         }
     except requests.RequestException as exc:
-        return {"credential_id": credential_id, "healthy": False, "error": type(exc).__name__}
+        _record_manual_probe(row, None, type(exc).__name__)
+        db.commit()
+        return {
+            "credential_id": credential_id,
+            "role": config.role,
+            "healthy": False,
+            "error": type(exc).__name__,
+            "credential": _credential(row),
+        }
 
 
 @router.get("/provider-events")

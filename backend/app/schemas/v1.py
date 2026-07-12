@@ -462,13 +462,13 @@ class BibliographyFormatResponse(BaseModel):
 class WorkflowSubmissionResponse(BaseModel):
     run_id: str
     workflow: Literal["evidence_pack", "citation_grounding"]
-    status: Literal["queued"]
+    status: Literal["queued", "retrying"]
 
 
 class WorkflowRunResponse(BaseModel):
     run_id: str
     workflow: Literal["evidence_pack", "citation_grounding"]
-    status: Literal["queued", "running", "succeeded", "failed"]
+    status: Literal["queued", "retrying", "running", "succeeded", "failed"]
     progress: float
     request: dict
     result: dict | None = None

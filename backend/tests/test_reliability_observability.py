@@ -2,11 +2,14 @@ import base64
 import json
 import os
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
+from rq.exceptions import DuplicateJobError
+from rq.job import JobStatus
 
 from app.core.config import ModelEndpointConfig, Settings
 from app.schemas.v1 import SystemHealthComponent
@@ -68,6 +71,232 @@ def test_retry_details_keep_task_queued_until_retry_is_exhausted():
     assert not _is_retryable(RuntimeError("HTTP 400 Bad Request"))
 
 
+def test_enqueue_failure_is_retained_for_watchdog_recovery(monkeypatch):
+    task = SimpleNamespace(
+        task_id="task_1",
+        paper_id="paper_1",
+        status="queued",
+        error_message=None,
+        details={
+            "stage": "queued",
+            "queue": {"attempt": 0, "max_attempts": 4, "job_id": "task_1"},
+        },
+    )
+
+    class Db:
+        def commit(self):
+            pass
+
+        def refresh(self, _owner, **_kwargs):
+            pass
+
+    def fail_enqueue(_task_id, job_id=None):
+        raise task_queue.redis.exceptions.ConnectionError("redis down")
+
+    monkeypatch.setattr(task_queue, "enqueue_task", fail_enqueue)
+    monkeypatch.setattr(task_queue, "_mark_batch_item", lambda *_args: None)
+
+    task_queue.enqueue_submitted_process(Db(), task)
+
+    assert task.status == "retrying"
+    assert task.details["stage"] == "retrying"
+    assert task.details["queue"]["error_code"] == "QUEUE_UNAVAILABLE"
+    assert task.details["queue"]["enqueue_attempt"] == 1
+    assert task.details["queue"]["next_enqueue_at"]
+
+
+def test_second_enqueue_failure_still_waits_for_watchdog_retry(monkeypatch):
+    task = SimpleNamespace(
+        task_id="task_1",
+        paper_id="paper_1",
+        status="queued",
+        error_message=None,
+        details={"stage": "retrying", "queue": {"enqueue_attempt": 1}},
+    )
+
+    class Db:
+        def get(self, *_args):
+            return None
+
+    monkeypatch.setattr(task_queue, "_mark_batch_item", lambda *_args: None)
+
+    finished = task_queue._record_enqueue_failure(
+        Db(), task, task_queue.redis.exceptions.ConnectionError("redis down")
+    )
+
+    assert finished == []
+    assert task.status == "retrying"
+    assert task.details["stage"] == "retrying"
+    assert task.details["queue"]["enqueue_attempt"] == 2
+    assert task.details["queue"]["next_enqueue_at"]
+
+
+def test_third_enqueue_failure_is_terminal(monkeypatch):
+    task = SimpleNamespace(
+        task_id="task_1",
+        paper_id="paper_1",
+        status="queued",
+        error_message=None,
+        details={"stage": "retrying", "queue": {"enqueue_attempt": 2}},
+    )
+
+    class Db:
+        def get(self, *_args):
+            return None
+
+    monkeypatch.setattr(task_queue, "_finish_batch_item", lambda *_args: ["task_1"])
+
+    finished = task_queue._record_enqueue_failure(
+        Db(), task, task_queue.redis.exceptions.ConnectionError("redis down")
+    )
+
+    assert finished == ["task_1"]
+    assert task.status == "failed"
+    assert task.details["stage"] == "failed"
+    assert task.details["queue"]["enqueue_attempt"] == 3
+    assert task.details["queue"]["error_code"] == "QUEUE_UNAVAILABLE"
+    assert "next_enqueue_at" not in task.details["queue"]
+
+
+def test_enqueue_task_reuses_an_active_duplicate_job(monkeypatch):
+    captured = {}
+
+    class Db:
+        def get(self, _model, _task_id):
+            return SimpleNamespace(operation="process")
+
+        def close(self):
+            pass
+
+    class Connection:
+        def get(self, _key):
+            return None
+
+    class QueueStub:
+        def __init__(self, _name, connection):
+            captured["connection"] = connection
+
+        def enqueue(self, *_args, **kwargs):
+            captured["kwargs"] = kwargs
+            raise DuplicateJobError()
+
+    existing = SimpleNamespace(id="task_1", get_status=lambda: JobStatus.QUEUED)
+    monkeypatch.setattr(task_queue, "SessionLocal", Db)
+    monkeypatch.setattr(task_queue.redis.Redis, "from_url", lambda _url: Connection())
+    monkeypatch.setattr(task_queue, "Queue", QueueStub)
+    monkeypatch.setattr(task_queue.Job, "fetch", lambda *_args, **_kwargs: existing)
+
+    assert task_queue.enqueue_task("task_1") == "task_1"
+    assert captured["kwargs"]["unique"] is True
+    assert captured["kwargs"]["job_timeout"] == 7200
+
+
+def test_enqueue_task_rejects_a_terminal_duplicate_job(monkeypatch):
+    class Db:
+        def get(self, _model, _task_id):
+            return SimpleNamespace(operation="process")
+
+        def close(self):
+            pass
+
+    class Connection:
+        def get(self, _key):
+            return None
+
+    class QueueStub:
+        def __init__(self, _name, connection):
+            pass
+
+        def enqueue(self, *_args, **_kwargs):
+            raise DuplicateJobError()
+
+    existing = SimpleNamespace(id="task_1", get_status=lambda: JobStatus.FAILED)
+    monkeypatch.setattr(task_queue, "SessionLocal", Db)
+    monkeypatch.setattr(task_queue.redis.Redis, "from_url", lambda _url: Connection())
+    monkeypatch.setattr(task_queue, "Queue", QueueStub)
+    monkeypatch.setattr(task_queue.Job, "fetch", lambda *_args, **_kwargs: existing)
+
+    with pytest.raises(task_queue.QueueJobTerminatedError):
+        task_queue.enqueue_task("task_1")
+
+
+def test_terminal_duplicate_is_not_recorded_as_redis_outage(monkeypatch):
+    task = SimpleNamespace(
+        task_id="task_1",
+        paper_id="paper_1",
+        status="retrying",
+        error_message=None,
+        finished_at=None,
+        details={"stage": "retrying", "queue": {"job_id": "task_1", "enqueue_attempt": 1}},
+    )
+
+    class Db:
+        def commit(self):
+            pass
+
+        def refresh(self, _owner, **_kwargs):
+            pass
+
+        def get(self, *_args):
+            return None
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise task_queue.QueueJobTerminatedError("job already failed")
+
+    monkeypatch.setattr(task_queue, "enqueue_task", fail_enqueue)
+    monkeypatch.setattr(task_queue, "_finish_batch_item", lambda *_args: [])
+
+    task_queue.enqueue_submitted_process(Db(), task)
+
+    assert task.status == "failed"
+    assert task.details["queue"]["error_code"] == "QUEUE_JOB_TERMINATED"
+    assert "next_enqueue_at" not in task.details["queue"]
+
+
+def test_already_started_worker_state_is_not_overwritten(monkeypatch):
+    task = SimpleNamespace(
+        task_id="task_1",
+        status="queued",
+        error_message=None,
+        details={"stage": "queued", "queue": {"job_id": "task_1"}},
+    )
+
+    class Db:
+        def commit(self):
+            pass
+
+        def refresh(self, owner, **_kwargs):
+            owner.status = "running"
+            owner.details = {"stage": "parsing", "queue": {"delivery_status": "started"}}
+
+    monkeypatch.setattr(task_queue, "enqueue_task", lambda *_args, **_kwargs: "task_1")
+
+    task_queue.enqueue_submitted_process(Db(), task)
+
+    assert task.status == "running"
+    assert task.details["stage"] == "parsing"
+
+
+def test_third_workflow_enqueue_failure_is_terminal():
+    run = SimpleNamespace(
+        status="retrying",
+        error_message=None,
+        finished_at=None,
+        details={"stage": "retrying", "queue": {"enqueue_attempt": 2}},
+    )
+
+    terminal = task_queue._record_owner_enqueue_failure(
+        run,
+        task_queue.redis.exceptions.ConnectionError("redis down"),
+        retryable=True,
+    )
+
+    assert terminal is True
+    assert run.status == "failed"
+    assert run.details["queue"]["enqueue_attempt"] == 3
+    assert "next_enqueue_at" not in run.details["queue"]
+
+
 def test_trace_operation_redacts_query_body_and_records_hash(caplog):
     caplog.set_level("INFO", logger="app.trace")
     with trace_operation("papers.search", request_id="req_test", query_length=7, query_sha256="hash") as trace:
@@ -114,6 +343,177 @@ def test_workflow_queue_uses_configured_job_timeout(monkeypatch):
     assert task_queue.enqueue_workflow("run_test") == "job_test"
     assert captured["name"] == task_queue.INTERACTIVE_QUEUE
     assert captured["kwargs"]["job_timeout"] == 900
+    assert captured["kwargs"]["unique"] is True
+
+
+def test_workflow_enqueue_outage_is_retained_for_watchdog(monkeypatch):
+    run = SimpleNamespace(
+        run_id="run_1",
+        status="queued",
+        error_message=None,
+        finished_at=None,
+        details={
+            "stage": "queued",
+            "queue": {"job_id": "run_1", "delivery_status": "pending", "enqueue_attempt": 0},
+        },
+    )
+
+    class Db:
+        def commit(self):
+            pass
+
+        def refresh(self, _owner, **_kwargs):
+            pass
+
+    def fail_enqueue(*_args, **_kwargs):
+        raise task_queue.redis.exceptions.TimeoutError("redis response timed out")
+
+    monkeypatch.setattr(task_queue, "_enqueue_unique", fail_enqueue)
+
+    task_queue.enqueue_submitted_workflow(Db(), run)
+
+    assert run.status == "retrying"
+    assert run.details["queue"]["delivery_status"] == "retrying"
+    assert run.details["queue"]["error_code"] == "QUEUE_UNAVAILABLE"
+    assert run.details["queue"]["next_enqueue_at"]
+
+
+def test_terminal_and_stale_jobs_cannot_claim_database_owner():
+    terminal = SimpleNamespace(
+        status="failed", details={"queue": {"job_id": "task_1"}}
+    )
+    current = SimpleNamespace(
+        status="queued", details={"queue": {"job_id": "task_2"}}
+    )
+
+    assert not task_queue._can_start_owner(terminal, SimpleNamespace(id="task_1"))
+    assert not task_queue._can_start_owner(current, SimpleNamespace(id="old_job"))
+    assert task_queue._can_start_owner(current, SimpleNamespace(id="task_2"))
+    current.status = "running"
+    assert task_queue._can_start_owner(current, SimpleNamespace(id="task_2"))
+
+
+def test_pending_delivery_is_retried_after_orphan_grace():
+    now = datetime.now(UTC)
+    queue = {"delivery_status": "pending"}
+
+    assert not task_queue._delivery_retry_due(queue, now, now, now - timedelta(minutes=5))
+    assert task_queue._delivery_retry_due(
+        queue, now - timedelta(minutes=5), now, now - timedelta(minutes=5)
+    )
+
+
+def test_orphan_workflow_gets_a_new_delivery_job_id():
+    run = SimpleNamespace(
+        status="running",
+        details={"stage": "retrieval_and_judging", "queue": {"job_id": "run_1"}},
+    )
+
+    task_queue._recover_orphan(run, "run_1", "workflow")
+
+    assert run.status == "retrying"
+    assert run.details["stage"] == "retrying"
+    assert run.details["queue"]["job_id"] == "run_1-recovery-1"
+    assert run.details["queue"]["error_code"] == "ORPHAN_WORKFLOW_RECOVERED"
+
+
+def test_cancelled_batch_task_releases_its_window(monkeypatch):
+    item = SimpleNamespace(batch_id="batch_1", status="retrying", error_message=None)
+    batch = SimpleNamespace(
+        batch_id="batch_1", failed_items=0, completed_items=0, status="processing"
+    )
+    task = SimpleNamespace(
+        status="retrying",
+        cancel_requested_at=None,
+        finished_at=None,
+        error_message=None,
+        details={"batch_item_id": "item_1", "queue": {"next_enqueue_at": "later"}},
+    )
+
+    class Db:
+        def get(self, model, _owner_id):
+            return item if model is task_queue.ImportBatchItem else batch
+
+        def scalar(self, _statement):
+            return None
+
+    monkeypatch.setattr(task_queue, "dispatch_batch_window", lambda *_args: ["task_next"])
+
+    next_ids = task_queue.cancel_process_task(Db(), task)
+
+    assert next_ids == ["task_next"]
+    assert task.status == "cancelled"
+    assert item.status == "cancelled"
+    assert batch.failed_items == 1
+    assert task.details["queue"]["delivery_status"] == "cancelled"
+    assert "next_enqueue_at" not in task.details["queue"]
+
+
+def test_watchdog_tick_failure_does_not_escape(monkeypatch):
+    def fail_watchdog():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(task_queue, "watchdog", fail_watchdog)
+
+    result = task_queue.watchdog_tick()
+
+    assert result == {"error_code": "WATCHDOG_TICK_FAILED", "error_type": "RuntimeError"}
+
+
+def test_concurrent_watchdog_tick_is_skipped(monkeypatch):
+    captured = {}
+
+    class Lock:
+        def acquire(self, **kwargs):
+            captured["acquire"] = kwargs
+            return False
+
+    class Connection:
+        def lock(self, key, timeout):
+            captured["lock"] = (key, timeout)
+            return Lock()
+
+    monkeypatch.setattr(task_queue.redis.Redis, "from_url", lambda _url: Connection())
+    monkeypatch.setattr(
+        task_queue,
+        "get_settings",
+        lambda: SimpleNamespace(redis_url="redis://test", task_orphan_grace_seconds=300),
+    )
+
+    result = task_queue.watchdog()
+
+    assert result == {"skipped": "already_running"}
+    assert captured["lock"] == (task_queue.WATCHDOG_LOCK_KEY, 300)
+    assert captured["acquire"] == {"blocking": False}
+
+
+def test_terminal_maintenance_job_is_replaced_atomically(monkeypatch):
+    captured = {}
+
+    class Existing:
+        def get_status(self):
+            return JobStatus.FAILED
+
+        def delete(self, **kwargs):
+            captured["deleted"] = kwargs
+
+    class QueueStub:
+        def __init__(self, name, connection):
+            captured["queue"] = name
+
+        def enqueue(self, function, **kwargs):
+            captured["function"] = function
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(task_queue.Job, "fetch", lambda *_args, **_kwargs: Existing())
+    monkeypatch.setattr(task_queue, "Queue", QueueStub)
+
+    task_queue._ensure_repeating_job(
+        object(), "maintenance_watchdog", task_queue.watchdog_tick, times=10, interval=60
+    )
+
+    assert captured["deleted"] == {"remove_from_queue": True}
+    assert captured["kwargs"]["unique"] is True
 
 
 def test_system_health_accepts_structured_scheduler_details():

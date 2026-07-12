@@ -26,4 +26,5 @@ def test_openapi_exposes_async_workflow_contract() -> None:
     assert paths["/api/v1/citations/ground"]["post"]["responses"]["202"]
     workflow_response = app.openapi()["components"]["schemas"]["WorkflowRunResponse"]["properties"]
     assert "details" in workflow_response
+    assert "retrying" in workflow_response["status"]["enum"]
     assert paths["/api/v1/workflows/{run_id}"]["get"]

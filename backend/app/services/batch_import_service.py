@@ -16,7 +16,6 @@ from app.services.ingestion_service import IngestionService
 from app.services.task_queue import (
     dispatch_batch_window,
     enqueue_submitted_process,
-    enqueue_task,
     submit_process_task,
 )
 
@@ -70,7 +69,9 @@ class BatchImportService:
         self._refresh_batch(batch)
         self.db.commit()
         for task_id in task_ids:
-            enqueue_task(task_id)
+            task = self.db.get(PaperTask, task_id)
+            if task:
+                enqueue_submitted_process(self.db, task)
         return batch
 
     def retry_failed(self, batch: ImportBatch) -> int:

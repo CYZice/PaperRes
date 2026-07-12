@@ -33,6 +33,7 @@ from app.services.provider_control_service import ProviderControlService
 from app.services.task_queue import (
     PROCESS_OPERATION,
     QUEUE_NAMES,
+    cancel_process_task,
     enqueue_submitted_process,
     submit_process_task,
     watchdog,
@@ -702,13 +703,13 @@ def cancel_task(task_id: str, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task not found.")
     if task.operation != PROCESS_OPERATION:
         raise HTTPException(status_code=409, detail="Only complete processing tasks can be cancelled.")
-    task.cancel_requested_at = datetime.now(UTC)
-    if task.status in {"queued", "retrying"}:
-        task.status, task.finished_at = "cancelled", datetime.now(UTC)
-        task.error_message = "Task was cancelled by an administrator."
-        task.details = {**dict(task.details or {}), "stage": "cancelled"}
+    next_task_ids = cancel_process_task(db, task)
     _audit(db, request, "task.cancel", "task", task_id)
     db.commit()
+    for next_task_id in next_task_ids:
+        next_task = db.get(PaperTask, next_task_id)
+        if next_task:
+            enqueue_submitted_process(db, next_task)
     return {"task_id": task_id, "status": task.status, "cancel_requested": True}
 
 

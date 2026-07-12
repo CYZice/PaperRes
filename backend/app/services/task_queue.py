@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import uuid
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import redis
 from rq import Queue, Repeat, Retry, get_current_job
-from rq.job import Job
+from rq.exceptions import DuplicateJobError, NoSuchJobError
+from rq.job import Job, JobStatus
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
 from sqlalchemy import func, select
 
@@ -29,12 +30,33 @@ from app.services.provider_control_service import aggregate_provider_metrics
 from app.services.workflow_service import CitationGroundingWorkflow, EvidencePackWorkflow
 
 RQ_RETRY_INTERVALS = [120, 600, 1800]
+QUEUE_ENQUEUE_RETRY_INTERVALS = [60, 300]
+QUEUE_ENQUEUE_MAX_FAILURES = 3
 INTERACTIVE_QUEUE = "literature-interactive"
 INGEST_QUEUE = "literature-ingest"
 MAINTENANCE_QUEUE = "literature-maintenance"
 QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
 PROCESS_OPERATION = "process"
 ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying")
+ACTIVE_JOB_STATUSES = {
+    JobStatus.QUEUED,
+    JobStatus.STARTED,
+    JobStatus.SCHEDULED,
+    JobStatus.DEFERRED,
+}
+TERMINAL_OWNER_STATUSES = {"succeeded", "failed", "interrupted", "cancelled", "stale"}
+WATCHDOG_LOCK_KEY = "maintenance:watchdog:lock"
+logger = logging.getLogger(__name__)
+
+
+class QueueJobTerminatedError(RuntimeError):
+    error_code = "QUEUE_JOB_TERMINATED"
+    retryable = False
+
+
+class StaleJobError(RuntimeError):
+    error_code = "STALE_JOB"
+    retryable = False
 
 
 def submit_process_task(
@@ -62,8 +84,9 @@ def submit_process_task(
     if active:
         return active, False
 
+    task_id = new_id("task")
     task = PaperTask(
-        task_id=new_id("task"),
+        task_id=task_id,
         paper_id=paper_id,
         operation=PROCESS_OPERATION,
         provider=provider,
@@ -73,7 +96,13 @@ def submit_process_task(
             **(details or {}),
             "options": options or {},
             "stage": "queued",
-            "queue": {"attempt": 0, "max_attempts": 4},
+            "queue": {
+                "attempt": 0,
+                "max_attempts": 4,
+                "job_id": task_id,
+                "delivery_status": "pending",
+                "enqueue_attempt": 0,
+            },
         },
     )
     paper.parse_status = "queued"
@@ -85,37 +114,37 @@ def submit_process_task(
 
 
 def enqueue_submitted_process(db, task: PaperTask) -> PaperTask:
-    """Persist a process task and attach its RQ job without hiding enqueue failures."""
+    """Persist a process task and retain queue outages for watchdog recovery."""
     db.commit()
+    db.refresh(task, with_for_update=True)
+    if task.status not in {"queued", "retrying"}:
+        return task
+    next_task_ids = []
+    unexpected_error = None
+    queue = dict((task.details or {}).get("queue") or {})
+    job_id = str(queue.get("job_id") or task.task_id)
     try:
-        job_id = enqueue_task(task.task_id)
-        task.details = {
-            **dict(task.details or {}),
-            "queue": {**dict((task.details or {}).get("queue") or {}), "job_id": job_id},
-        }
-        db.commit()
+        enqueue_task(task.task_id, job_id=job_id)
+        _record_enqueue_success(task, job_id)
+    except QueueJobTerminatedError as exc:
+        next_task_ids = _record_enqueue_terminal(db, task, exc)
+    except redis.exceptions.RedisError as exc:
+        next_task_ids = _record_enqueue_failure(db, task, exc)
     except Exception as exc:
-        paper = db.get(Paper, task.paper_id)
-        task.status = "failed"
-        task.finished_at = datetime.now(UTC)
-        task.error_message = f"Task queue unavailable: {exc}"
-        task.details = {
-            **dict(task.details or {}),
-            "stage": "failed",
-            "queue": {
-                **dict((task.details or {}).get("queue") or {}),
-                "error_code": "QUEUE_UNAVAILABLE",
-                "last_error": str(exc),
-            },
-        }
-        if paper:
-            paper.parse_status = "failed"
-        db.commit()
+        next_task_ids = _record_enqueue_terminal(db, task, exc, "QUEUE_ENQUEUE_FAILED")
+        unexpected_error = exc
+        logger.exception("Unexpected process task enqueue failure for %s", task.task_id)
+    db.commit()
+    for next_task_id in next_task_ids:
+        next_task = db.get(PaperTask, next_task_id)
+        if next_task:
+            enqueue_submitted_process(db, next_task)
+    if unexpected_error:
+        raise unexpected_error
     return task
 
 
 def enqueue_task(task_id: str, job_id: str | None = None) -> str:
-    settings = get_settings()
     db = SessionLocal()
     try:
         task = db.get(PaperTask, task_id)
@@ -126,54 +155,106 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
         )
     finally:
         db.close()
-    connection = redis.Redis.from_url(settings.redis_url)
-    if connection.get(f"admin:queue:paused:{queue_name}"):
-        queue_name = f"{queue_name}-paused"
-    queue = Queue(queue_name, connection=connection)
-    job = queue.enqueue(
+    return _enqueue_unique(
+        queue_name,
         execute_task,
         task_id,
         job_id=job_id or task_id,
-        retry=Retry(max=3, interval=RQ_RETRY_INTERVALS),
+        job_timeout=get_settings().ingest_job_timeout_seconds,
     )
-    return job.id
 
 
-def enqueue_workflow(run_id: str) -> str:
-    settings = get_settings()
-    connection = redis.Redis.from_url(settings.redis_url)
-    queue_name = (
-        f"{INTERACTIVE_QUEUE}-paused"
-        if connection.get(f"admin:queue:paused:{INTERACTIVE_QUEUE}")
-        else INTERACTIVE_QUEUE
-    )
-    queue = Queue(queue_name, connection=connection)
-    job = queue.enqueue(
+def enqueue_workflow(run_id: str, job_id: str | None = None) -> str:
+    return _enqueue_unique(
+        INTERACTIVE_QUEUE,
         execute_workflow,
         run_id,
-        job_id=run_id,
-        job_timeout=settings.workflow_job_timeout_seconds,
-        retry=Retry(max=3, interval=RQ_RETRY_INTERVALS),
+        job_id=job_id or run_id,
+        job_timeout=get_settings().workflow_job_timeout_seconds,
     )
-    return job.id
+
+
+def enqueue_submitted_workflow(db, run: WorkflowRun) -> WorkflowRun:
+    """Persist a workflow and retain Redis outages for watchdog recovery."""
+    db.commit()
+    db.refresh(run, with_for_update=True)
+    if run.status not in {"queued", "retrying"}:
+        return run
+    queue = dict((run.details or {}).get("queue") or {})
+    job_id = str(queue.get("job_id") or run.run_id)
+    unexpected_error = None
+    try:
+        _enqueue_unique(
+            INTERACTIVE_QUEUE,
+            execute_workflow,
+            run.run_id,
+            job_id=job_id,
+            job_timeout=get_settings().workflow_job_timeout_seconds,
+        )
+        _record_enqueue_success(run, job_id)
+    except QueueJobTerminatedError as exc:
+        _record_owner_enqueue_failure(run, exc, retryable=False)
+    except redis.exceptions.RedisError as exc:
+        _record_owner_enqueue_failure(run, exc, retryable=True)
+    except Exception as exc:
+        _record_owner_enqueue_failure(run, exc, retryable=False, error_code="QUEUE_ENQUEUE_FAILED")
+        unexpected_error = exc
+        logger.exception("Unexpected workflow enqueue failure for %s", run.run_id)
+    db.commit()
+    if unexpected_error:
+        raise unexpected_error
+    return run
+
+
+def _enqueue_unique(queue_name, function, owner_id: str, *, job_id: str, job_timeout=None) -> str:
+    connection = redis.Redis.from_url(get_settings().redis_url)
+    if connection.get(f"admin:queue:paused:{queue_name}"):
+        queue_name = f"{queue_name}-paused"
+    kwargs = {
+        "job_id": job_id,
+        "retry": Retry(max=3, interval=RQ_RETRY_INTERVALS),
+        "unique": True,
+    }
+    if job_timeout is not None:
+        kwargs["job_timeout"] = job_timeout
+    try:
+        job = Queue(queue_name, connection=connection).enqueue(function, owner_id, **kwargs)
+        return job.id
+    except DuplicateJobError as exc:
+        try:
+            job = Job.fetch(job_id, connection=connection)
+        except NoSuchJobError as missing:
+            raise redis.exceptions.ConnectionError(
+                f"Duplicate RQ job {job_id} disappeared before it could be inspected."
+            ) from missing
+        status = job.get_status()
+        if status in ACTIVE_JOB_STATUSES:
+            return job.id
+        raise QueueJobTerminatedError(
+            f"RQ job {job_id} already exists in terminal state {status}."
+        ) from exc
 
 
 def execute_workflow(run_id: str) -> None:
     db = SessionLocal()
     try:
-        run = db.get(WorkflowRun, run_id)
-        if not run or run.status == "succeeded":
+        run = db.scalar(
+            select(WorkflowRun).where(WorkflowRun.run_id == run_id).with_for_update()
+        )
+        job = get_current_job()
+        if not _can_start_owner(run, job):
             return
         details = dict(run.details or {})
         queue_details = dict(details.get("queue") or {})
         queue_details["attempt"] = int(queue_details.get("attempt", 0)) + 1
-        job = get_current_job()
         queue_details["max_attempts"] = queue_details["attempt"] + int(
             getattr(job, "retries_left", 0) or 0
         )
         queue_details.pop("next_retry_at", None)
+        queue_details.pop("next_enqueue_at", None)
         queue_details.pop("last_error", None)
         queue_details.pop("error_code", None)
+        queue_details["delivery_status"] = "started"
         details["queue"] = queue_details
         details["stage"] = (
             "claim_extraction" if run.workflow == "citation_grounding" else "retrieval_and_judging"
@@ -193,6 +274,7 @@ def execute_workflow(run_id: str) -> None:
         def update_stage(stage: str, progress: float) -> None:
             current = db.get(WorkflowRun, run_id)
             if current:
+                _refresh_and_assert_current_job(db, current)
                 current.progress = progress
                 current.details = {**dict(current.details or {}), "stage": stage}
                 db.commit()
@@ -210,6 +292,7 @@ def execute_workflow(run_id: str) -> None:
             )
         else:
             raise RuntimeError(f"Unsupported workflow: {run.workflow}")
+        _refresh_and_assert_current_job(db, run)
         run.result_payload, run.status, run.progress, run.finished_at = (
             result,
             "succeeded",
@@ -219,6 +302,9 @@ def execute_workflow(run_id: str) -> None:
         run.details = {**dict(run.details or {}), "stage": "succeeded"}
         _finish_attempt(attempt_row, "succeeded", "succeeded")
         db.commit()
+    except StaleJobError:
+        db.rollback()
+        return
     except Exception as exc:
         db.rollback()
         run = db.get(WorkflowRun, run_id)
@@ -255,8 +341,9 @@ def execute_task(task_id: str) -> None:
     """RQ entry point. Each job owns a fresh session and one exact task."""
     db = SessionLocal()
     try:
-        task = db.get(PaperTask, task_id)
-        if not task or task.status in {"succeeded", "stale", "cancelled"}:
+        task = db.scalar(select(PaperTask).where(PaperTask.task_id == task_id).with_for_update())
+        job = get_current_job()
+        if not _can_start_owner(task, job):
             return
         if task.operation != PROCESS_OPERATION:
             task.status = "stale"
@@ -271,13 +358,14 @@ def execute_task(task_id: str) -> None:
         details = dict(task.details or {})
         queue_details = dict(details.get("queue") or {})
         queue_details["attempt"] = int(queue_details.get("attempt", 0)) + 1
-        job = get_current_job()
         queue_details["max_attempts"] = queue_details["attempt"] + int(
             getattr(job, "retries_left", 0) or 0
         )
         queue_details.pop("next_retry_at", None)
+        queue_details.pop("next_enqueue_at", None)
         queue_details.pop("last_error", None)
         queue_details.pop("error_code", None)
+        queue_details["delivery_status"] = "started"
         details["queue"] = queue_details
         details["stage"] = "parsing"
         task.details = details
@@ -323,6 +411,7 @@ def execute_task(task_id: str) -> None:
         )
         _task_stage(db, task, attempt_row, "indexing", 0.9)
         PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+        _refresh_and_assert_current_job(db, task)
         task.details = {
             **dict(task.details or {}),
             "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
@@ -340,11 +429,17 @@ def execute_task(task_id: str) -> None:
         next_tasks = _finish_batch_item(db, task, "succeeded")
         db.commit()
         for next_task_id in next_tasks:
-            enqueue_task(next_task_id)
+            next_task = db.get(PaperTask, next_task_id)
+            if next_task:
+                enqueue_submitted_process(db, next_task)
+    except StaleJobError:
+        db.rollback()
+        return
     except Exception as exc:
         db.rollback()
         task = db.get(PaperTask, task_id)
         will_retry = False
+        next_tasks = []
         if task:
             job = get_current_job()
             will_retry = bool(job and job.retries_left and _is_retryable(exc))
@@ -379,7 +474,9 @@ def execute_task(task_id: str) -> None:
                         paper.multimodal_status = "failed"
                     elif stage in {"embedding", "indexing"}:
                         paper.embedding_status = "failed"
-                _finish_batch_item(db, task, "failed", str(exc))
+                next_tasks = _finish_batch_item(
+                    db, task, "cancelled" if cancelled else "failed", str(exc)
+                )
             _fail_attempt(
                 db,
                 "task",
@@ -390,6 +487,10 @@ def execute_task(task_id: str) -> None:
                 details["queue"].get("next_retry_at"),
             )
             db.commit()
+            for next_task_id in next_tasks:
+                next_task = db.get(PaperTask, next_task_id)
+                if next_task:
+                    enqueue_submitted_process(db, next_task)
         if will_retry:
             raise
     finally:
@@ -410,7 +511,7 @@ def _finish_batch_item(
     if batch:
         if status == "succeeded":
             batch.completed_items += 1
-        elif status == "failed":
+        elif status in {"failed", "cancelled"}:
             batch.failed_items += 1
         pending = db.scalar(
             select(ImportBatchItem.item_id)
@@ -426,6 +527,20 @@ def _finish_batch_item(
             batch.status = "failed" if batch.failed_items else "succeeded"
         return dispatch_batch_window(db, batch.batch_id)
     return []
+
+
+def cancel_process_task(db, task: PaperTask) -> list[str]:
+    task.cancel_requested_at = datetime.now(UTC)
+    if task.status not in {"queued", "retrying"}:
+        return []
+    task.status, task.finished_at = "cancelled", datetime.now(UTC)
+    task.error_message = "Task was cancelled by an administrator."
+    details = dict(task.details or {})
+    queue = dict(details.get("queue") or {})
+    queue.update(delivery_status="cancelled", error_code="TASK_CANCELLED")
+    queue.pop("next_enqueue_at", None)
+    task.details = {**details, "stage": "cancelled", "queue": queue}
+    return _finish_batch_item(db, task, "cancelled", task.error_message)
 
 
 def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> dict:
@@ -534,6 +649,8 @@ def _fail_attempt(
 def _task_stage(
     db, task: PaperTask, attempt: ExecutionAttempt, stage: str, progress: float
 ) -> None:
+    _refresh_and_assert_current_job(db, task)
+    _check_cancel(task)
     task.progress = progress
     task.details = {**dict(task.details or {}), "stage": stage}
     attempt.stage = stage
@@ -553,13 +670,102 @@ def _mark_batch_item(db, task: PaperTask, status: str, error_message: str | None
     if not item_id:
         return
     item = db.get(ImportBatchItem, item_id)
-    if item and item.status not in {"succeeded", "failed"}:
+    if item and item.status not in {"succeeded", "failed", "cancelled"}:
         item.status = status
         item.error_message = error_message
         item.details = {
             "stage": (task.details or {}).get("stage"),
             "queue": (task.details or {}).get("queue"),
         }
+
+
+def _record_enqueue_failure(db, task: PaperTask, exc: Exception) -> list[str]:
+    terminal = _record_owner_enqueue_failure(task, exc, retryable=True)
+    if not terminal:
+        _mark_batch_item(db, task, "retrying", task.error_message)
+        return []
+    paper = db.get(Paper, task.paper_id)
+    if paper:
+        paper.parse_status = "failed"
+    return _finish_batch_item(db, task, "failed", task.error_message)
+
+
+def _record_enqueue_terminal(
+    db, task: PaperTask, exc: Exception, error_code: str | None = None
+) -> list[str]:
+    _record_owner_enqueue_failure(task, exc, retryable=False, error_code=error_code)
+    paper = db.get(Paper, task.paper_id)
+    if paper:
+        paper.parse_status = "failed"
+    return _finish_batch_item(db, task, "failed", task.error_message)
+
+
+def _record_enqueue_success(owner, job_id: str) -> None:
+    details = dict(owner.details or {})
+    queue = dict(details.get("queue") or {})
+    for key in ("next_enqueue_at", "error_code", "last_error"):
+        queue.pop(key, None)
+    queue.update(job_id=job_id, delivery_status="enqueued")
+    owner.details = {**details, "stage": "queued", "queue": queue}
+    if owner.status == "retrying":
+        owner.status = "queued"
+    owner.error_message = None
+    owner.finished_at = None
+
+
+def _record_owner_enqueue_failure(
+    owner,
+    exc: Exception,
+    *,
+    retryable: bool,
+    error_code: str | None = None,
+) -> bool:
+    details = dict(owner.details or {})
+    queue = dict(details.get("queue") or {})
+    attempt = int(queue.get("enqueue_attempt", 0)) + 1
+    code = error_code or getattr(exc, "error_code", None) or "QUEUE_UNAVAILABLE"
+    queue.update(
+        enqueue_attempt=attempt,
+        delivery_status=(
+            "retrying" if retryable and attempt < QUEUE_ENQUEUE_MAX_FAILURES else "failed"
+        ),
+        error_code=code,
+        last_error=str(exc),
+    )
+    owner.error_message = f"Queue delivery failed: {exc}"
+    if retryable and attempt < QUEUE_ENQUEUE_MAX_FAILURES:
+        queue["next_enqueue_at"] = (
+            datetime.now(UTC) + timedelta(seconds=QUEUE_ENQUEUE_RETRY_INTERVALS[attempt - 1])
+        ).isoformat()
+        owner.status = "retrying"
+        owner.details = {**details, "stage": "retrying", "queue": queue}
+        return False
+    queue.pop("next_enqueue_at", None)
+    owner.status, owner.finished_at = "failed", datetime.now(UTC)
+    owner.details = {
+        **details,
+        "stage": "failed",
+        "failed_stage": details.get("stage", "queued"),
+        "queue": queue,
+    }
+    return True
+
+
+def _can_start_owner(owner, job) -> bool:
+    if not owner or owner.status not in {"queued", "retrying", "running"}:
+        return False
+    expected = str(((owner.details or {}).get("queue") or {}).get("job_id") or "")
+    return not job or not expected or job.id == expected
+
+
+def _refresh_and_assert_current_job(db, owner) -> None:
+    db.refresh(owner, with_for_update=True)
+    if owner.status in TERMINAL_OWNER_STATUSES:
+        raise StaleJobError("The database owner is already terminal.")
+    job = get_current_job()
+    expected = str(((owner.details or {}).get("queue") or {}).get("job_id") or "")
+    if job and expected and job.id != expected:
+        raise StaleJobError(f"RQ job {job.id} no longer owns this database task.")
 
 
 def dispatch_batch_window(db, batch_id: str) -> list[str]:
@@ -607,6 +813,21 @@ def dispatch_batch_window(db, batch_id: str) -> list[str]:
 def watchdog() -> dict:
     settings = get_settings()
     connection = redis.Redis.from_url(settings.redis_url)
+    lock = connection.lock(
+        WATCHDOG_LOCK_KEY, timeout=max(60, settings.task_orphan_grace_seconds)
+    )
+    if not lock.acquire(blocking=False):
+        return {"skipped": "already_running"}
+    try:
+        return _watchdog_once(connection, settings)
+    finally:
+        try:
+            lock.release()
+        except redis.exceptions.LockError:
+            pass
+
+
+def _watchdog_once(connection, settings) -> dict:
     started = {
         job_id
         for name in QUEUE_NAMES
@@ -619,41 +840,68 @@ def watchdog() -> dict:
     }
     cutoff = datetime.now(UTC) - timedelta(seconds=settings.task_orphan_grace_seconds)
     db = SessionLocal()
-    recovered, promoted, reconciled = [], [], []
+    recovered_ids, workflow_recovered_ids, enqueue_retry_ids, workflow_retry_ids = [], [], [], []
+    promoted, reconciled = [], []
     try:
         for task in db.scalars(
-            select(PaperTask).where(PaperTask.status == "running", PaperTask.updated_at < cutoff)
+            select(PaperTask)
+            .where(PaperTask.status == "running", PaperTask.updated_at < cutoff)
+            .with_for_update(skip_locked=True)
         ).all():
-            if task.task_id in started:
+            details = dict(task.details or {})
+            queue = dict(details.get("queue") or {})
+            if str(queue.get("job_id") or task.task_id) in started:
                 continue
-            task.status = "queued"
-            task.details = {
-                **dict(task.details or {}),
-                "stage": "retrying",
-                "queue": {
-                    **dict((task.details or {}).get("queue") or {}),
-                    "error_code": "ORPHAN_TASK_RECOVERED",
-                    "last_error": "Worker heartbeat disappeared; task was recovered.",
-                },
-            }
-            recovered.append((task.task_id, f"{task.task_id}-recovery-{uuid.uuid4().hex[:8]}"))
+            _recover_orphan(task, task.task_id, "task")
+            recovered_ids.append(task.task_id)
         now = datetime.now(UTC)
-        for task in db.scalars(select(PaperTask).where(PaperTask.status == "queued")).all():
-            next_retry = ((task.details or {}).get("queue") or {}).get("next_retry_at")
+        for task in db.scalars(
+            select(PaperTask).where(PaperTask.status.in_(("queued", "retrying")))
+        ).all():
+            queue = (task.details or {}).get("queue") or {}
+            job_id = str(queue.get("job_id") or task.task_id)
+            next_retry = queue.get("next_retry_at")
             if (
-                task.task_id in scheduled
+                job_id in scheduled
                 and next_retry
-                and datetime.fromisoformat(next_retry) < now - timedelta(seconds=60)
+                and _delivery_due(next_retry, now - timedelta(seconds=60))
             ):
-                scheduled[task.task_id].requeue(task.task_id)
+                scheduled[job_id].requeue(job_id)
                 promoted.append(task.task_id)
+            if _delivery_retry_due(queue, task.updated_at, now, cutoff):
+                enqueue_retry_ids.append(task.task_id)
+        for run in db.scalars(
+            select(WorkflowRun)
+            .where(WorkflowRun.status == "running", WorkflowRun.updated_at < cutoff)
+            .with_for_update(skip_locked=True)
+        ).all():
+            queue = dict((run.details or {}).get("queue") or {})
+            if str(queue.get("job_id") or run.run_id) in started:
+                continue
+            _recover_orphan(run, run.run_id, "workflow")
+            workflow_recovered_ids.append(run.run_id)
+        for run in db.scalars(
+            select(WorkflowRun).where(WorkflowRun.status.in_(("queued", "retrying")))
+        ).all():
+            queue = (run.details or {}).get("queue") or {}
+            job_id = str(queue.get("job_id") or run.run_id)
+            next_retry = queue.get("next_retry_at")
+            if (
+                job_id in scheduled
+                and next_retry
+                and _delivery_due(next_retry, now - timedelta(seconds=60))
+            ):
+                scheduled[job_id].requeue(job_id)
+                promoted.append(run.run_id)
+            if _delivery_retry_due(queue, run.updated_at, now, cutoff):
+                workflow_retry_ids.append(run.run_id)
         for batch in db.scalars(
             select(ImportBatch).where(ImportBatch.status.in_(("processing", "failed")))
         ).all():
             active_tasks = db.scalars(
                 select(PaperTask).where(
                     PaperTask.details["batch_id"].astext == batch.batch_id,
-                    PaperTask.status.in_(("queued", "running")),
+                    PaperTask.status.in_(("queued", "running", "retrying")),
                 )
             ).all()
             for task in active_tasks:
@@ -672,7 +920,7 @@ def watchdog() -> dict:
             ).all()
             counts = dict(rows)
             batch.completed_items = int(counts.get("succeeded", 0))
-            batch.failed_items = int(counts.get("failed", 0))
+            batch.failed_items = int(counts.get("failed", 0)) + int(counts.get("cancelled", 0))
             terminal = batch.completed_items + batch.failed_items
             if terminal == batch.total_items:
                 batch.status = "failed" if batch.failed_items else "succeeded"
@@ -680,54 +928,129 @@ def watchdog() -> dict:
         db.commit()
     finally:
         db.close()
-    recovered_success, interrupted = [], []
-    for task_id, job_id in recovered:
+    recovered_success, enqueue_retried = [], []
+    workflow_recovered, workflow_enqueue_retried, enqueue_failed = [], [], []
+    for task_id in [*recovered_ids, *enqueue_retry_ids]:
+        db = SessionLocal()
         try:
-            enqueue_task(task_id, job_id=job_id)
-            recovered_success.append(task_id)
-        except Exception as exc:
-            db = SessionLocal()
-            try:
-                task = db.get(PaperTask, task_id)
-                if task and task.status == "queued":
-                    task.status = "interrupted"
-                    task.finished_at = datetime.now(UTC)
-                    task.error_message = f"Worker recovery could not be queued: {exc}"
-                    task.details = {
-                        **dict(task.details or {}),
-                        "stage": "interrupted",
-                        "failed_stage": (task.details or {}).get("stage", "processing"),
-                        "queue": {
-                            **dict((task.details or {}).get("queue") or {}),
-                            "error_code": "QUEUE_UNAVAILABLE",
-                            "last_error": str(exc),
-                        },
-                    }
-                    db.commit()
-                    interrupted.append(task_id)
-            finally:
-                db.close()
+            task = db.get(PaperTask, task_id)
+            if task and task.status == "retrying":
+                enqueue_submitted_process(db, task)
+                delivery = ((task.details or {}).get("queue") or {}).get("delivery_status")
+                if delivery in {"enqueued", "started"}:
+                    target = recovered_success if task_id in recovered_ids else enqueue_retried
+                    target.append(task_id)
+                elif task.status == "failed":
+                    enqueue_failed.append(task_id)
+        finally:
+            db.close()
+    for run_id in [*workflow_recovered_ids, *workflow_retry_ids]:
+        db = SessionLocal()
+        try:
+            run = db.get(WorkflowRun, run_id)
+            if run and run.status == "retrying":
+                enqueue_submitted_workflow(db, run)
+                delivery = ((run.details or {}).get("queue") or {}).get("delivery_status")
+                if delivery in {"enqueued", "started"}:
+                    target = (
+                        workflow_recovered
+                        if run_id in workflow_recovered_ids
+                        else workflow_enqueue_retried
+                    )
+                    target.append(run_id)
+                elif run.status == "failed":
+                    enqueue_failed.append(run_id)
+        finally:
+            db.close()
     return {
         "recovered": recovered_success,
-        "interrupted": interrupted,
+        "workflow_recovered": workflow_recovered,
+        "interrupted": [],
         "promoted": promoted,
+        "enqueue_retried": enqueue_retried,
+        "workflow_enqueue_retried": workflow_enqueue_retried,
+        "enqueue_failed": enqueue_failed,
         "reconciled_batches": reconciled,
     }
 
 
+def _delivery_due(value: str, cutoff: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(value) <= cutoff
+    except (TypeError, ValueError):
+        return True
+
+
+def _delivery_retry_due(
+    queue: dict, updated_at: datetime | None, now: datetime, cutoff: datetime
+) -> bool:
+    next_enqueue = queue.get("next_enqueue_at")
+    if (
+        (
+            queue.get("delivery_status") == "retrying"
+            or queue.get("error_code") == "QUEUE_UNAVAILABLE"
+        )
+        and next_enqueue
+        and _delivery_due(next_enqueue, now)
+    ):
+        return True
+    return queue.get("delivery_status") == "pending" and bool(updated_at and updated_at <= cutoff)
+
+
+def _recover_orphan(owner, owner_id: str, kind: str) -> None:
+    details = dict(owner.details or {})
+    queue = dict(details.get("queue") or {})
+    generation = int(queue.get("recovery_generation", 0)) + 1
+    queue.update(
+        job_id=f"{owner_id}-recovery-{generation}",
+        recovery_generation=generation,
+        delivery_status="pending",
+        enqueue_attempt=0,
+        error_code=f"ORPHAN_{kind.upper()}_RECOVERED",
+        last_error=f"Worker heartbeat disappeared; {kind} was recovered.",
+    )
+    queue.pop("next_enqueue_at", None)
+    owner.status = "retrying"
+    owner.details = {**details, "stage": "retrying", "queue": queue}
+
+
+def watchdog_tick() -> dict:
+    try:
+        return watchdog()
+    except Exception as exc:
+        logger.exception("Maintenance watchdog tick failed")
+        return {"error_code": "WATCHDOG_TICK_FAILED", "error_type": type(exc).__name__}
+
+
 def ensure_maintenance_jobs() -> None:
     connection = redis.Redis.from_url(get_settings().redis_url)
+    _ensure_repeating_job(
+        connection, "maintenance_watchdog", watchdog_tick, times=525600, interval=60
+    )
+    _ensure_repeating_job(
+        connection,
+        "maintenance_provider_metrics",
+        aggregate_provider_metrics,
+        times=8760,
+        interval=3600,
+    )
+
+
+def _ensure_repeating_job(connection, job_id: str, function, *, times: int, interval: int) -> None:
     try:
-        Job.fetch("maintenance_watchdog", connection=connection)
-    except Exception:
-        Queue(MAINTENANCE_QUEUE, connection=connection).enqueue(
-            watchdog, job_id="maintenance_watchdog", repeat=Repeat(times=525600, interval=60)
-        )
+        job = Job.fetch(job_id, connection=connection)
+    except NoSuchJobError:
+        job = None
+    if job and job.get_status() in ACTIVE_JOB_STATUSES:
+        return
+    if job:
+        job.delete(remove_from_queue=True)
     try:
-        Job.fetch("maintenance_provider_metrics", connection=connection)
-    except Exception:
         Queue(MAINTENANCE_QUEUE, connection=connection).enqueue(
-            aggregate_provider_metrics,
-            job_id="maintenance_provider_metrics",
-            repeat=Repeat(times=8760, interval=3600),
+            function,
+            job_id=job_id,
+            repeat=Repeat(times=times, interval=interval),
+            unique=True,
         )
+    except DuplicateJobError:
+        pass

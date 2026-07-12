@@ -66,7 +66,11 @@ from app.services.batch_import_service import BatchImportService
 from app.services.ingestion_service import IngestionService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
 from app.services.retrieval_service import RetrievalError, RetrievalService
-from app.services.task_queue import enqueue_submitted_process, enqueue_workflow, submit_process_task
+from app.services.task_queue import (
+    enqueue_submitted_process,
+    enqueue_submitted_workflow,
+    submit_process_task,
+)
 from app.services.trace import trace_operation
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
@@ -1099,25 +1103,29 @@ def _workflow(run: WorkflowRun) -> dict:
 
 
 def _submit_workflow(workflow: str, payload: dict, request: Request, db: Session):
+    run_id = new_id("run")
     run = WorkflowRun(
-        run_id=new_id("run"),
+        run_id=run_id,
         workflow=workflow,
         status="queued",
         progress=0.0,
         request_payload=payload,
-        details={"stage": "queued", "queue": {"attempt": 0, "max_attempts": 4}},
+        details={
+            "stage": "queued",
+            "queue": {
+                "attempt": 0,
+                "max_attempts": 4,
+                "job_id": run_id,
+                "delivery_status": "pending",
+                "enqueue_attempt": 0,
+            },
+        },
     )
     db.add(run)
-    db.commit()
-    try:
-        job_id = enqueue_workflow(run.run_id)
-        run.details = {"queue": {"attempt": 0, "job_id": job_id}}
-        db.commit()
-    except Exception as exc:
-        run.status, run.error_message = "failed", f"Workflow queue unavailable: {exc}"
-        db.commit()
-        return _error(request, "BACKEND_UNAVAILABLE", run.error_message, 503)
-    return _json({"run_id": run.run_id, "workflow": workflow, "status": "queued"}, request, 202)
+    enqueue_submitted_workflow(db, run)
+    return _json(
+        {"run_id": run.run_id, "workflow": workflow, "status": run.status}, request, 202
+    )
 
 
 @router.post(

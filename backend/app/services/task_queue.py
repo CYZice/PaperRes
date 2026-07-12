@@ -9,12 +9,15 @@ from rq import Queue, Repeat, Retry, get_current_job
 from rq.exceptions import DuplicateJobError, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.registry import ScheduledJobRegistry, StartedJobRegistry
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.core.config import get_settings
 from app.core.ids import new_id
 from app.db.session import SessionLocal
 from app.models.import_batch import ImportBatch, ImportBatchItem
+from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_representation import EvidenceRepresentation
+from app.models.evidence_unit import EvidenceUnit
 from app.models.operational_control import ExecutionAttempt
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
@@ -38,6 +41,7 @@ MAINTENANCE_QUEUE = "literature-maintenance"
 QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
 PROCESS_OPERATION = "process"
 REEMBED_OPERATION = "reembed_all"
+REEMBED_PAPER_OPERATION = "reembed_paper"
 ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying", "paused")
 ACTIVE_JOB_STATUSES = {
     JobStatus.QUEUED,
@@ -118,7 +122,7 @@ def submit_embedding_rebuild(db, model: str, config_version: int) -> PaperTask:
     """Queue one full-library rebuild for a confirmed embedding model change."""
     for previous in db.scalars(
         select(PaperTask).where(
-            PaperTask.operation == REEMBED_OPERATION,
+            PaperTask.operation.in_((REEMBED_OPERATION, REEMBED_PAPER_OPERATION)),
             PaperTask.status.in_(ACTIVE_PROCESS_STATUSES),
         )
     ).all():
@@ -179,7 +183,7 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
         task = db.get(PaperTask, task_id)
         queue_name = (
             MAINTENANCE_QUEUE
-            if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION}
+            if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION, REEMBED_PAPER_OPERATION}
             else INGEST_QUEUE
         )
     finally:
@@ -377,6 +381,9 @@ def execute_task(task_id: str) -> None:
         if task.operation == REEMBED_OPERATION:
             _execute_embedding_rebuild(db, task, job)
             return
+        if task.operation == REEMBED_PAPER_OPERATION:
+            _execute_embedding_rebuild_paper(db, task, job)
+            return
         if task.operation != PROCESS_OPERATION:
             task.status = "stale"
             task.finished_at = datetime.now(UTC)
@@ -386,7 +393,7 @@ def execute_task(task_id: str) -> None:
         paper = db.get(Paper, task.paper_id)
         if not paper:
             raise RuntimeError("Task paper no longer exists.")
-        if task.status == "paused" and (task.details or {}).get("stage") == "embedding_paused":
+        if (task.details or {}).get("resume_from") == "embedding":
             _resume_embedding_task(db, task, paper)
             return
         task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
@@ -530,6 +537,8 @@ def execute_task(task_id: str) -> None:
                 details["queue"].get("next_retry_at"),
             )
             db.commit()
+            if task.operation == REEMBED_PAPER_OPERATION and not will_retry:
+                _update_embedding_rebuild_parent(db, task)
             for next_task_id in next_tasks:
                 next_task = db.get(PaperTask, next_task_id)
                 if next_task:
@@ -546,28 +555,122 @@ def _execute_embedding_rebuild(db, task: PaperTask, job) -> None:
     queue["attempt"] = int(queue.get("attempt", 0)) + 1
     queue["max_attempts"] = queue["attempt"] + int(getattr(job, "retries_left", 0) or 0)
     queue["delivery_status"] = "started"
-    details.update(stage="embedding", queue=queue)
+    details.update(stage="dispatching", queue=queue)
     task.details, task.status, task.progress, task.started_at, task.error_message = (
         details, "running", 0.01, datetime.now(UTC), None
     )
+    db.commit()
+
+    rows = db.execute(
+        select(EvidenceUnit.paper_id, EvidenceRepresentation.representation_id, EvidenceRepresentation.text_hash)
+        .join(EvidenceRepresentation, EvidenceRepresentation.evidence_id == EvidenceUnit.evidence_id)
+        .where(
+            EvidenceRepresentation.status == "success",
+            EvidenceRepresentation.is_active.is_(True),
+            EvidenceRepresentation.indexable.is_(True),
+        )
+    ).all()
+    representation_ids = [representation_id for _, representation_id, _ in rows]
+    current = {
+        item.representation_id: item for item in db.scalars(select(EvidenceEmbedding).where(
+            EvidenceEmbedding.representation_id.in_(representation_ids),
+            EvidenceEmbedding.embedding_model == (task.details or {}).get("target_model"),
+        )).all()
+    }
+    by_paper: dict[str, list[str]] = {}
+    for paper_id, representation_id, text_hash in rows:
+        item = current.get(representation_id)
+        if item and item.status == "success" and item.embedding_dim == 1024 and item.text_hash == text_hash:
+            continue
+        by_paper.setdefault(paper_id, []).append(representation_id)
+    children = []
+    for paper_id, representation_ids in by_paper.items():
+        child_id = new_id("task")
+        child = PaperTask(
+            task_id=child_id,
+            paper_id=paper_id,
+            operation=REEMBED_PAPER_OPERATION,
+            provider="admin",
+            status="queued",
+            details={
+                "stage": "queued", "parent_task_id": task.task_id,
+                "target_model": (task.details or {}).get("target_model"),
+                "representation_ids": representation_ids,
+                "queue": {"attempt": 0, "max_attempts": 4, "job_id": child_id, "delivery_status": "pending", "enqueue_attempt": 0},
+            },
+        )
+        db.add(child)
+        children.append(child)
+    task.details = {**dict(task.details or {}), "stage": "embedding", "total_papers": len(children), "completed_papers": 0, "failed_papers": 0}
+    db.commit()
+    for child in children:
+        enqueue_submitted_process(db, child)
+        if child.status in {"failed", "cancelled"}:
+            _update_embedding_rebuild_parent(db, child)
+    if not by_paper:
+        _finish_embedding_rebuild(db, task)
+
+
+def _execute_embedding_rebuild_paper(db, task: PaperTask, job) -> None:
+    details = dict(task.details or {})
+    queue = dict(details.get("queue") or {})
+    queue["attempt"] = int(queue.get("attempt", 0)) + 1
+    queue["delivery_status"] = "started"
+    task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
+    task.details = {**details, "stage": "embedding", "queue": queue}
     db.commit()
 
     def check_cancel() -> None:
         db.refresh(task)
         _check_cancel(task)
 
-    result = EmbeddingIndexService(db, get_settings()).rebuild_all(check_cancel)
+    result = EmbeddingIndexService(db, get_settings()).build_for_representation_ids(
+        list(details.get("representation_ids") or []), model=details.get("target_model"), should_cancel=check_cancel
+    )
     check_cancel()
-    task.details = {**dict(task.details or {}), "stage": "succeeded", "result": {"embedded": result.embedded_count, "skipped": result.skipped_count}}
     task.status, task.progress, task.finished_at, task.error_message = "succeeded", 1.0, datetime.now(UTC), None
+    task.details = {**dict(task.details or {}), "stage": "succeeded", "result": {"embedded": result.embedded_count, "skipped": result.skipped_count}}
     db.commit()
-    for paused in db.scalars(
-        select(PaperTask).where(PaperTask.operation == PROCESS_OPERATION, PaperTask.status == "paused")
-    ).all():
+    _update_embedding_rebuild_parent(db, task)
+
+
+def _update_embedding_rebuild_parent(db, child: PaperTask) -> None:
+    parent_id = (child.details or {}).get("parent_task_id")
+    if not parent_id:
+        return
+    parent = db.get(PaperTask, parent_id)
+    if not parent or parent.status in {"cancelled", "failed", "succeeded"}:
+        return
+    children = db.scalars(select(PaperTask).where(
+        PaperTask.operation == REEMBED_PAPER_OPERATION,
+        PaperTask.details["parent_task_id"].astext == parent_id,
+    )).all()
+    completed = sum(item.status == "succeeded" for item in children)
+    failed = sum(item.status in {"failed", "cancelled"} for item in children)
+    parent.progress = completed / len(children) if children else 1.0
+    parent.details = {**dict(parent.details or {}), "completed_papers": completed, "failed_papers": failed}
+    if failed:
+        parent.status, parent.finished_at = "failed", datetime.now(UTC)
+        parent.details = {**dict(parent.details or {}), "stage": "failed"}
+        db.commit()
+        return
+    if completed == len(children):
+        _finish_embedding_rebuild(db, parent)
+    else:
+        db.commit()
+
+
+def _finish_embedding_rebuild(db, parent: PaperTask) -> None:
+    target_model = (parent.details or {}).get("target_model")
+    db.execute(delete(EvidenceEmbedding).where(EvidenceEmbedding.embedding_model != target_model))
+    parent.status, parent.progress, parent.finished_at, parent.error_message = "succeeded", 1.0, datetime.now(UTC), None
+    parent.details = {**dict(parent.details or {}), "stage": "succeeded"}
+    db.commit()
+    for paused in db.scalars(select(PaperTask).where(PaperTask.operation == PROCESS_OPERATION, PaperTask.status == "paused")).all():
         details = dict(paused.details or {})
         queue = dict(details.get("queue") or {})
         queue.update(job_id=new_id("job"), delivery_status="pending")
-        paused.status, paused.details = "queued", {**details, "stage": "embedding_resume", "queue": queue}
+        paused.status, paused.details = "queued", {**details, "stage": "embedding_resume", "resume_from": "embedding", "queue": queue}
         enqueue_submitted_process(db, paused)
 
 
@@ -636,6 +739,16 @@ def cancel_process_task(db, task: PaperTask) -> list[str]:
     queue.pop("next_enqueue_at", None)
     task.details = {**details, "stage": "cancelled", "queue": queue}
     return _finish_batch_item(db, task, "cancelled", task.error_message)
+
+
+def cancel_embedding_rebuild(db, task: PaperTask) -> None:
+    cancel_process_task(db, task)
+    for child in db.scalars(select(PaperTask).where(
+        PaperTask.operation == REEMBED_PAPER_OPERATION,
+        PaperTask.details["parent_task_id"].astext == task.task_id,
+        PaperTask.status.in_(ACTIVE_PROCESS_STATUSES),
+    )).all():
+        cancel_process_task(db, child)
 
 
 def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> dict:

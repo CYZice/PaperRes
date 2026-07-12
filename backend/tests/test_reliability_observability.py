@@ -71,6 +71,52 @@ def test_retry_details_keep_task_queued_until_retry_is_exhausted():
     assert not _is_retryable(RuntimeError("HTTP 400 Bad Request"))
 
 
+def test_rebuild_parent_waits_for_every_paper_child(monkeypatch):
+    parent = SimpleNamespace(
+        task_id="rebuild_1",
+        status="running",
+        progress=0.0,
+        finished_at=None,
+        details={"target_model": "text-embedding-3-small"},
+    )
+    children = [
+        SimpleNamespace(status="succeeded", details={"parent_task_id": "rebuild_1"}),
+        SimpleNamespace(status="succeeded", details={"parent_task_id": "rebuild_1"}),
+        SimpleNamespace(status="running", details={"parent_task_id": "rebuild_1"}),
+    ]
+
+    class Rows:
+        def all(self):
+            return children
+
+    class Db:
+        commits = 0
+
+        def get(self, _model, task_id):
+            return parent if task_id == "rebuild_1" else None
+
+        def scalars(self, _statement):
+            return Rows()
+
+        def commit(self):
+            self.commits += 1
+
+    finished = []
+    monkeypatch.setattr(task_queue, "_finish_embedding_rebuild", lambda _db, task: finished.append(task))
+
+    task_queue._update_embedding_rebuild_parent(Db(), children[0])
+
+    assert parent.status == "running"
+    assert parent.details["completed_papers"] == 2
+    assert parent.details["failed_papers"] == 0
+    assert not finished
+
+    children[2].status = "succeeded"
+    task_queue._update_embedding_rebuild_parent(Db(), children[2])
+
+    assert finished == [parent]
+
+
 def test_enqueue_failure_is_retained_for_watchdog_recovery(monkeypatch):
     task = SimpleNamespace(
         task_id="task_1",

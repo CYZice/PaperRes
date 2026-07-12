@@ -32,6 +32,7 @@ from app.services.task_queue import (
     PROCESS_OPERATION,
     REEMBED_OPERATION,
     QUEUE_NAMES,
+    cancel_embedding_rebuild,
     cancel_process_task,
     enqueue_submitted_process,
     submit_embedding_rebuild,
@@ -592,7 +593,11 @@ def cancel_task(task_id: str, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task not found.")
     if task.operation not in {PROCESS_OPERATION, REEMBED_OPERATION}:
         raise HTTPException(status_code=409, detail="This task cannot be cancelled.")
-    next_task_ids = cancel_process_task(db, task)
+    next_task_ids = []
+    if task.operation == REEMBED_OPERATION:
+        cancel_embedding_rebuild(db, task)
+    else:
+        next_task_ids = cancel_process_task(db, task)
     _audit(db, request, "task.cancel", "task", task_id)
     db.commit()
     for next_task_id in next_task_ids:
@@ -746,7 +751,11 @@ def embedding_rebuild(db: Session = Depends(get_db)):
     )
     if not task:
         return {"task": None}
-    return {"task": {"task_id": task.task_id, "status": task.status, "progress": task.progress, "details": task.details, "error_message": task.error_message}}
+    children = db.scalars(select(PaperTask).where(
+        PaperTask.operation == REEMBED_PAPER_OPERATION,
+        PaperTask.details["parent_task_id"].astext == task.task_id,
+    )).all()
+    return {"task": {"task_id": task.task_id, "status": task.status, "progress": task.progress, "details": task.details, "error_message": task.error_message, "children": {"total": len(children), "succeeded": sum(item.status == "succeeded" for item in children), "failed": sum(item.status in {"failed", "cancelled"} for item in children)}}}
 
 
 @router.post("/embedding-rebuild/restart")

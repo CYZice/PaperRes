@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import ModelEndpointConfig, Settings
@@ -51,28 +51,28 @@ class EmbeddingIndexService:
                     setattr(error, name, getattr(exc, name))
             raise error from exc
 
-    def build_for_representation_ids(self, representation_ids: list[str], force_rebuild: bool = False) -> EmbeddingBuildResult:
-        reps = self.db.scalars(select(EvidenceRepresentation).where(EvidenceRepresentation.representation_id.in_(list(dict.fromkeys(representation_ids))))).all()
-        return self._embed(reps, "", force_rebuild)
-
-    def rebuild_all(self, should_cancel=None) -> EmbeddingBuildResult:
+    def build_for_representation_ids(
+        self, representation_ids: list[str], *, model: str | None = None, should_cancel=None
+    ) -> EmbeddingBuildResult:
         reps = self.db.scalars(select(EvidenceRepresentation).where(
+            EvidenceRepresentation.representation_id.in_(list(dict.fromkeys(representation_ids))),
             EvidenceRepresentation.status == "success",
             EvidenceRepresentation.is_active.is_(True),
             EvidenceRepresentation.indexable.is_(True),
         )).all()
-        if should_cancel:
-            should_cancel()
-        self.db.execute(delete(EvidenceEmbedding))
-        self.db.commit()
-        return self._embed(reps, "", True, should_cancel)
+        return self._embed(reps, "", False, should_cancel, model)
 
-    def _embed(self, reps: list[EvidenceRepresentation], paper_id: str, force: bool, should_cancel=None) -> EmbeddingBuildResult:
+    def _embed(
+        self, reps: list[EvidenceRepresentation], paper_id: str, force: bool,
+        should_cancel=None, model_override: str | None = None,
+    ) -> EmbeddingBuildResult:
         if not reps: return EmbeddingBuildResult(paper_id, 0, 0)
         resolver = getattr(self.model_gateway, "resolve_embedding_endpoint", None)
         endpoint = resolver(self.settings.embedding_model) if callable(resolver) else ModelEndpointConfig(
             role="embedding", model=runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
         )
+        if model_override:
+            endpoint = endpoint.model_copy(update={"model": model_override})
         model = endpoint.model
         current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == model)).all()}
         targets = [rep for rep in reps if force or not self._fresh(current.get(rep.representation_id), rep)]

@@ -21,7 +21,10 @@ class ModelEndpointConfig(BaseModel):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="forbid")
+    # Model API keys are deliberately not settings.  Retain ``extra=ignore`` so
+    # existing local .env files with retired *_API_KEY entries keep working but
+    # cannot affect runtime provider authentication.
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "Literature KB"
     app_version: str = "0.1.0"
@@ -45,36 +48,32 @@ class Settings(BaseSettings):
     app_env: str = "development"
     embedding_provider: str = "dashscope"
     embedding_base_url: str | None = None
-    embedding_api_key: str | None = None
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1024
     embedding_timeout_seconds: int = 60
     paper_search_semantic_timeout_seconds: int = 1
     model_retry_max_attempts: int = 3
     workflow_job_timeout_seconds: int = 900
+    ingest_job_timeout_seconds: int = 7200
 
     structured_provider: str = "dashscope"
     structured_base_url: str | None = None
-    structured_api_key: str | None = None
     structured_model: str = "qwen3.7-plus"
     structured_timeout_seconds: int = 180
     structured_stream: bool = True
 
     llm_provider: str = "dashscope"
     llm_base_url: str | None = None
-    llm_api_key: str | None = None
     llm_model: str = "qwen3.7-plus"
     llm_timeout_seconds: int = 180
     llm_stream: bool = True
 
     vision_provider: str = "dashscope"
     vision_base_url: str | None = None
-    vision_api_key: str | None = None
     vision_model: str = "gemini-3.5-flash"
 
     rerank_provider: str = "dashscope"
     rerank_base_url: str | None = None
-    rerank_api_key: str | None = None
     rerank_model: str = "qwen3-rerank"
     rerank_enabled: bool = False
     rerank_timeout_seconds: int = 60
@@ -110,7 +109,6 @@ class Settings(BaseSettings):
             role="embedding",
             provider=self.embedding_provider,
             base_url=self.embedding_base_url,
-            api_key=self.embedding_api_key,
             model=self.embedding_model,
             timeout_seconds=self.embedding_timeout_seconds,
         )
@@ -121,7 +119,6 @@ class Settings(BaseSettings):
             role="structured",
             provider=self.structured_provider,
             base_url=self.structured_base_url,
-            api_key=self.structured_api_key,
             model=self.structured_model,
             timeout_seconds=self.structured_timeout_seconds,
         )
@@ -132,7 +129,6 @@ class Settings(BaseSettings):
             role="llm",
             provider=self.llm_provider,
             base_url=self.llm_base_url,
-            api_key=self.llm_api_key,
             model=self.llm_model,
             timeout_seconds=self.llm_timeout_seconds,
         )
@@ -143,7 +139,6 @@ class Settings(BaseSettings):
             role="vision",
             provider=self.vision_provider,
             base_url=self.vision_base_url,
-            api_key=self.vision_api_key,
             model=self.vision_model,
             timeout_seconds=self.llm_timeout_seconds,
         )
@@ -154,7 +149,6 @@ class Settings(BaseSettings):
             role="rerank",
             provider=self.rerank_provider,
             base_url=self.rerank_base_url,
-            api_key=self.rerank_api_key,
             model=self.rerank_model,
             enabled=self.rerank_enabled,
             timeout_seconds=self.rerank_timeout_seconds,
@@ -171,18 +165,9 @@ class Settings(BaseSettings):
         ]
 
     def validate_runtime_config(self) -> None:
-        """Reject test doubles and incomplete provider settings outside tests."""
+        """Validate static runtime settings; provider credentials live in the database."""
         if self.embedding_dimension != 1024:
             raise ValueError("EMBEDDING_DIMENSION must be 1024 for the current pgvector schema.")
-        if self.app_env.lower() == "test":
-            return
-        for endpoint in self.model_endpoints:
-            if not endpoint.enabled:
-                continue
-            if endpoint.provider.lower() == "fake":
-                raise ValueError(f"{endpoint.role} provider cannot be fake outside tests.")
-            if not endpoint.base_url or not endpoint.api_key:
-                raise ValueError(f"{endpoint.role} provider requires base_url and api_key.")
 
 
 @lru_cache

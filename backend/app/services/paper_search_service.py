@@ -15,7 +15,12 @@ from app.models.paper_content import PaperContent
 from app.models.paper_identifier import PaperIdentifier
 from app.models.paper_search_document import PaperSearchDocument
 from app.schemas.v1 import PaperFilters, PaperSearchRequest
-from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.model_gateway import (
+    ModelGateway,
+    ModelGatewayError,
+    get_model_gateway,
+    runtime_model_name,
+)
 
 INDEX_VERSION = "v1"
 
@@ -99,13 +104,15 @@ class PaperSearchIndexService:
         self.db.flush()
         if include_embedding and raw:
             try:
-                vector = get_model_gateway(self.settings).embed_texts(
+                gateway = get_model_gateway(self.settings)
+                vector = gateway.embed_texts(
                     ["\n".join((paper.title or "", paper.abstract or "", keywords))]
                 )[0]
                 if len(vector) == 1024:
+                    model = runtime_model_name(gateway, "embedding", self.settings.embedding_model)
                     document.embedding, document.embedding_model = (
                         vector,
-                        self.settings.embedding_model,
+                        model,
                     )
             except (ModelGatewayError, IndexError, ValueError):
                 pass

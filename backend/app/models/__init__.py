@@ -10,11 +10,9 @@ from app.models.operational_control import (
     EvidenceJudgement,
     ExecutionAttempt,
     ProviderCallEvent,
-    ProviderChannel,
     ProviderConfig,
     ProviderCredential,
     ProviderMetricHourly,
-    ProviderRoleBinding,
 )
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
@@ -44,9 +42,7 @@ __all__ = [
     "EvidenceJudgement",
     "ExecutionAttempt",
     "ProviderCallEvent",
-    "ProviderChannel",
     "ProviderConfig",
     "ProviderCredential",
     "ProviderMetricHourly",
-    "ProviderRoleBinding",
 ]

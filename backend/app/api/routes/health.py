@@ -5,10 +5,11 @@ from time import perf_counter
 import redis
 import requests
 from fastapi import APIRouter
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 
 from app.core.config import get_settings
-from app.db.session import engine
+from app.db.session import SessionLocal, engine
+from app.models.operational_control import ProviderConfig, ProviderCredential
 from app.schemas.v1 import HealthResponse, SystemHealthResponse
 from rq.registry import ScheduledJobRegistry
 from app.services.task_queue import QUEUE_NAMES
@@ -73,19 +74,47 @@ def system_health() -> dict:
         pending = {name for future, name in futures.items() if not future.done()}
         checks.extend({"name": name, "status": "unavailable", "latency_ms": 2500, "detail": "health check timeout"} for name in pending)
         executor.shutdown(wait=False, cancel_futures=True)
-    configured = all(
-        endpoint.provider != "fake" and endpoint.base_url and endpoint.api_key
-        for endpoint in settings.model_endpoints
-        if endpoint.enabled
-    )
-    checks.append(
-        {
-            "name": "model_gateway",
-            "status": "healthy" if configured else "not_configured",
-            "latency_ms": 0,
-            "detail": "real providers configured" if configured else "one or more enabled real model endpoints are incomplete",
-        }
-    )
+    def model_gateway_check() -> dict:
+        required_roles = {"embedding", "structured", "llm", "vision"}
+        db = SessionLocal()
+        try:
+            configs = {
+                row.role: row
+                for row in db.scalars(select(ProviderConfig)).all()
+            }
+            required_roles.update(
+                role for role, row in configs.items() if role == "rerank" and row.enabled
+            )
+            missing = []
+            for role in sorted(required_roles):
+                config = configs.get(role)
+                key_count = (
+                    db.scalar(
+                        select(func.count())
+                        .select_from(ProviderCredential)
+                        .where(
+                            ProviderCredential.provider_config_id == config.provider_config_id,
+                            ProviderCredential.status == "active",
+                        )
+                    )
+                    if config
+                    else 0
+                )
+                if not config or not config.enabled or not config.base_url or not key_count:
+                    missing.append(role)
+            return {"configured": not missing, "missing_roles": missing}
+        finally:
+            db.close()
+
+    gateway = _component("model_gateway", model_gateway_check)
+    if gateway["status"] == "healthy":
+        gateway["status"] = "healthy" if gateway["detail"]["configured"] else "not_configured"
+        gateway["detail"] = (
+            "all required roles have an enabled database configuration and active key"
+            if gateway["status"] == "healthy"
+            else f"database configuration required for: {', '.join(gateway['detail']['missing_roles'])}"
+        )
+    checks.append(gateway)
     connection = redis.Redis.from_url(settings.redis_url)
     overdue = sum(len(ScheduledJobRegistry(name, connection=connection).get_expired_job_ids()) for name in QUEUE_NAMES)
     scheduled = sum(len(ScheduledJobRegistry(name, connection=connection).get_job_ids()) for name in QUEUE_NAMES)

@@ -20,11 +20,9 @@ from app.core.ids import new_id
 from app.db.session import SessionLocal
 from app.models.operational_control import (
     ProviderCallEvent,
-    ProviderChannel,
     ProviderConfig,
     ProviderCredential,
     ProviderMetricHourly,
-    ProviderRoleBinding,
 )
 from app.services.trace import get_current_trace
 
@@ -101,13 +99,56 @@ class ProviderControlService:
         self.redis = redis.Redis.from_url(settings.redis_url)
         self.cipher = SecretCipher(settings.admin_secrets_master_key)
 
-    def resolve_endpoint(self, role: str, exclude: set[str] | None = None) -> ModelEndpointConfig:
-        fallback = getattr(self.settings, f"{role}_endpoint")
+    def resolve_config(self, role: str) -> ModelEndpointConfig:
         db = SessionLocal()
         try:
             config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
             if config is None:
-                return self._env_endpoint(fallback)
+                raise ProviderError(
+                    f"Provider configuration is required for {role}.",
+                    role=role,
+                    provider="database",
+                    error_code="PROVIDER_CONFIGURATION_REQUIRED",
+                    retryable=False,
+                )
+            return ModelEndpointConfig(
+                role=role,
+                provider=config.provider,
+                base_url=config.base_url,
+                model=config.model,
+                enabled=config.enabled,
+                timeout_seconds=config.timeout_seconds,
+                max_concurrency=config.max_concurrency,
+                rpm_limit=config.rpm_limit,
+                tpm_limit=config.tpm_limit,
+                breaker_threshold=config.breaker_threshold,
+                breaker_cooldown_seconds=config.breaker_cooldown_seconds,
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ProviderError(
+                f"Provider configuration is unavailable for {role}.",
+                role=role,
+                provider="database",
+                error_code="PROVIDER_CONFIGURATION_UNAVAILABLE",
+                retryable=True,
+                retry_after=60,
+            ) from exc
+        finally:
+            db.close()
+
+    def resolve_endpoint(self, role: str, exclude: set[str] | None = None) -> ModelEndpointConfig:
+        db = SessionLocal()
+        try:
+            config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
+            if config is None:
+                raise ProviderError(
+                    f"Provider configuration is required for {role}.",
+                    role=role,
+                    provider="database",
+                    error_code="PROVIDER_CONFIGURATION_REQUIRED",
+                    retryable=False,
+                )
             endpoint = ModelEndpointConfig(
                 role=role,
                 provider=config.provider,
@@ -162,23 +203,13 @@ class ProviderControlService:
             raise ProviderError(
                 f"Provider configuration is unavailable for {role}.",
                 role=role,
-                provider=fallback.provider,
+                provider="database",
                 error_code="PROVIDER_CONFIGURATION_UNAVAILABLE",
                 retryable=True,
                 retry_after=60,
             ) from exc
         finally:
             db.close()
-
-    def _env_endpoint(self, endpoint: ModelEndpointConfig) -> ModelEndpointConfig:
-        result = endpoint.model_copy(deep=True)
-        result.credential_id = f"env:{endpoint.role}"
-        result.max_concurrency = 2 if endpoint.role in {"embedding", "rerank"} else 1
-        return result
-
-    def _env_cooling(self, role: str) -> bool:
-        value = self.redis.get(f"provider:cooldown:env:{role}")
-        return bool(value and float(value) > time.time())
 
     @contextmanager
     def lease(self, endpoint: ModelEndpointConfig, estimated_tokens: int = 0):
@@ -242,7 +273,7 @@ class ProviderControlService:
 
     def report_success(self, endpoint: ModelEndpointConfig) -> None:
         self.redis.delete(f"provider:failures:{endpoint.role}")
-        if endpoint.credential_id and not endpoint.credential_id.startswith("env:"):
+        if endpoint.credential_id:
             db = SessionLocal()
             try:
                 credential = db.get(ProviderCredential, endpoint.credential_id)
@@ -265,14 +296,6 @@ class ProviderControlService:
                 f"provider:breaker:{endpoint.role}", endpoint.breaker_cooldown_seconds, "1"
             )
         delay = error.retry_after or (60 if error.http_status == 429 else 0)
-        if endpoint.credential_id and endpoint.credential_id.startswith("env:"):
-            if delay:
-                self.redis.setex(
-                    f"provider:cooldown:{endpoint.credential_id}",
-                    max(1, int(delay)),
-                    str(time.time() + delay),
-                )
-            return
         db = SessionLocal()
         try:
             credential = (

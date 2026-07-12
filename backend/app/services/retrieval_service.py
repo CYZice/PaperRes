@@ -14,7 +14,12 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.schemas.v1 import EvidenceSearchRequest
 from app.services.embedding_index_service import VECTOR_DIMENSION
-from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.model_gateway import (
+    ModelGateway,
+    ModelGatewayError,
+    get_model_gateway,
+    runtime_model_name,
+)
 from app.services.paper_search_service import search_terms
 
 
@@ -188,6 +193,7 @@ class RetrievalService:
         vectors = self.model_gateway.embed_texts([query])
         if len(vectors) != 1 or len(vectors[0]) != VECTOR_DIMENSION:
             raise RetrievalBackendError("embedding backend returned an invalid query vector")
+        model = runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
         distance = EvidenceEmbedding.embedding.l2_distance(vectors[0]).label("distance")
         statement = (
             self._base_statement()
@@ -196,7 +202,7 @@ class RetrievalService:
                 EvidenceEmbedding,
                 EvidenceEmbedding.representation_id == EvidenceRepresentation.representation_id,
             )
-            .where(EvidenceEmbedding.embedding_model == self.settings.embedding_model)
+            .where(EvidenceEmbedding.embedding_model == model)
             .where(EvidenceEmbedding.status == "success")
             .where(EvidenceEmbedding.embedding_dim == VECTOR_DIMENSION)
             .where(EvidenceEmbedding.text_hash == EvidenceRepresentation.text_hash)

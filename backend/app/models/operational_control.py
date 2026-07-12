@@ -40,50 +40,15 @@ class ProviderConfig(Base):
     )
 
 
-class ProviderChannel(Base):
-    __tablename__ = "provider_channels"
-
-    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
-    provider: Mapped[str] = mapped_column(String(50), nullable=False)
-    base_url: Mapped[str] = mapped_column(Text, nullable=False)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    config_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
-
-
-class ProviderRoleBinding(Base):
-    __tablename__ = "provider_role_bindings"
-
-    binding_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    channel_id: Mapped[str] = mapped_column(ForeignKey("provider_channels.channel_id"), index=True)
-    role: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
-    model: Mapped[str] = mapped_column(String(200), nullable=False)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
-    max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    rpm_limit: Mapped[int | None] = mapped_column(Integer)
-    tpm_limit: Mapped[int | None] = mapped_column(Integer)
-    breaker_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
-    breaker_cooldown_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
-
-
 class ProviderCredential(Base):
     __tablename__ = "provider_credentials"
     __table_args__ = (
         UniqueConstraint("provider_config_id", "alias", name="uq_provider_credential_alias"),
-        UniqueConstraint("channel_id", "alias", name="uq_provider_credential_channel_alias"),
     )
 
     credential_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    provider_config_id: Mapped[str | None] = mapped_column(
-        ForeignKey("provider_configs.provider_config_id"), index=True
-    )
-    channel_id: Mapped[str | None] = mapped_column(
-        ForeignKey("provider_channels.channel_id"), index=True
+    provider_config_id: Mapped[str] = mapped_column(
+        ForeignKey("provider_configs.provider_config_id"), index=True, nullable=False
     )
     alias: Mapped[str] = mapped_column(String(100), nullable=False)
     encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)

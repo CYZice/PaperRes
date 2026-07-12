@@ -1,19 +1,20 @@
 import base64
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.api.routes import admin
 from app.core.config import Settings
 from app.models.operational_control import (
-    ProviderChannel,
     ProviderConfig,
     ProviderCredential,
-    ProviderRoleBinding,
+    ProviderCallEvent,
 )
+from app.services import provider_control_service
+from app.services.provider_control_service import ProviderControlService, ProviderError
 
 
 class RedisStub:
@@ -26,9 +27,8 @@ def db():
     engine = create_engine("sqlite://")
     for table in (
         ProviderConfig.__table__,
-        ProviderChannel.__table__,
-        ProviderRoleBinding.__table__,
         ProviderCredential.__table__,
+        ProviderCallEvent.__table__,
     ):
         table.create(engine)
     with Session(engine) as session:
@@ -40,41 +40,78 @@ def settings(master_key: bool = True) -> Settings:
     return Settings(app_env="test", admin_secrets_master_key=key)
 
 
-def test_channel_creation_shares_one_key_across_roles(db, monkeypatch):
-    monkeypatch.setattr(admin, "get_settings", settings)
-    monkeypatch.setattr(admin, "_connection", RedisStub)
-    monkeypatch.setattr(admin, "_audit", lambda *_args, **_kwargs: None)
-    body = admin.ChannelCreate(
-        name="DashScope",
-        base_url="https://example.test/v1",
-        roles=[
-            admin.ChannelRole(role="embedding", model="embed"),
-            admin.ChannelRole(role="rerank", model="rerank", timeout_seconds=2),
-        ],
-        keys=[admin.CredentialCreate(alias="primary", api_key="sk-test-key")],
+def test_provider_channel_routes_are_removed():
+    source = (Path(__file__).parents[1] / "app" / "api" / "routes" / "admin.py").read_text(
+        encoding="utf-8"
     )
 
-    result = admin.create_provider_channel(body, SimpleNamespace(headers={}), db)
-
-    channel = db.scalar(select(ProviderChannel))
-    credential = db.scalar(select(ProviderCredential))
-    assert result["key_count"] == 1
-    assert {item["role"] for item in result["roles"]} == {"embedding", "rerank"}
-    assert credential.channel_id == channel.channel_id
-    assert credential.provider_config_id is None
-    assert "sk-test-key" not in str(result)
+    assert "/provider-channels" not in source
 
 
-def test_channel_key_storage_requires_master_key(db, monkeypatch):
-    monkeypatch.setattr(admin, "get_settings", lambda: settings(False))
+def test_provider_credentials_require_a_role_config():
+    assert ProviderCredential.__table__.c.provider_config_id.nullable is False
 
-    with pytest.raises(HTTPException) as raised:
-        admin._add_channel_key(
-            db, "channel_1", admin.CredentialCreate(alias="primary", api_key="sk-test-key")
+
+def test_unconfigured_roles_never_report_or_read_environment_keys(db, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-retired-environment-key")
+
+    provider = next(item for item in admin.providers(db)["items"] if item["role"] == "embedding")
+    keys = admin.provider_keys("embedding", db)
+
+    assert provider["source"] == "unconfigured"
+    assert provider["key_mode"] == "none"
+    assert provider["key_count"] == 0
+    assert "env_key_configured" not in provider
+    assert keys == {"items": [], "source": "unconfigured"}
+
+
+def test_resolve_endpoint_requires_a_database_configuration(monkeypatch):
+    class EmptyDb:
+        def scalar(self, _query):
+            return None
+
+        def close(self):
+            pass
+
+    class RedisStub:
+        pass
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sk-retired-environment-key")
+    monkeypatch.setattr(provider_control_service, "SessionLocal", EmptyDb)
+    monkeypatch.setattr(provider_control_service.redis.Redis, "from_url", lambda _url: RedisStub())
+    service = ProviderControlService(Settings(app_env="test"))
+
+    with pytest.raises(ProviderError) as exc:
+        service.resolve_endpoint("embedding")
+
+    assert exc.value.error_code == "PROVIDER_CONFIGURATION_REQUIRED"
+    assert exc.value.retryable is False
+
+
+def test_resolve_config_reads_model_without_requiring_keys(db, monkeypatch):
+    db.add(
+        ProviderConfig(
+            provider_config_id="provider_embedding",
+            role="embedding",
+            provider="dashscope",
+            base_url="https://example.test/v1",
+            model="admin-embed-model",
+            timeout_seconds=60,
+            max_concurrency=1,
+            breaker_threshold=5,
+            breaker_cooldown_seconds=60,
         )
+    )
+    db.commit()
 
-    assert raised.value.status_code == 503
-    assert raised.value.detail["code"] == "ADMIN_MASTER_KEY_NOT_CONFIGURED"
+    monkeypatch.setattr(provider_control_service, "SessionLocal", lambda: db)
+    monkeypatch.setattr(provider_control_service.redis.Redis, "from_url", lambda _url: RedisStub())
+    service = ProviderControlService(Settings(app_env="test"))
+
+    config = service.resolve_config("embedding")
+
+    assert config.model == "admin-embed-model"
+    assert config.api_key is None
 
 
 def test_same_key_can_be_added_to_independent_role_pools(db, monkeypatch):

@@ -1,0 +1,135 @@
+from types import SimpleNamespace
+
+from app.core.config import Settings
+from app.models.paper import Paper
+from app.models.paper_content import PaperContent
+from app.schemas.v1 import EvidenceSearchRequest
+from app.services.embedding_index_service import EmbeddingIndexService, VECTOR_DIMENSION
+from app.services.retrieval_service import RetrievalService
+from app.services.workflow_service import EvidencePackWorkflow
+
+
+class Result:
+    def __init__(self, rows=None):
+        self.rows = rows or []
+
+    def all(self):
+        return self.rows
+
+
+class ConfiguredGateway:
+    def __init__(self, embedding_model="admin-embed-model", structured_model="admin-structured-model"):
+        self.embedding_model = embedding_model
+        self.structured_model = structured_model
+
+    def configured_model(self, role: str, fallback: str) -> str:
+        return self.embedding_model if role == "embedding" else self.structured_model
+
+    def embed_texts(self, texts):
+        return [[0.0] * VECTOR_DIMENSION for _ in texts]
+
+    def complete_json(self, *_args):
+        return {
+            "items": [
+                {
+                    "evidence_id": "ev_1",
+                    "verdict": "supported",
+                    "confidence": 1.0,
+                    "reason": "direct",
+                }
+            ]
+        }
+
+
+def test_embedding_index_records_configured_embedding_model():
+    added = []
+
+    class Db:
+        def scalars(self, _statement):
+            return Result()
+
+        def add(self, item):
+            added.append(item)
+
+        def delete(self, _item):
+            pass
+
+        def commit(self):
+            pass
+
+    service = EmbeddingIndexService(
+        Db(), Settings(app_env="test", embedding_model="settings-embed"), ConfiguredGateway()
+    )
+    rep = SimpleNamespace(representation_id="repr_1", text="quote", text_hash="hash")
+
+    service._embed([rep], "paper_1", False)
+
+    assert added[0].embedding_model == "admin-embed-model"
+
+
+def test_dense_retrieval_filters_by_configured_embedding_model():
+    class Db:
+        statement = None
+
+        def execute(self, statement):
+            self.statement = statement
+            return Result()
+
+    db = Db()
+    service = RetrievalService(db, Settings(app_env="test", embedding_model="settings-embed"), ConfiguredGateway())
+
+    service._dense("query", EvidenceSearchRequest(query="query", scope={}, filters={}), 5)
+
+    assert "admin-embed-model" in db.statement.compile().params.values()
+
+
+def test_workflow_judgement_cache_uses_configured_structured_model():
+    added = []
+
+    class Db:
+        def scalar(self, _statement):
+            return None
+
+        def get(self, model, _key):
+            if model is Paper:
+                return SimpleNamespace(
+                    paper_id="paper_1", title="Paper", year=2025, doi=None, venue=None
+                )
+            if model is PaperContent:
+                return None
+            return None
+
+        def scalars(self, _statement):
+            return Result()
+
+        def add(self, item):
+            added.append(item)
+
+        def commit(self):
+            pass
+
+    evidence = SimpleNamespace(
+        evidence_id="ev_1",
+        paper_id="paper_1",
+        raw_content="raw",
+        asset_ids=[],
+        page=1,
+        bbox=None,
+        coordinate_space=None,
+        char_start=None,
+        char_end=None,
+        section_title="Results",
+        section_type="body",
+    )
+    candidate = SimpleNamespace(
+        evidence=evidence,
+        representation=SimpleNamespace(text="Evidence text"),
+        score=0.9,
+    )
+    workflow = EvidencePackWorkflow(
+        Db(), Settings(app_env="test", structured_model="settings-structured"), ConfiguredGateway()
+    )
+
+    workflow._judge_batch("claim", [candidate])
+
+    assert added[0].model == "admin-structured-model"

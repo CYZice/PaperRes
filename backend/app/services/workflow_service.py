@@ -17,7 +17,7 @@ from app.models.paper_content import PaperContent
 from app.models.resource_asset import ResourceAsset
 from app.models.operational_control import EvidenceJudgement
 from app.schemas.v1 import EvidenceFilters, EvidenceScope, EvidenceSearchRequest, WorkflowClaim
-from app.services.model_gateway import ModelGateway, get_model_gateway
+from app.services.model_gateway import ModelGateway, get_model_gateway, runtime_model_name
 from app.services.retrieval_service import RetrievalService
 
 
@@ -76,7 +76,7 @@ class EvidencePackWorkflow:
 
     def _judge_batch(self, claim: str, candidates) -> list[dict]:
         prepared, verdicts, missing = [], {}, []
-        model = self.settings.structured_model
+        model = runtime_model_name(self.gateway, "structured", self.settings.structured_model)
         for candidate in candidates:
             evidence = candidate.evidence
             content_hash = sha256(candidate.representation.text.encode()).hexdigest()

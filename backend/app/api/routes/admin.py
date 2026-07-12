@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from rq import Queue, Worker
 from rq.job import Job
 from rq.registry import FailedJobRegistry, ScheduledJobRegistry, StartedJobRegistry
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,10 +22,8 @@ from app.models.operational_control import (
     ConfigAuditLog,
     ExecutionAttempt,
     ProviderCallEvent,
-    ProviderChannel,
     ProviderConfig,
     ProviderCredential,
-    ProviderRoleBinding,
 )
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
@@ -41,6 +39,13 @@ from app.services.task_queue import (
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
 ROLES = {"embedding", "structured", "llm", "vision", "rerank"}
+ROLE_DEFAULT_MODELS = {
+    "embedding": "text-embedding-v4",
+    "structured": "qwen-plus",
+    "llm": "qwen-plus",
+    "vision": "qwen-vl-plus",
+    "rerank": "qwen3-rerank",
+}
 RETRYABLE_TERMINAL_STATUSES = {"failed", "interrupted", "cancelled"}
 
 
@@ -73,40 +78,6 @@ class ProviderSetup(ProviderPatch):
     """Save a role configuration and its initial/additional keys as one transaction."""
 
     keys: list[CredentialCreate] = Field(default_factory=list, max_length=100)
-
-
-class ChannelRole(BaseModel):
-    role: str
-    model: str = Field(min_length=1, max_length=200)
-    enabled: bool = True
-    timeout_seconds: int = Field(default=60, ge=1, le=1800)
-    max_concurrency: int = Field(default=1, ge=1, le=100)
-    rpm_limit: int | None = Field(default=None, ge=1)
-    tpm_limit: int | None = Field(default=None, ge=1)
-    breaker_threshold: int = Field(default=5, ge=1, le=100)
-    breaker_cooldown_seconds: int = Field(default=60, ge=1, le=3600)
-
-
-class ChannelCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-    provider: str = "dashscope"
-    base_url: str = Field(min_length=8)
-    enabled: bool = True
-    roles: list[ChannelRole] = Field(min_length=1)
-    keys: list[CredentialCreate] = Field(default_factory=list)
-
-
-class ChannelPatch(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=100)
-    provider: str | None = None
-    base_url: str | None = Field(default=None, min_length=8)
-    enabled: bool | None = None
-    roles: list[ChannelRole] | None = None
-
-
-class ChannelTest(BaseModel):
-    role: str
-    credential_id: str
 
 
 class BulkTaskRetry(BaseModel):
@@ -191,91 +162,6 @@ def _latest_process_task(db: Session, paper_id: str) -> PaperTask | None:
         .order_by(PaperTask.created_at.desc())
         .limit(1)
     )
-
-
-def _channel(db: Session, row: ProviderChannel) -> dict:
-    bindings = db.scalars(
-        select(ProviderRoleBinding)
-        .where(ProviderRoleBinding.channel_id == row.channel_id)
-        .order_by(ProviderRoleBinding.role)
-    ).all()
-    key_count = int(
-        db.scalar(
-            select(func.count())
-            .select_from(ProviderCredential)
-            .where(ProviderCredential.channel_id == row.channel_id)
-        )
-        or 0
-    )
-    return {
-        "channel_id": row.channel_id,
-        "name": row.name,
-        "provider": row.provider,
-        "base_url": row.base_url,
-        "enabled": row.enabled,
-        "config_version": row.config_version,
-        "roles": [
-            {
-                column.name: getattr(binding, column.name)
-                for column in ProviderRoleBinding.__table__.columns
-                if column.name not in {"binding_id", "channel_id"}
-            }
-            for binding in bindings
-        ],
-        "key_count": key_count,
-        "created_at": row.created_at,
-        "updated_at": row.updated_at,
-    }
-
-
-def _validate_roles(roles: list[ChannelRole]) -> None:
-    values = [item.role for item in roles]
-    invalid = sorted(set(values) - ROLES)
-    if invalid:
-        raise HTTPException(status_code=400, detail=f"Unknown roles: {', '.join(invalid)}")
-    if len(values) != len(set(values)):
-        raise HTTPException(status_code=400, detail="Channel roles must be unique.")
-
-
-def _add_channel_bindings(db: Session, channel_id: str, roles: list[ChannelRole]) -> None:
-    _validate_roles(roles)
-    occupied = db.scalars(
-        select(ProviderRoleBinding.role).where(
-            ProviderRoleBinding.role.in_([item.role for item in roles])
-        )
-    ).all()
-    if occupied:
-        raise HTTPException(
-            status_code=409, detail=f"Roles already assigned: {', '.join(sorted(occupied))}"
-        )
-    for item in roles:
-        db.add(
-            ProviderRoleBinding(
-                binding_id=new_id("binding"), channel_id=channel_id, **item.model_dump()
-            )
-        )
-
-
-def _add_channel_key(db: Session, channel_id: str, body: CredentialCreate) -> ProviderCredential:
-    control = ProviderControlService(get_settings())
-    try:
-        encrypted = control.cipher.encrypt(body.api_key)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=503, detail={"code": "ADMIN_MASTER_KEY_NOT_CONFIGURED", "message": str(exc)}
-        ) from exc
-    row = ProviderCredential(
-        credential_id=new_id("credential"),
-        channel_id=channel_id,
-        provider_config_id=None,
-        alias=body.alias,
-        encrypted_api_key=encrypted,
-        key_suffix=body.api_key[-4:],
-        key_fingerprint=control.fingerprint(body.api_key),
-        weight=body.weight,
-    )
-    db.add(row)
-    return row
 
 
 def _audit(
@@ -723,223 +609,12 @@ def reconcile_task(task_id: str, request: Request, db: Session = Depends(get_db)
     return {"task_id": task_id, **result}
 
 
-@router.get("/provider-channels")
-def provider_channels(db: Session = Depends(get_db)):
-    rows = db.scalars(
-        select(ProviderChannel).order_by(ProviderChannel.created_at, ProviderChannel.channel_id)
-    ).all()
-    return {
-        "items": [_channel(db, row) for row in rows],
-        "secrets_ready": bool(get_settings().admin_secrets_master_key),
-    }
-
-
-@router.post("/provider-channels", status_code=201)
-def create_provider_channel(body: ChannelCreate, request: Request, db: Session = Depends(get_db)):
-    if body.provider.lower() != "dashscope":
-        raise HTTPException(status_code=400, detail="Only dashscope channels are implemented.")
-    if not body.base_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="base_url must use http or https.")
-    channel = ProviderChannel(
-        channel_id=new_id("channel"),
-        name=body.name,
-        provider=body.provider,
-        base_url=body.base_url.rstrip("/"),
-        enabled=body.enabled,
-    )
-    try:
-        db.add(channel)
-        db.flush()
-        _add_channel_bindings(db, channel.channel_id, body.roles)
-        credentials = [_add_channel_key(db, channel.channel_id, item) for item in body.keys]
-        _audit(
-            db,
-            request,
-            "channel.create",
-            "provider_channel",
-            channel.channel_id,
-            {
-                "name": channel.name,
-                "roles": [item.role for item in body.roles],
-                "keys": [
-                    {"alias": item.alias, "key_suffix": item.api_key[-4:]} for item in body.keys
-                ],
-            },
-        )
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=409, detail="Channel name, role, key, or alias already exists."
-        ) from exc
-    _connection().incr("provider:config:version")
-    return {**_channel(db, channel), "keys": [_credential(item) for item in credentials]}
-
-
-@router.get("/provider-channels/{channel_id}")
-def get_provider_channel(channel_id: str, db: Session = Depends(get_db)):
-    row = db.get(ProviderChannel, channel_id)
-    if not row:
-        raise HTTPException(status_code=404, detail="Provider channel not found.")
-    return _channel(db, row)
-
-
-@router.patch("/provider-channels/{channel_id}")
-def update_provider_channel(
-    channel_id: str, body: ChannelPatch, request: Request, db: Session = Depends(get_db)
-):
-    row = db.get(ProviderChannel, channel_id)
-    if not row:
-        raise HTTPException(status_code=404, detail="Provider channel not found.")
-    values = body.model_dump(exclude_unset=True, exclude={"roles"})
-    if values.get("base_url") and not values["base_url"].startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="base_url must use http or https.")
-    for key, value in values.items():
-        setattr(row, key, value.rstrip("/") if key == "base_url" else value)
-    if body.roles is not None:
-        _validate_roles(body.roles)
-        db.execute(delete(ProviderRoleBinding).where(ProviderRoleBinding.channel_id == channel_id))
-        db.flush()
-        _add_channel_bindings(db, channel_id, body.roles)
-    row.config_version += 1
-    _audit(
-        db,
-        request,
-        "channel.update",
-        "provider_channel",
-        channel_id,
-        {"fields": sorted(body.model_fields_set)},
-    )
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=409, detail="Channel name or role is already assigned."
-        ) from exc
-    _connection().incr("provider:config:version")
-    return _channel(db, row)
-
-
-@router.get("/provider-channels/{channel_id}/keys")
-def channel_keys(channel_id: str, db: Session = Depends(get_db)):
-    if not db.get(ProviderChannel, channel_id):
-        raise HTTPException(status_code=404, detail="Provider channel not found.")
-    rows = db.scalars(
-        select(ProviderCredential)
-        .where(ProviderCredential.channel_id == channel_id)
-        .order_by(ProviderCredential.created_at)
-    ).all()
-    return {"items": [_credential(row) for row in rows]}
-
-
-@router.post("/provider-channels/{channel_id}/keys", status_code=201)
-def add_channel_key(
-    channel_id: str, body: CredentialCreate, request: Request, db: Session = Depends(get_db)
-):
-    if not db.get(ProviderChannel, channel_id):
-        raise HTTPException(status_code=404, detail="Provider channel not found.")
-    try:
-        row = _add_channel_key(db, channel_id, body)
-        _audit(
-            db,
-            request,
-            "credential.create",
-            "credential",
-            row.credential_id,
-            {"channel_id": channel_id, "alias": row.alias, "key_suffix": row.key_suffix},
-        )
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Key or alias already exists.") from exc
-    return _credential(row)
-
-
-@router.post("/provider-channels/{channel_id}/test")
-def test_provider_channel(channel_id: str, body: ChannelTest, db: Session = Depends(get_db)):
-    channel = db.get(ProviderChannel, channel_id)
-    binding = db.scalar(
-        select(ProviderRoleBinding).where(
-            ProviderRoleBinding.channel_id == channel_id, ProviderRoleBinding.role == body.role
-        )
-    )
-    credential = db.get(ProviderCredential, body.credential_id)
-    if not channel or not binding or not credential or credential.channel_id != channel_id:
-        raise HTTPException(status_code=404, detail="Channel, role, or credential not found.")
-    if body.role == "vision":
-        raise HTTPException(
-            status_code=400,
-            detail="Vision credentials require an explicit image request and are not tested automatically.",
-        )
-    key = ProviderControlService(get_settings()).cipher.decrypt(credential.encrypted_api_key)
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    if body.role == "embedding":
-        path, payload = (
-            "/embeddings",
-            {
-                "model": binding.model,
-                "input": ["healthcheck"],
-                "dimensions": get_settings().embedding_dimension,
-            },
-        )
-    elif body.role == "rerank":
-        path, payload = (
-            "/reranks",
-            {
-                "model": binding.model,
-                "query": "healthcheck",
-                "documents": ["relevant", "other"],
-                "top_n": 1,
-            },
-        )
-    else:
-        path, payload = (
-            "/chat/completions",
-            {
-                "model": binding.model,
-                "messages": [{"role": "user", "content": "Reply OK"}],
-                "max_tokens": 2,
-            },
-        )
-    started = datetime.now(UTC)
-    try:
-        response = requests.post(
-            f"{channel.base_url.rstrip('/')}{path}",
-            headers=headers,
-            json=payload,
-            timeout=(3, min(10, binding.timeout_seconds)),
-        )
-        healthy = response.status_code < 400
-        credential.last_success_at = datetime.now(UTC) if healthy else credential.last_success_at
-        credential.last_failure_at = None if healthy else datetime.now(UTC)
-        credential.last_error_code = None if healthy else f"HTTP_{response.status_code}"
-        db.commit()
-        return {
-            "channel_id": channel_id,
-            "credential_id": credential.credential_id,
-            "role": body.role,
-            "healthy": healthy,
-            "status_code": response.status_code,
-            "latency_ms": int((datetime.now(UTC) - started).total_seconds() * 1000),
-        }
-    except requests.RequestException as exc:
-        return {
-            "channel_id": channel_id,
-            "credential_id": credential.credential_id,
-            "role": body.role,
-            "healthy": False,
-            "error": type(exc).__name__,
-        }
-
-
 @router.get("/providers")
 def providers(db: Session = Depends(get_db)):
-    settings = get_settings()
     rows = {row.role: row for row in db.scalars(select(ProviderConfig)).all()}
     items = []
     for role in sorted(ROLES):
-        row, env = rows.get(role), getattr(settings, f"{role}_endpoint")
+        row = rows.get(role)
         key_count = int(
             db.scalar(
                 select(func.count())
@@ -951,13 +626,13 @@ def providers(db: Session = Depends(get_db)):
         items.append(
             {
                 "role": role,
-                "source": "database" if row else "env",
-                "key_mode": "console_pool" if row else "env_single",
-                "provider": row.provider if row else env.provider,
-                "base_url": row.base_url if row else env.base_url,
-                "model": row.model if row else env.model,
-                "enabled": row.enabled if row else env.enabled,
-                "timeout_seconds": row.timeout_seconds if row else env.timeout_seconds,
+                "source": "database" if row else "unconfigured",
+                "key_mode": "console_pool" if row else "none",
+                "provider": row.provider if row else "dashscope",
+                "base_url": row.base_url if row else "",
+                "model": row.model if row else ROLE_DEFAULT_MODELS[role],
+                "enabled": row.enabled if row else False,
+                "timeout_seconds": row.timeout_seconds if row else 60,
                 "max_concurrency": row.max_concurrency
                 if row
                 else (2 if role in {"embedding", "rerank"} else 1),
@@ -967,7 +642,6 @@ def providers(db: Session = Depends(get_db)):
                 "breaker_cooldown_seconds": row.breaker_cooldown_seconds if row else 60,
                 "breaker_open": bool(_connection().get(f"provider:breaker:{role}")),
                 "key_count": key_count,
-                "env_key_configured": bool(getattr(settings, f"{role}_endpoint").api_key),
             }
         )
     return {"items": items}
@@ -1048,12 +722,13 @@ def setup_provider(
 
 @router.get("/providers/{role}/keys")
 def provider_keys(role: str, db: Session = Depends(get_db)):
+    if role not in ROLES:
+        raise HTTPException(status_code=404, detail="Unknown provider role.")
     config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
     if not config:
         return {
             "items": [],
-            "source": "env",
-            "env_key_configured": bool(getattr(get_settings(), f"{role}_endpoint").api_key),
+            "source": "unconfigured",
         }
     rows = db.scalars(
         select(ProviderCredential)
@@ -1072,7 +747,6 @@ def provider_keys(role: str, db: Session = Depends(get_db)):
     return {
         "items": [_credential(row, calls[row.credential_id]) for row in rows],
         "source": "database",
-        "env_key_configured": bool(getattr(get_settings(), f"{role}_endpoint").api_key),
     }
 
 

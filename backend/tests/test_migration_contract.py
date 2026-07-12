@@ -72,11 +72,15 @@ def test_operational_control_migration_adds_provider_and_attempt_tables():
         assert table in source
 
 
-def test_provider_channel_migration_preserves_existing_credentials():
+def test_provider_channel_migration_is_replaced_by_role_consolidation():
     source = (
-        Path(__file__).parents[1] / "app/db/migrations/versions/0007_provider_channels.py"
+        Path(__file__).parents[1]
+        / "app/db/migrations/versions/0010_consolidate_provider_roles.py"
     ).read_text(encoding="utf-8")
 
     assert "provider_channels" in source
     assert "provider_role_bindings" in source
-    assert "UPDATE provider_credentials SET channel_id" in source
+    assert "provider_configs" in source
+    assert 'DELETE FROM provider_credentials WHERE provider_config_id IS NULL' in source
+    assert 'op.alter_column("provider_credentials", "provider_config_id", nullable=False)' in source
+    assert 'op.drop_table("provider_channels")' in source

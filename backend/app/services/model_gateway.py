@@ -70,6 +70,9 @@ class RerankResult:
 
 
 class ModelGateway:
+    def configured_model(self, role: str, fallback: str) -> str:
+        return fallback
+
     def embed_texts(
         self, texts: list[str], timeout_seconds: int | None = None
     ) -> list[list[float]]:
@@ -117,6 +120,12 @@ class DashScopeModelGateway(ModelGateway):
         self.settings = settings
         self.http = http_client
         self.control = ProviderControlService(settings)
+
+    def configured_model(self, role: str, fallback: str) -> str:
+        try:
+            return self.control.resolve_config(role).model
+        except ProviderError as exc:
+            raise ModelGatewayRequestError(str(exc), exc) from exc
 
     def embed_texts(
         self, texts: list[str], timeout_seconds: int | None = None
@@ -576,18 +585,11 @@ class DashScopeModelGateway(ModelGateway):
         return result
 
 
+def runtime_model_name(gateway: ModelGateway, role: str, fallback: str) -> str:
+    getter = getattr(gateway, "configured_model", None)
+    return getter(role, fallback) if callable(getter) else fallback
+
+
 def get_model_gateway(settings: Settings, http_client=requests) -> ModelGateway:
     settings.validate_runtime_config()
-    endpoints = [
-        endpoint
-        for endpoint in settings.model_endpoints
-        if endpoint.enabled or endpoint.role != "rerank"
-    ]
-    providers = {endpoint.provider.lower() for endpoint in endpoints}
-    unsupported = sorted(providers - {"dashscope"})
-    if unsupported:
-        raise NotImplementedError(
-            f"Model provider(s) {', '.join(unsupported)!r} are not implemented yet. "
-            "Use the supported role-specific dashscope provider."
-        )
     return DashScopeModelGateway(settings, http_client=http_client)

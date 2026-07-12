@@ -8,7 +8,7 @@ from app.core.config import Settings
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.paper import Paper
-from app.services.model_gateway import ModelGateway, get_model_gateway
+from app.services.model_gateway import ModelGateway, get_model_gateway, runtime_model_name
 
 VECTOR_DIMENSION = 1024
 
@@ -48,7 +48,9 @@ class EmbeddingIndexService:
         return self._embed(reps, "", force_rebuild)
 
     def _embed(self, reps: list[EvidenceRepresentation], paper_id: str, force: bool) -> EmbeddingBuildResult:
-        current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == self.settings.embedding_model)).all()} if reps else {}
+        if not reps: return EmbeddingBuildResult(paper_id, 0, 0)
+        model = runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
+        current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == model)).all()}
         targets = [rep for rep in reps if force or not self._fresh(current.get(rep.representation_id), rep)]
         if not targets: return EmbeddingBuildResult(paper_id, 0, len(reps))
         for offset in range(0, len(targets), self.settings.embedding_batch_size):
@@ -59,7 +61,7 @@ class EmbeddingIndexService:
             for rep, vector in zip(batch, vectors, strict=True):
                 old = current.get(rep.representation_id)
                 if old: self.db.delete(old)
-                self.db.add(EvidenceEmbedding(representation_id=rep.representation_id, embedding_model=self.settings.embedding_model, text_hash=rep.text_hash, embedding_dim=VECTOR_DIMENSION, status="success", embedding=vector, error_message=None))
+                self.db.add(EvidenceEmbedding(representation_id=rep.representation_id, embedding_model=model, text_hash=rep.text_hash, embedding_dim=VECTOR_DIMENSION, status="success", embedding=vector, error_message=None))
         self.db.commit()
         return EmbeddingBuildResult(paper_id, len(targets), len(reps) - len(targets))
 

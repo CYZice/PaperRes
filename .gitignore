@@ -11,6 +11,8 @@ dist/
 frontend/node_modules/
 frontend/dist/
 *.local*.log
+backend/logs/
+frontend/logs/
 backend/.runtime/
 storage/backups/
 

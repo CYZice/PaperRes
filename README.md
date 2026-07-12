@@ -13,6 +13,10 @@ Literature KB 是一个面向科研 / 检索型 agent 的文献证据库。它�
 
 如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。本地启动、远程部署边界和可直接复用的 Agent 调用示例见 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)。
 
+## 架构概览
+
+![Literature KB 产品发布架构](docs/architecture.svg)
+
 ## 1. 它当前能做什么
 
 ### 论文与内容层

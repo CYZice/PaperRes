@@ -13,6 +13,21 @@ Literature KB 是一个面向科研 / 检索型 agent 的文献证据库。它�
 
 如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。本地启动、远程部署边界和可直接复用的 Agent 调用示例见 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)。
 
+## 前端体验与接入指南
+
+除了 API 文档，开发者可以直接通过前端控制台体验论文入库、检索、证据核验、工作流与模型管理，并在浏览器中查看可交互的接入指南：
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+- 前端控制台：<http://127.0.0.1:5173/>
+- 接入指南：<http://127.0.0.1:5173/docs/>
+
+前端默认连接 `http://127.0.0.1:8000`；先按 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md) 启动后端，或通过 `VITE_API_BASE_URL` 指向目标 API。
+
 ## 架构概览
 
 ![Literature KB 产品发布架构](docs/architecture.svg)

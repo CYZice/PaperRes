@@ -30,9 +30,11 @@ from app.models.paper_task import PaperTask
 from app.services.provider_control_service import ProviderControlService
 from app.services.task_queue import (
     PROCESS_OPERATION,
+    REEMBED_OPERATION,
     QUEUE_NAMES,
     cancel_process_task,
     enqueue_submitted_process,
+    submit_embedding_rebuild,
     submit_process_task,
     watchdog,
 )
@@ -60,6 +62,7 @@ class ProviderPatch(BaseModel):
     tpm_limit: int | None = Field(default=None, ge=1)
     breaker_threshold: int = Field(default=5, ge=1, le=100)
     breaker_cooldown_seconds: int = Field(default=60, ge=1, le=3600)
+    confirm_embedding_model_change: bool = False
 
 
 class CredentialCreate(BaseModel):
@@ -587,8 +590,8 @@ def cancel_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     task = db.get(PaperTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
-    if task.operation != PROCESS_OPERATION:
-        raise HTTPException(status_code=409, detail="Only complete processing tasks can be cancelled.")
+    if task.operation not in {PROCESS_OPERATION, REEMBED_OPERATION}:
+        raise HTTPException(status_code=409, detail="This task cannot be cancelled.")
     next_task_ids = cancel_process_task(db, task)
     _audit(db, request, "task.cancel", "task", task_id)
     db.commit()
@@ -654,7 +657,10 @@ def update_provider(
     if role not in ROLES:
         raise HTTPException(status_code=404, detail="Unknown provider role.")
     row = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
-    values = body.model_dump()
+    values = body.model_dump(exclude={"confirm_embedding_model_change"})
+    model_changed = role == "embedding" and row is not None and row.model != values["model"]
+    if model_changed and not body.confirm_embedding_model_change:
+        raise HTTPException(status_code=409, detail="Changing the embedding model requires confirmation and a full rebuild.")
     if row is None:
         row = ProviderConfig(provider_config_id=new_id("provider"), role=role, **values)
         db.add(row)
@@ -672,7 +678,11 @@ def update_provider(
     )
     db.commit()
     _connection().incr("provider:config:version")
-    return {"role": role, "config_version": row.config_version}
+    rebuild = None
+    if model_changed:
+        rebuild = submit_embedding_rebuild(db, row.model, row.config_version)
+        rebuild = enqueue_submitted_process(db, rebuild)
+    return {"role": role, "config_version": row.config_version, "rebuild_task_id": rebuild.task_id if rebuild else None}
 
 
 @router.put("/providers/{role}/setup")
@@ -688,7 +698,10 @@ def setup_provider(
     row = db.scalar(select(ProviderConfig).where(ProviderConfig.role == role))
     if row is None and not body.keys:
         raise HTTPException(status_code=400, detail="At least one API key is required when taking over a role.")
-    values = body.model_dump(exclude={"keys"})
+    values = body.model_dump(exclude={"keys", "confirm_embedding_model_change"})
+    model_changed = role == "embedding" and row is not None and row.model != values["model"]
+    if model_changed and not body.confirm_embedding_model_change:
+        raise HTTPException(status_code=409, detail="Changing the embedding model requires confirmation and a full rebuild.")
     try:
         if row is None:
             row = ProviderConfig(provider_config_id=new_id("provider"), role=role, **values)
@@ -713,11 +726,45 @@ def setup_provider(
         db.rollback()
         raise HTTPException(status_code=409, detail="API key alias already exists for this model type.") from exc
     _connection().incr("provider:config:version")
+    rebuild = None
+    if model_changed:
+        rebuild = submit_embedding_rebuild(db, row.model, row.config_version)
+        rebuild = enqueue_submitted_process(db, rebuild)
     return {
         "role": role,
         "config_version": row.config_version,
         "key_count_added": len(body.keys),
+        "rebuild_task_id": rebuild.task_id if rebuild else None,
     }
+
+
+@router.get("/embedding-rebuild")
+def embedding_rebuild(db: Session = Depends(get_db)):
+    task = db.scalar(
+        select(PaperTask).where(PaperTask.operation == REEMBED_OPERATION)
+        .order_by(PaperTask.created_at.desc()).limit(1)
+    )
+    if not task:
+        return {"task": None}
+    return {"task": {"task_id": task.task_id, "status": task.status, "progress": task.progress, "details": task.details, "error_message": task.error_message}}
+
+
+@router.post("/embedding-rebuild/restart")
+def restart_embedding_rebuild(request: Request, db: Session = Depends(get_db)):
+    latest = db.scalar(
+        select(PaperTask).where(PaperTask.operation == REEMBED_OPERATION)
+        .order_by(PaperTask.created_at.desc()).limit(1)
+    )
+    if latest and latest.status in {"queued", "running", "retrying"}:
+        raise HTTPException(status_code=409, detail="An embedding rebuild is already active.")
+    config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == "embedding"))
+    if not config:
+        raise HTTPException(status_code=409, detail="Configure an embedding model before rebuilding.")
+    task = submit_embedding_rebuild(db, config.model, config.config_version)
+    task = enqueue_submitted_process(db, task)
+    _audit(db, request, "embedding.rebuild.restart", "provider", "embedding", {"model": config.model})
+    db.commit()
+    return {"task_id": task.task_id, "status": task.status}
 
 
 @router.get("/providers/{role}/keys")

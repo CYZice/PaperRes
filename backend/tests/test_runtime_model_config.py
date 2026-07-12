@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from app.core.config import Settings
+from app.core.config import ModelEndpointConfig
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
 from app.schemas.v1 import EvidenceSearchRequest
@@ -65,6 +66,43 @@ def test_embedding_index_records_configured_embedding_model():
     service._embed([rep], "paper_1", False)
 
     assert added[0].embedding_model == "admin-embed-model"
+
+
+def test_embedding_index_uses_one_endpoint_snapshot_for_all_batches():
+    added, endpoints = [], []
+
+    class Db:
+        def scalars(self, _statement):
+            return Result()
+
+        def add(self, item):
+            added.append(item)
+
+        def delete(self, _item):
+            pass
+
+        def commit(self):
+            pass
+
+    class Gateway(ConfiguredGateway):
+        def resolve_embedding_endpoint(self, _fallback):
+            return ModelEndpointConfig(role="embedding", model="text-embedding-3-small")
+
+        def embed_texts_for_endpoint(self, texts, endpoint):
+            endpoints.append(endpoint.model)
+            self.embedding_model = "changed-after-start"
+            return [[0.0] * VECTOR_DIMENSION for _ in texts]
+
+    service = EmbeddingIndexService(Db(), Settings(app_env="test", embedding_batch_size=1), Gateway())
+    reps = [
+        SimpleNamespace(representation_id="repr_1", text="one", text_hash="hash-1"),
+        SimpleNamespace(representation_id="repr_2", text="two", text_hash="hash-2"),
+    ]
+
+    service._embed(reps, "paper_1", False)
+
+    assert endpoints == ["text-embedding-3-small", "text-embedding-3-small"]
+    assert [item.embedding_model for item in added] == endpoints
 
 
 def test_dense_retrieval_filters_by_configured_embedding_model():

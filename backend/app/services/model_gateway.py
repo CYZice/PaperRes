@@ -78,6 +78,14 @@ class ModelGateway:
     ) -> list[list[float]]:
         raise NotImplementedError
 
+    def resolve_embedding_endpoint(self, fallback: str) -> ModelEndpointConfig:
+        return ModelEndpointConfig(role="embedding", model=self.configured_model("embedding", fallback))
+
+    def embed_texts_for_endpoint(
+        self, texts: list[str], endpoint: ModelEndpointConfig, timeout_seconds: int | None = None
+    ) -> list[list[float]]:
+        return self.embed_texts(texts, timeout_seconds)
+
     def rerank(self, query: str, documents: list[str], top_k: int) -> list[RerankResult]:
         raise NotImplementedError
 
@@ -132,13 +140,24 @@ class DashScopeModelGateway(ModelGateway):
     ) -> list[list[float]]:
         if not texts:
             return []
-        endpoint = self._endpoint("embedding")
-        span = _start_model_trace("embed_texts", endpoint.provider, endpoint.model)
-        self._require_config_with_trace(endpoint, span)
+        endpoint = self.resolve_embedding_endpoint(self.settings.embedding_model)
+        return self.embed_texts_for_endpoint(texts, endpoint, timeout_seconds)
+
+    def resolve_embedding_endpoint(self, fallback: str) -> ModelEndpointConfig:
+        return ModelEndpointConfig(role="embedding", model=self.configured_model("embedding", fallback))
+
+    def embed_texts_for_endpoint(
+        self, texts: list[str], endpoint: ModelEndpointConfig, timeout_seconds: int | None = None
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        request_endpoint = self._endpoint("embedding")
+        span = _start_model_trace("embed_texts", request_endpoint.provider, endpoint.model)
+        self._require_config_with_trace(request_endpoint, span)
 
         try:
             response = self._controlled_post(
-                endpoint,
+                request_endpoint,
                 "/embeddings",
                 "embedding",
                 json={
@@ -381,9 +400,7 @@ class DashScopeModelGateway(ModelGateway):
         last_error: ProviderError | None = None
         for attempt in range(1, attempts + 1):
             retry_sleep = self._retry_delay_seconds(None, attempt - 1)
-            current = (
-                endpoint if attempt == 1 else self.control.resolve_endpoint(endpoint.role, excluded)
-            )
+            current = endpoint if attempt == 1 else self.control.resolve_endpoint(endpoint.role, excluded)
             started = time.perf_counter()
             try:
                 estimated_tokens = (

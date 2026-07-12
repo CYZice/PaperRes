@@ -12,6 +12,7 @@ from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
+from app.models.paper_task import PaperTask
 from app.schemas.v1 import EvidenceSearchRequest
 from app.services.embedding_index_service import VECTOR_DIMENSION
 from app.services.model_gateway import (
@@ -53,6 +54,13 @@ class RetrievalService:
         query = request.query.strip()
         if not query:
             raise RetrievalError("query must not be empty")
+        model = runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
+        rebuild = self.db.scalar(
+            select(PaperTask).where(PaperTask.operation == "reembed_all")
+            .order_by(PaperTask.created_at.desc()).limit(1)
+        )
+        if rebuild and (rebuild.details or {}).get("target_model") == model and rebuild.status != "succeeded":
+            raise RetrievalBackendError("Embedding rebuild is in progress.")
         self._validate_scope(request)
         candidate_limit = min(1000, max(request.top_k * 4, request.top_k))
         try:

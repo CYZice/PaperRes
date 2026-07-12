@@ -37,7 +37,8 @@ INGEST_QUEUE = "literature-ingest"
 MAINTENANCE_QUEUE = "literature-maintenance"
 QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
 PROCESS_OPERATION = "process"
-ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying")
+REEMBED_OPERATION = "reembed_all"
+ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying", "paused")
 ACTIVE_JOB_STATUSES = {
     JobStatus.QUEUED,
     JobStatus.STARTED,
@@ -113,6 +114,34 @@ def submit_process_task(
     return task, True
 
 
+def submit_embedding_rebuild(db, model: str, config_version: int) -> PaperTask:
+    """Queue one full-library rebuild for a confirmed embedding model change."""
+    for previous in db.scalars(
+        select(PaperTask).where(
+            PaperTask.operation == REEMBED_OPERATION,
+            PaperTask.status.in_(ACTIVE_PROCESS_STATUSES),
+        )
+    ).all():
+        cancel_process_task(db, previous)
+    task_id = new_id("task")
+    task = PaperTask(
+        task_id=task_id,
+        paper_id=None,
+        operation=REEMBED_OPERATION,
+        provider="admin",
+        status="queued",
+        progress=0.0,
+        details={
+            "stage": "queued",
+            "target_model": model,
+            "config_version": config_version,
+            "queue": {"attempt": 0, "max_attempts": 4, "job_id": task_id, "delivery_status": "pending", "enqueue_attempt": 0},
+        },
+    )
+    db.add(task)
+    return task
+
+
 def enqueue_submitted_process(db, task: PaperTask) -> PaperTask:
     """Persist a process task and retain queue outages for watchdog recovery."""
     db.commit()
@@ -150,7 +179,7 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
         task = db.get(PaperTask, task_id)
         queue_name = (
             MAINTENANCE_QUEUE
-            if task and task.operation in {"index", "repair_representations"}
+            if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION}
             else INGEST_QUEUE
         )
     finally:
@@ -345,6 +374,9 @@ def execute_task(task_id: str) -> None:
         job = get_current_job()
         if not _can_start_owner(task, job):
             return
+        if task.operation == REEMBED_OPERATION:
+            _execute_embedding_rebuild(db, task, job)
+            return
         if task.operation != PROCESS_OPERATION:
             task.status = "stale"
             task.finished_at = datetime.now(UTC)
@@ -354,6 +386,9 @@ def execute_task(task_id: str) -> None:
         paper = db.get(Paper, task.paper_id)
         if not paper:
             raise RuntimeError("Task paper no longer exists.")
+        if task.status == "paused" and (task.details or {}).get("stage") == "embedding_paused":
+            _resume_embedding_task(db, task, paper)
+            return
         task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
         details = dict(task.details or {})
         queue_details = dict(details.get("queue") or {})
@@ -406,6 +441,14 @@ def execute_task(task_id: str) -> None:
         EnrichmentService(db, get_settings()).enrich_paper(paper, task=task, force=force_rebuild)
         _check_cancel(task)
         _task_stage(db, task, attempt_row, "embedding", 0.55)
+        if _embedding_rebuild_active(db):
+            task.status = "paused"
+            task.details = {**dict(task.details or {}), "stage": "embedding_paused"}
+            task.error_message = None
+            paper.embedding_status = "not_started"
+            _finish_attempt(attempt_row, "paused", "embedding_paused")
+            db.commit()
+            return
         result = EmbeddingIndexService(db, get_settings()).build_for_paper(
             paper, force_rebuild=force_rebuild
         )
@@ -495,6 +538,58 @@ def execute_task(task_id: str) -> None:
             raise
     finally:
         db.close()
+
+
+def _execute_embedding_rebuild(db, task: PaperTask, job) -> None:
+    details = dict(task.details or {})
+    queue = dict(details.get("queue") or {})
+    queue["attempt"] = int(queue.get("attempt", 0)) + 1
+    queue["max_attempts"] = queue["attempt"] + int(getattr(job, "retries_left", 0) or 0)
+    queue["delivery_status"] = "started"
+    details.update(stage="embedding", queue=queue)
+    task.details, task.status, task.progress, task.started_at, task.error_message = (
+        details, "running", 0.01, datetime.now(UTC), None
+    )
+    db.commit()
+
+    def check_cancel() -> None:
+        db.refresh(task)
+        _check_cancel(task)
+
+    result = EmbeddingIndexService(db, get_settings()).rebuild_all(check_cancel)
+    check_cancel()
+    task.details = {**dict(task.details or {}), "stage": "succeeded", "result": {"embedded": result.embedded_count, "skipped": result.skipped_count}}
+    task.status, task.progress, task.finished_at, task.error_message = "succeeded", 1.0, datetime.now(UTC), None
+    db.commit()
+    for paused in db.scalars(
+        select(PaperTask).where(PaperTask.operation == PROCESS_OPERATION, PaperTask.status == "paused")
+    ).all():
+        details = dict(paused.details or {})
+        queue = dict(details.get("queue") or {})
+        queue.update(job_id=new_id("job"), delivery_status="pending")
+        paused.status, paused.details = "queued", {**details, "stage": "embedding_resume", "queue": queue}
+        enqueue_submitted_process(db, paused)
+
+
+def _embedding_rebuild_active(db) -> bool:
+    task = db.scalar(
+        select(PaperTask).where(PaperTask.operation == REEMBED_OPERATION)
+        .order_by(PaperTask.created_at.desc()).limit(1)
+    )
+    return bool(task and task.status != "succeeded")
+
+
+def _resume_embedding_task(db, task: PaperTask, paper: Paper) -> None:
+    task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
+    task.details = {**dict(task.details or {}), "stage": "embedding"}
+    db.commit()
+    result = EmbeddingIndexService(db, get_settings()).build_for_paper(paper)
+    PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+    task.details = {**dict(task.details or {}), "stage": "succeeded", "result": {"embedded": result.embedded_count, "skipped": result.skipped_count}}
+    task.status, task.progress, task.finished_at = "succeeded", 1.0, datetime.now(UTC)
+    task.error_message = None
+    _finish_batch_item(db, task, "succeeded")
+    db.commit()
 
 
 def _finish_batch_item(
@@ -752,7 +847,7 @@ def _record_owner_enqueue_failure(
 
 
 def _can_start_owner(owner, job) -> bool:
-    if not owner or owner.status not in {"queued", "retrying", "running"}:
+    if not owner or owner.status not in {"queued", "retrying", "running", "paused"}:
         return False
     expected = str(((owner.details or {}).get("queue") or {}).get("job_id") or "")
     return not job or not expected or job.id == expected

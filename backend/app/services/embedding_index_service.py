@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import ModelEndpointConfig, Settings
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.paper import Paper
+from app.models.paper_task import PaperTask
 from app.services.model_gateway import ModelGateway, get_model_gateway, runtime_model_name
 
 VECTOR_DIMENSION = 1024
@@ -27,6 +28,13 @@ class EmbeddingIndexService:
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
     def build_for_paper(self, paper: Paper, force_rebuild: bool = False) -> EmbeddingBuildResult:
+        model = runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
+        rebuild = self.db.scalar(
+            select(PaperTask).where(PaperTask.operation == "reembed_all")
+            .order_by(PaperTask.created_at.desc()).limit(1)
+        )
+        if rebuild and (rebuild.details or {}).get("target_model") == model and rebuild.status != "succeeded":
+            raise EmbeddingIndexError("Embedding rebuild is in progress.")
         paper.embedding_status = "building"
         self.db.commit()
         try:
@@ -47,17 +55,38 @@ class EmbeddingIndexService:
         reps = self.db.scalars(select(EvidenceRepresentation).where(EvidenceRepresentation.representation_id.in_(list(dict.fromkeys(representation_ids))))).all()
         return self._embed(reps, "", force_rebuild)
 
-    def _embed(self, reps: list[EvidenceRepresentation], paper_id: str, force: bool) -> EmbeddingBuildResult:
+    def rebuild_all(self, should_cancel=None) -> EmbeddingBuildResult:
+        reps = self.db.scalars(select(EvidenceRepresentation).where(
+            EvidenceRepresentation.status == "success",
+            EvidenceRepresentation.is_active.is_(True),
+            EvidenceRepresentation.indexable.is_(True),
+        )).all()
+        if should_cancel:
+            should_cancel()
+        self.db.execute(delete(EvidenceEmbedding))
+        self.db.commit()
+        return self._embed(reps, "", True, should_cancel)
+
+    def _embed(self, reps: list[EvidenceRepresentation], paper_id: str, force: bool, should_cancel=None) -> EmbeddingBuildResult:
         if not reps: return EmbeddingBuildResult(paper_id, 0, 0)
-        model = runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
+        resolver = getattr(self.model_gateway, "resolve_embedding_endpoint", None)
+        endpoint = resolver(self.settings.embedding_model) if callable(resolver) else ModelEndpointConfig(
+            role="embedding", model=runtime_model_name(self.model_gateway, "embedding", self.settings.embedding_model)
+        )
+        model = endpoint.model
         current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == model)).all()}
         targets = [rep for rep in reps if force or not self._fresh(current.get(rep.representation_id), rep)]
         if not targets: return EmbeddingBuildResult(paper_id, 0, len(reps))
         for offset in range(0, len(targets), self.settings.embedding_batch_size):
+            if should_cancel:
+                should_cancel()
             batch = targets[offset : offset + self.settings.embedding_batch_size]
-            vectors = self.model_gateway.embed_texts([rep.text for rep in batch])
+            caller = getattr(self.model_gateway, "embed_texts_for_endpoint", None)
+            vectors = caller([rep.text for rep in batch], endpoint) if callable(caller) else self.model_gateway.embed_texts([rep.text for rep in batch])
             if len(vectors) != len(batch) or any(len(vector) != VECTOR_DIMENSION for vector in vectors):
                 raise EmbeddingIndexError("Embedding backend returned invalid vectors.")
+            if should_cancel:
+                should_cancel()
             for rep, vector in zip(batch, vectors, strict=True):
                 old = current.get(rep.representation_id)
                 if old: self.db.delete(old)

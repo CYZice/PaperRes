@@ -70,10 +70,10 @@ def test_pack_and_ground_expose_distinct_workflow_inputs() -> None:
     assert "/api/v1/workflows/{run_id}" in app.openapi()["paths"]
 
 
-def test_multimodal_operation_is_exposed_through_the_v1_task_endpoint() -> None:
-    operation = app.openapi()["paths"]["/api/v1/papers/{paper_id}/operations/{operation}"]["post"]
+def test_paper_processing_starts_only_from_ingestion_not_a_public_stage_endpoint() -> None:
+    paths = app.openapi()["paths"]
 
-    assert "enrich_multimodal" in operation["description"]
+    assert "/api/v1/papers/{paper_id}/operations/{operation}" not in paths
 
 
 def test_reference_is_public_but_business_routes_remain_protected(monkeypatch) -> None:

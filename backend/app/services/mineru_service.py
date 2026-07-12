@@ -46,6 +46,7 @@ class MinerUService:
             result.update({"skipped": True})
             details["result"] = result
             task.details = details
+            paper.parse_status = "succeeded"
             return result
 
         token = self.settings.mineru_api_token

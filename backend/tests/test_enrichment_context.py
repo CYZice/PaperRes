@@ -51,7 +51,7 @@ def test_figure_representation_uses_same_page_text_without_vision():
     assert gateway.vision_calls == 0
 
 
-def test_table_uses_structured_text_model_and_nearby_body_only():
+def test_table_uses_caption_context_without_model_call():
     gateway = Gateway()
     service = EnrichmentService(None, Settings(app_env="test"), model_gateway=gateway)
     table = evidence("table", 10, "MinerU table values")
@@ -59,10 +59,28 @@ def test_table_uses_structured_text_model_and_nearby_body_only():
 
     text, metadata, repr_type = service._representation_input(table, context_pool)
 
-    assert text == "Structured MinerU summary"
-    assert repr_type == "table_structured"
+    assert "MinerU table values" in text
+    assert "Fig. 1 caption" in text
+    assert repr_type == "table_caption_context"
     assert metadata["input"]["context"] == "nearby method details"
-    assert gateway.json_calls == 1
+    assert metadata["model_called"] is False
+    assert gateway.json_calls == 0
+    assert gateway.vision_calls == 0
+
+
+def test_formula_uses_same_page_context_without_model_call():
+    gateway = Gateway()
+    service = EnrichmentService(None, Settings(app_env="test"), model_gateway=gateway)
+    formula = evidence("formula", 10, "E = mc^2")
+    context_pool = [evidence("text", 9, "Energy is conserved.")]
+
+    text, metadata, repr_type = service._representation_input(formula, context_pool)
+
+    assert "E = mc^2" in text
+    assert "Energy is conserved." in text
+    assert repr_type == "formula_caption_context"
+    assert metadata["model_called"] is False
+    assert gateway.json_calls == 0
     assert gateway.vision_calls == 0
 
 

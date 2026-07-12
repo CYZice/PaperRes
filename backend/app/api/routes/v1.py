@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
-from datetime import UTC, datetime
 from hashlib import sha256
 from math import ceil
 from pathlib import Path
@@ -48,7 +47,6 @@ from app.schemas.v1 import (
     ImportBatchRetryResponse,
     IngestPaperResponse,
     MetaCatalogResponse,
-    OperationRequest,
     Pagination,
     PaperContentResponse,
     PaperQuality,
@@ -68,7 +66,7 @@ from app.services.batch_import_service import BatchImportService
 from app.services.ingestion_service import IngestionService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
 from app.services.retrieval_service import RetrievalError, RetrievalService
-from app.services.task_queue import enqueue_task, enqueue_workflow
+from app.services.task_queue import enqueue_submitted_process, enqueue_workflow, submit_process_task
 from app.services.trace import trace_operation
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
@@ -118,6 +116,42 @@ def _page(page: int, page_size: int, total: int) -> dict:
         has_next=page < pages,
         has_prev=page > 1,
     ).model_dump()
+
+
+@router.get("/library/overview")
+def library_overview(request: Request, db: Session = Depends(get_db)):
+    statuses = {}
+    for field in ("parse_status", "evidence_status", "embedding_status", "multimodal_status"):
+        column = getattr(Paper, field)
+        statuses[field.removesuffix("_status")] = {
+            status: count
+            for status, count in db.execute(select(column, func.count()).group_by(column)).all()
+        }
+    active_task = db.scalar(
+        select(PaperTask)
+        .where(PaperTask.status.in_(("queued", "running")))
+        .order_by(PaperTask.updated_at.desc(), PaperTask.created_at.desc())
+        .limit(1)
+    )
+    return _json(
+        {
+            "papers": int(db.scalar(select(func.count()).select_from(Paper)) or 0),
+            "searchable": int(
+                db.scalar(select(func.count()).select_from(Paper).where(Paper.evidence_status == "ready")) or 0
+            ),
+            "ai_ready": int(
+                db.scalar(
+                    select(func.count()).select_from(Paper).where(
+                        Paper.evidence_status == "ready", Paper.embedding_status == "ready"
+                    )
+                )
+                or 0
+            ),
+            "statuses": statuses,
+            "active_task": _task(active_task).model_dump() if active_task else None,
+        },
+        request,
+    )
 
 
 def _location(item: EvidenceUnit | ResourceAsset | CitationContext) -> SourceLocation | None:
@@ -520,14 +554,25 @@ def ingest_paper(
         ).ingest_uploaded_pdf(file, title)
     except ValueError as exc:
         return _error(request, "INVALID_ARGUMENT", str(exc), 400)
-    paper, task = db.get(Paper, result.paper_id), db.get(PaperTask, result.task_id)
-    if not paper or not task:
+    paper, ingest_task = db.get(Paper, result.paper_id), db.get(PaperTask, result.task_id)
+    if not paper or not ingest_task:
         return _error(
             request,
             "INGEST_CONFLICT",
             "Ingestion completed without a canonical paper or task.",
             409,
         )
+    if result.status == "duplicate":
+        task = db.scalar(
+            select(PaperTask)
+            .where(PaperTask.paper_id == paper.paper_id, PaperTask.operation == "process")
+            .order_by(PaperTask.created_at.desc())
+            .limit(1)
+        ) or ingest_task
+    else:
+        task, created = submit_process_task(db, paper.paper_id, provider="upload")
+        if created:
+            task = enqueue_submitted_process(db, task)
     return _json(
         {"paper": _summary(db, paper).model_dump(), "task": _task(task).model_dump()},
         request,
@@ -1019,92 +1064,6 @@ def _task(task: PaperTask) -> TaskResponse:
             key: details[key] for key in ("stage", "provider", "result", "queue") if key in details
         },
     )
-
-
-@router.post("/papers/{paper_id}/operations/{operation}", response_model=TaskResponse)
-def run_operation(
-    paper_id: str,
-    operation: str,
-    body: OperationRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    if operation not in {
-        "parse",
-        "build_evidence",
-        "enrich_multimodal",
-        "embed",
-        "index",
-        "process",
-        "repair_representations",
-    }:
-        return _error(request, "INVALID_ARGUMENT", "Unsupported paper operation.", 400)
-    paper = db.get(Paper, paper_id)
-    if not paper:
-        return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
-    current = db.scalar(
-        select(PaperTask)
-        .where(
-            PaperTask.paper_id == paper_id,
-            PaperTask.operation == operation,
-            PaperTask.status.in_(["queued", "running"]),
-        )
-        .limit(1)
-    )
-    if current and not body.force:
-        return _json(_task(current).model_dump(), request)
-    if current:
-        current.status = "stale"
-        current.finished_at = datetime.now(UTC)
-    if operation == "parse" and not paper.pdf_storage_key:
-        return _error(
-            request, "OPERATION_NOT_ALLOWED", "Paper has no PDF resource.", 409, paper_id=paper_id
-        )
-    options = {**body.options, "force": body.force}
-    task = PaperTask(
-        task_id=new_id("task"),
-        paper_id=paper_id,
-        operation=operation,
-        provider=None,
-        status="queued",
-        progress=0.0,
-        details={"options": options, "stage": "queued", "queue": {"attempt": 0, "max_attempts": 4}},
-    )
-    if operation == "parse":
-        paper.parse_status = "queued"
-    if operation == "build_evidence":
-        paper.evidence_status = "building"
-    if operation == "enrich_multimodal":
-        paper.multimodal_status = "queued"
-    if operation == "embed":
-        paper.embedding_status = "building"
-    if operation == "repair_representations":
-        paper.embedding_status = "building"
-    if operation == "process":
-        paper.parse_status = "queued"
-        paper.evidence_status = "building"
-        paper.embedding_status = "building"
-    db.add(task)
-    db.commit()
-    try:
-        job_id = enqueue_task(task.task_id)
-        task.details = {
-            **(task.details or {}),
-            "queue": {**((task.details or {}).get("queue") or {}), "job_id": job_id},
-        }
-        db.commit()
-    except Exception as exc:
-        task.status, task.error_message = "failed", f"Task queue unavailable: {exc}"
-        if operation == "parse":
-            paper.parse_status = "failed"
-        if operation == "build_evidence":
-            paper.evidence_status = "failed"
-        if operation == "enrich_multimodal":
-            paper.multimodal_status = "failed"
-        if operation == "embed":
-            paper.embedding_status = "failed"
-        db.commit()
-    return _json(_task(task).model_dump(), request)
 
 
 @router.get("/tasks/{task_id}", response_model=TaskResponse)

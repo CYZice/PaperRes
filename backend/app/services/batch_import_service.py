@@ -13,7 +13,12 @@ from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
 from app.services.ingestion_service import IngestionService
-from app.services.task_queue import dispatch_batch_window, enqueue_task
+from app.services.task_queue import (
+    dispatch_batch_window,
+    enqueue_submitted_process,
+    enqueue_task,
+    submit_process_task,
+)
 
 
 class BatchImportService:
@@ -72,16 +77,23 @@ class BatchImportService:
         items = self.db.scalars(select(ImportBatchItem).where(ImportBatchItem.batch_id == batch.batch_id, ImportBatchItem.status == "failed", ImportBatchItem.paper_id.is_not(None))).all()
         task_ids = []
         for item in items:
-            task = PaperTask(task_id=new_id("task"), paper_id=item.paper_id, operation="process", provider="batch", status="queued", progress=0.0, details={"batch_id": batch.batch_id, "batch_item_id": item.item_id, "options": {}, "stage": "queued", "queue": {"attempt": 0, "max_attempts": 4}})
-            self.db.add(task)
-            item.status, item.error_message, item.attempts = "queued", None, item.attempts + 1
-            task_ids.append(task.task_id)
-        batch.failed_items = max(0, batch.failed_items - len(items))
+            task, created = submit_process_task(
+                self.db,
+                item.paper_id,
+                provider="batch",
+                details={"batch_id": batch.batch_id, "batch_item_id": item.item_id},
+            )
+            if created:
+                item.status, item.error_message, item.attempts = "queued", None, item.attempts + 1
+                task_ids.append(task.task_id)
+        batch.failed_items = max(0, batch.failed_items - len(task_ids))
         batch.status = "processing"
         self.db.commit()
         for task_id in task_ids:
-            enqueue_task(task_id)
-        return len(items)
+            task = self.db.get(PaperTask, task_id)
+            if task:
+                enqueue_submitted_process(self.db, task)
+        return len(task_ids)
 
     def _refresh_batch(self, batch: ImportBatch) -> None:
         pending = self.db.scalar(select(ImportBatchItem.item_id).where(ImportBatchItem.batch_id == batch.batch_id, ImportBatchItem.status.in_(("pending", "ingesting", "queued", "running", "retrying"))).limit(1))

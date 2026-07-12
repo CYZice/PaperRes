@@ -80,7 +80,9 @@ class EvidenceBuilderService:
 
         if full_rebuild:
             self._clear_structure(paper.paper_id)
+            self.db.flush()
             self._delete_all(paper.paper_id)
+            self.db.flush()
         else:
             self._clear_structure(paper.paper_id)
         existing = {
@@ -419,6 +421,9 @@ class EvidenceBuilderService:
             self._delete_evidence(row)
 
     def _delete_evidence(self, row: EvidenceUnit) -> None:
+        self.db.execute(
+            delete(CitationContext).where(CitationContext.evidence_id == row.evidence_id)
+        )
         ids = self.db.scalars(
             select(EvidenceRepresentation.representation_id).where(
                 EvidenceRepresentation.evidence_id == row.evidence_id

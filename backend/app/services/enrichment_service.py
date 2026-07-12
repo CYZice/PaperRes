@@ -13,25 +13,19 @@ from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
 from app.schemas.structure import MultimodalEnrichResponse
 from app.services.mineru_representation import mineru_text, multimodal_text
-from app.services.model_gateway import ModelGateway, ModelGatewayError, get_model_gateway
+from app.services.model_gateway import ModelGateway
 
 
 class EnrichmentService:
-    """Text-only enrichment over canonical MinerU Evidence.
+    """Build deterministic resource context from canonical MinerU evidence."""
 
-    Images are never sent to a model. Figure representations are built from MinerU's
-    caption/layout metadata and nearby canonical text; tables and formulas may use
-    the structured endpoint only with their extracted text.
-    """
-
-    version = "v2-normalized-mineru-text"
+    version = "v3-mineru-resource-context"
 
     def __init__(
         self, db: Session, settings: Settings, model_gateway: ModelGateway | None = None
     ) -> None:
         self.db = db
         self.settings = settings
-        self.model_gateway = model_gateway or get_model_gateway(settings)
 
     def enrich_paper(
         self, paper: Paper, task=None, force: bool = False
@@ -116,7 +110,7 @@ class EnrichmentService:
                     .values(is_active=False)
                 )
                 changed.append(representation_id)
-            except (ModelGatewayError, ValueError, TypeError) as exc:
+            except (ValueError, TypeError) as exc:
                 failed += 1
                 self._record_failure(item, str(exc))
         if changed:
@@ -134,9 +128,10 @@ class EnrichmentService:
         if task:
             details = dict(task.details or {})
             details["provider"] = {
-                "role": "structured",
-                "provider": self.settings.structured_endpoint.provider,
-                "model": self.settings.structured_endpoint.model,
+                "role": None,
+                "provider": None,
+                "model": None,
+                "model_called": False,
                 "vision_called": False,
             }
             details["result"] = result.model_dump()
@@ -164,45 +159,25 @@ class EnrichmentService:
                 "asset_ids": item.asset_ids or [],
             },
         }
-        if item.modality == "figure":
-            base.update({"method": "mineru_caption_context", "vision_called": False})
-            return (
-                multimodal_text(
-                    "figure",
-                    normalized_raw,
-                    caption=caption,
-                    label=label,
-                    section=item.section_title or "",
-                    context=context,
-                ),
-                base,
-                "figure_caption_context",
-            )
-        prompt = {
-            "task": "Summarize only the supplied MinerU-extracted academic content for retrieval. Do not infer values or facts absent from the input.",
-            "modality": item.modality,
-            "content": normalized_raw,
-            "caption": caption,
-            "section": item.section_title,
-            "nearby_text": context,
-            "return": "a JSON object with one required field: embedding_text",
-        }
-        response = self.model_gateway.complete_json(
-            "You are a strict scientific-document text summarizer. Use only supplied text.",
-            json.dumps(prompt, ensure_ascii=False),
-        )
-        summary = str(response.get("embedding_text") or "").strip()
-        if not summary:
-            raise ValueError("Structured model returned no embedding_text.")
         base.update(
             {
-                "method": "structured_text",
-                "model": self.settings.structured_endpoint.model,
-                "structured": response,
+                "method": "mineru_formula_context" if item.modality == "formula" else "mineru_caption_context",
+                "model_called": False,
                 "vision_called": False,
             }
         )
-        return summary, base, f"{item.modality}_structured"
+        return (
+            multimodal_text(
+                item.modality,
+                normalized_raw,
+                caption=caption,
+                label=label,
+                section=item.section_title or "",
+                context=context,
+            ),
+            base,
+            f"{item.modality}_caption_context",
+        )
 
     def _nearby_text(self, item: EvidenceUnit, context_pool: list[EvidenceUnit]) -> str:
         candidates = [row for row in context_pool if row.page == item.page and row.raw_content]
@@ -210,23 +185,23 @@ class EnrichmentService:
         return "\n".join(mineru_text(row.raw_content) for row in candidates[:2])[:2400]
 
     def _record_failure(self, item: EvidenceUnit, message: str) -> None:
-        representation_id = f"{item.evidence_id}_{item.modality}_structured"
+        representation_id = f"{item.evidence_id}_{item.modality}_caption_context"
         row = self.db.get(EvidenceRepresentation, representation_id)
         if row is None:
             self.db.add(
                 EvidenceRepresentation(
                     representation_id=representation_id,
                     evidence_id=item.evidence_id,
-                    repr_type=f"{item.modality}_structured",
+                    repr_type=f"{item.modality}_caption_context",
                     text="",
-                    model_name=self.settings.structured_endpoint.model,
+                    model_name=None,
                     prompt_version=self.version,
                     text_hash=self._hash(""),
                     status="failed",
                     is_active=False,
                     indexable=False,
                     error_message=message,
-                    representation_metadata={"source": "mineru", "vision_called": False},
+                    representation_metadata={"source": "mineru", "model_called": False, "vision_called": False},
                 )
             )
         else:

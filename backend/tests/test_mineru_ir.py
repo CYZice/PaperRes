@@ -46,3 +46,24 @@ def test_mineru_native_structure_enhancer_adds_only_anchored_metadata():
     for item in [*result.sections, *result.callouts, *result.citation_contexts, *result.references]:
         anchor = item.anchor
         assert text[anchor.char_start:anchor.char_end]
+from types import SimpleNamespace
+
+from app.services.mineru_service import MinerUService
+
+
+def test_cached_mineru_result_restores_parse_status_without_external_call(tmp_path):
+    (tmp_path / "pdfs").mkdir()
+    (tmp_path / "pdfs" / "paper_1.pdf").write_bytes(b"cached pdf")
+    paper = SimpleNamespace(paper_id="paper_1", parse_status="running", pdf_storage_key="pdfs/paper_1.pdf")
+    task = SimpleNamespace(details={"provider": {"state": "done"}, "result": {}}, progress=0)
+
+    class Db:
+        def get(self, _model, _paper_id):
+            return object()
+
+    service = MinerUService(Db(), SimpleNamespace(storage_root=str(tmp_path), mineru_api_token="token"))
+
+    result = service.run_task(paper, task)
+
+    assert result["skipped"] is True
+    assert paper.parse_status == "succeeded"

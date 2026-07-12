@@ -8,7 +8,6 @@ from app.core.config import Settings
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.paper import Paper
-from app.models.paper_task import PaperTask
 from app.services.model_gateway import ModelGateway, get_model_gateway
 
 VECTOR_DIMENSION = 1024
@@ -28,18 +27,12 @@ class EmbeddingIndexService:
         self.model_gateway = model_gateway or get_model_gateway(settings)
 
     def build_for_paper(self, paper: Paper, force_rebuild: bool = False) -> EmbeddingBuildResult:
-        task = self.db.scalar(select(PaperTask).where(PaperTask.paper_id == paper.paper_id, PaperTask.operation == "embed").order_by(PaperTask.created_at.desc()).limit(1))
         paper.embedding_status = "building"
-        if task:
-            task.status, task.progress, task.error_message = "running", 0.0, None
         self.db.commit()
         try:
             reps = self.db.scalars(select(EvidenceRepresentation).where(EvidenceRepresentation.evidence.has(paper_id=paper.paper_id), EvidenceRepresentation.status == "success", EvidenceRepresentation.is_active.is_(True), EvidenceRepresentation.indexable.is_(True))).all()
             result = self._embed(reps, paper.paper_id, force_rebuild)
             paper.embedding_status = "ready"
-            # ponytail: the queue owns terminal task status so callers never observe a partial result.
-            if task:
-                task.progress = 0.9
             self.db.commit()
             return result
         except Exception as exc:

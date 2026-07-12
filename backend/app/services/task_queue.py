@@ -33,6 +33,85 @@ INTERACTIVE_QUEUE = "literature-interactive"
 INGEST_QUEUE = "literature-ingest"
 MAINTENANCE_QUEUE = "literature-maintenance"
 QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
+PROCESS_OPERATION = "process"
+ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying")
+
+
+def submit_process_task(
+    db,
+    paper_id: str,
+    *,
+    provider: str = "local",
+    options: dict | None = None,
+    details: dict | None = None,
+) -> tuple[PaperTask, bool]:
+    """Create one complete processing task, or return the paper's active task."""
+    paper = db.scalar(select(Paper).where(Paper.paper_id == paper_id).with_for_update())
+    if not paper:
+        raise ValueError("Paper not found.")
+    active = db.scalar(
+        select(PaperTask)
+        .where(
+            PaperTask.paper_id == paper_id,
+            PaperTask.operation == PROCESS_OPERATION,
+            PaperTask.status.in_(ACTIVE_PROCESS_STATUSES),
+        )
+        .order_by(PaperTask.created_at.desc())
+        .limit(1)
+    )
+    if active:
+        return active, False
+
+    task = PaperTask(
+        task_id=new_id("task"),
+        paper_id=paper_id,
+        operation=PROCESS_OPERATION,
+        provider=provider,
+        status="queued",
+        progress=0.0,
+        details={
+            **(details or {}),
+            "options": options or {},
+            "stage": "queued",
+            "queue": {"attempt": 0, "max_attempts": 4},
+        },
+    )
+    paper.parse_status = "queued"
+    paper.evidence_status = "not_started"
+    paper.multimodal_status = "not_started"
+    paper.embedding_status = "not_started"
+    db.add(task)
+    return task, True
+
+
+def enqueue_submitted_process(db, task: PaperTask) -> PaperTask:
+    """Persist a process task and attach its RQ job without hiding enqueue failures."""
+    db.commit()
+    try:
+        job_id = enqueue_task(task.task_id)
+        task.details = {
+            **dict(task.details or {}),
+            "queue": {**dict((task.details or {}).get("queue") or {}), "job_id": job_id},
+        }
+        db.commit()
+    except Exception as exc:
+        paper = db.get(Paper, task.paper_id)
+        task.status = "failed"
+        task.finished_at = datetime.now(UTC)
+        task.error_message = f"Task queue unavailable: {exc}"
+        task.details = {
+            **dict(task.details or {}),
+            "stage": "failed",
+            "queue": {
+                **dict((task.details or {}).get("queue") or {}),
+                "error_code": "QUEUE_UNAVAILABLE",
+                "last_error": str(exc),
+            },
+        }
+        if paper:
+            paper.parse_status = "failed"
+        db.commit()
+    return task
 
 
 def enqueue_task(task_id: str, job_id: str | None = None) -> str:
@@ -70,7 +149,11 @@ def enqueue_workflow(run_id: str) -> str:
     )
     queue = Queue(queue_name, connection=connection)
     job = queue.enqueue(
-        execute_workflow, run_id, job_id=run_id, retry=Retry(max=3, interval=RQ_RETRY_INTERVALS)
+        execute_workflow,
+        run_id,
+        job_id=run_id,
+        job_timeout=settings.workflow_job_timeout_seconds,
+        retry=Retry(max=3, interval=RQ_RETRY_INTERVALS),
     )
     return job.id
 
@@ -173,7 +256,13 @@ def execute_task(task_id: str) -> None:
     db = SessionLocal()
     try:
         task = db.get(PaperTask, task_id)
-        if not task or task.status in {"succeeded", "stale"}:
+        if not task or task.status in {"succeeded", "stale", "cancelled"}:
+            return
+        if task.operation != PROCESS_OPERATION:
+            task.status = "stale"
+            task.finished_at = datetime.now(UTC)
+            task.details = {**dict(task.details or {}), "stage": "superseded"}
+            db.commit()
             return
         paper = db.get(Paper, task.paper_id)
         if not paper:
@@ -190,12 +279,9 @@ def execute_task(task_id: str) -> None:
         queue_details.pop("last_error", None)
         queue_details.pop("error_code", None)
         details["queue"] = queue_details
-        details["stage"] = "parsing" if task.operation in {"parse", "process"} else task.operation
+        details["stage"] = "parsing"
         task.details = details
-        if task.operation in {"parse", "process"}:
-            paper.parse_status = "running"
-        elif task.operation == "enrich_multimodal":
-            paper.multimodal_status = "running"
+        paper.parse_status = "running"
         _mark_batch_item(db, task, "running")
         db.commit()
         attempt_row = _start_attempt(
@@ -203,105 +289,44 @@ def execute_task(task_id: str) -> None:
         )
 
         options = details.get("options") or {}
-        if task.operation == "parse":
-            _task_stage(db, task, attempt_row, "parsing", 0.05)
-            MinerUService(db, get_settings()).run_task(
-                paper, task, force=bool(options.get("force"))
-            )
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(paper)
-        elif task.operation == "build_evidence":
-            _task_stage(db, task, attempt_row, "evidence", 0.35)
-            EvidenceBuilderService(db, get_settings()).build_for_paper(
+        force_rebuild = bool(options.get("force"))
+        reuse_parse = bool(options.get("reuse_parse"))
+        _task_stage(db, task, attempt_row, "parsing", 0.05)
+        MinerUService(db, get_settings()).run_task(
+            paper, task, force=force_rebuild and not reuse_parse
+        )
+        try:
+            metadata_result = MetadataEnrichmentService().enrich(
                 paper,
-                task,
-                force=bool(options.get("force")),
-                full_rebuild=bool(options.get("full_rebuild")),
+                (Path(get_settings().storage_root).resolve() / "parsed" / paper.paper_id).resolve(),
             )
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(paper)
-        elif task.operation == "embed":
-            _task_stage(db, task, attempt_row, "embedding", 0.55)
-            result = EmbeddingIndexService(db, get_settings()).build_for_paper(
-                paper, force_rebuild=bool(options.get("force"))
-            )
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(
-                paper, include_embedding=True
-            )
-            details = dict(task.details or {})
-            details["result"] = {"embedded": result.embedded_count, "skipped": result.skipped_count}
-            task.details = details
-        elif task.operation == "index":
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(
-                paper, include_embedding=paper.embedding_status == "ready"
-            )
-        elif task.operation == "process":
-            _task_stage(db, task, attempt_row, "parsing", 0.05)
-            MinerUService(db, get_settings()).run_task(
-                paper, task, force=bool(options.get("force"))
-            )
-            try:
-                metadata_result = MetadataEnrichmentService().enrich(
-                    paper,
-                    (
-                        Path(get_settings().storage_root).resolve() / "parsed" / paper.paper_id
-                    ).resolve(),
-                )
-                task.details = {**dict(task.details or {}), "metadata": metadata_result}
-                db.commit()
-            except Exception as metadata_error:
-                task.details = {
-                    **dict(task.details or {}),
-                    "metadata": {
-                        "status": "unavailable",
-                        "error_type": type(metadata_error).__name__,
-                    },
-                }
-                db.commit()
-            _check_cancel(task)
-            _task_stage(db, task, attempt_row, "evidence", 0.35)
-            EvidenceBuilderService(db, get_settings()).build_for_paper(
-                paper,
-                task,
-                force=bool(options.get("force")),
-                full_rebuild=bool(options.get("full_rebuild")),
-            )
-            _check_cancel(task)
-            _task_stage(db, task, attempt_row, "embedding", 0.55)
-            result = EmbeddingIndexService(db, get_settings()).build_for_paper(
-                paper, force_rebuild=bool(options.get("force"))
-            )
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(
-                paper, include_embedding=True
-            )
+            task.details = {**dict(task.details or {}), "metadata": metadata_result}
+            db.commit()
+        except Exception as metadata_error:
             task.details = {
                 **dict(task.details or {}),
-                "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
+                "metadata": {"status": "unavailable", "error_type": type(metadata_error).__name__},
             }
-        elif task.operation == "enrich_multimodal":
-            EnrichmentService(db, get_settings()).enrich_paper(
-                paper, task=task, force=bool(options.get("force"))
-            )
-        elif task.operation == "repair_representations":
-            _task_stage(db, task, attempt_row, "evidence", 0.35)
-            EvidenceBuilderService(db, get_settings()).build_for_paper(paper, task, force=True)
-            _check_cancel(task)
-            EnrichmentService(db, get_settings()).enrich_paper(paper, task=task, force=True)
-            _task_stage(db, task, attempt_row, "embedding", 0.55)
-            result = EmbeddingIndexService(db, get_settings()).build_for_paper(paper)
-            _task_stage(db, task, attempt_row, "indexing", 0.9)
-            PaperSearchIndexService(db, get_settings()).build_for_paper(
-                paper, include_embedding=True
-            )
-            task.details = {
-                **dict(task.details or {}),
-                "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
-            }
-        else:
-            raise RuntimeError(f"Unsupported task operation: {task.operation}")
+            db.commit()
+        _check_cancel(task)
+        _task_stage(db, task, attempt_row, "evidence", 0.35)
+        EvidenceBuilderService(db, get_settings()).build_for_paper(
+            paper, task, force=force_rebuild, full_rebuild=bool(options.get("full_rebuild"))
+        )
+        _check_cancel(task)
+        _task_stage(db, task, attempt_row, "multimodal", 0.46)
+        EnrichmentService(db, get_settings()).enrich_paper(paper, task=task, force=force_rebuild)
+        _check_cancel(task)
+        _task_stage(db, task, attempt_row, "embedding", 0.55)
+        result = EmbeddingIndexService(db, get_settings()).build_for_paper(
+            paper, force_rebuild=force_rebuild
+        )
+        _task_stage(db, task, attempt_row, "indexing", 0.9)
+        PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+        task.details = {
+            **dict(task.details or {}),
+            "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
+        }
 
         task.status, task.progress, task.finished_at = "succeeded", 1.0, datetime.now(UTC)
         task.error_message = None
@@ -325,26 +350,35 @@ def execute_task(task_id: str) -> None:
             will_retry = bool(job and job.retries_left and _is_retryable(exc))
             details = dict(task.details or {})
             queue_details = dict(details.get("queue") or {})
+            failed_stage = str(details.get("stage") or "processing")
             details["queue"] = _retry_details(queue_details, exc, job, task.provider)
+            details["failed_stage"] = failed_stage
             details["stage"] = "retrying" if will_retry else "failed"
             task.details, task.error_message = details, str(exc)
             if will_retry:
                 task.status, task.progress, task.finished_at = "queued", 0.0, None
                 _mark_batch_item(db, task, "retrying", str(exc))
             else:
-                task.status, task.finished_at = "failed", datetime.now(UTC)
+                cancelled = details["queue"].get("error_code") == "TASK_CANCELLED"
+                task.status, task.finished_at = (
+                    "cancelled" if cancelled else "failed",
+                    datetime.now(UTC),
+                )
+                details["stage"] = "cancelled" if cancelled else "failed"
+                task.details = details
                 paper = db.get(Paper, task.paper_id)
-                if paper:
-                    if task.operation in {"parse", "process"}:
+                if paper and task.operation == PROCESS_OPERATION:
+                    stage = str((task.details or {}).get("failed_stage") or "")
+                    if cancelled:
+                        paper.parse_status = "cancelled"
+                    elif stage in {"parsing", "retrying"}:
                         paper.parse_status = "failed"
-                        if task.operation == "process":
-                            paper.evidence_status, paper.embedding_status = "failed", "failed"
-                    elif task.operation == "build_evidence":
+                    elif stage == "evidence":
                         paper.evidence_status = "failed"
-                    elif task.operation == "embed":
-                        paper.embedding_status = "failed"
-                    elif task.operation == "enrich_multimodal":
+                    elif stage == "multimodal":
                         paper.multimodal_status = "failed"
+                    elif stage in {"embedding", "indexing"}:
+                        paper.embedding_status = "failed"
                 _finish_batch_item(db, task, "failed", str(exc))
             _fail_attempt(
                 db,
@@ -431,6 +465,8 @@ def _error_code(exc: Exception) -> str:
         return "RESOURCE_NOT_FOUND"
     if "unsupported" in value or "invalid" in value or "format" in value:
         return "INVALID_INPUT"
+    if "foreignkeyviolation" in error_type or "foreign key constraint" in value:
+        return "DATA_INTEGRITY_BLOCKED"
     return "TASK_EXECUTION_FAILED"
 
 
@@ -527,6 +563,7 @@ def _mark_batch_item(db, task: PaperTask, status: str, error_message: str | None
 
 
 def dispatch_batch_window(db, batch_id: str) -> list[str]:
+    batch = db.get(ImportBatch, batch_id)
     active = int(
         db.scalar(
             select(func.count())
@@ -551,24 +588,19 @@ def dispatch_batch_window(db, batch_id: str) -> list[str]:
     ).all()
     task_ids = []
     for item in items:
-        task = PaperTask(
-            task_id=new_id("task"),
-            paper_id=item.paper_id,
-            operation="process",
+        task, created = submit_process_task(
+            db,
+            item.paper_id,
             provider="batch",
-            status="queued",
-            progress=0.0,
-            details={
-                "batch_id": batch_id,
-                "batch_item_id": item.item_id,
-                "options": {},
-                "stage": "queued",
-                "queue": {"attempt": 0, "max_attempts": 4},
-            },
+            details={"batch_id": batch_id, "batch_item_id": item.item_id},
         )
-        db.add(task)
-        item.status, item.attempts = "queued", item.attempts + 1
-        task_ids.append(task.task_id)
+        if created:
+            item.status, item.attempts = "queued", item.attempts + 1
+            task_ids.append(task.task_id)
+        else:
+            item.status, item.error_message = "failed", "Paper already has an active process task."
+            if batch:
+                batch.failed_items += 1
     return task_ids
 
 
@@ -648,10 +680,36 @@ def watchdog() -> dict:
         db.commit()
     finally:
         db.close()
+    recovered_success, interrupted = [], []
     for task_id, job_id in recovered:
-        enqueue_task(task_id, job_id=job_id)
+        try:
+            enqueue_task(task_id, job_id=job_id)
+            recovered_success.append(task_id)
+        except Exception as exc:
+            db = SessionLocal()
+            try:
+                task = db.get(PaperTask, task_id)
+                if task and task.status == "queued":
+                    task.status = "interrupted"
+                    task.finished_at = datetime.now(UTC)
+                    task.error_message = f"Worker recovery could not be queued: {exc}"
+                    task.details = {
+                        **dict(task.details or {}),
+                        "stage": "interrupted",
+                        "failed_stage": (task.details or {}).get("stage", "processing"),
+                        "queue": {
+                            **dict((task.details or {}).get("queue") or {}),
+                            "error_code": "QUEUE_UNAVAILABLE",
+                            "last_error": str(exc),
+                        },
+                    }
+                    db.commit()
+                    interrupted.append(task_id)
+            finally:
+                db.close()
     return {
-        "recovered": [item[0] for item in recovered],
+        "recovered": recovered_success,
+        "interrupted": interrupted,
         "promoted": promoted,
         "reconciled_batches": reconciled,
     }

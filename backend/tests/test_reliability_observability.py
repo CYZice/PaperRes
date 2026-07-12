@@ -1,17 +1,19 @@
-import json
-from pathlib import Path
-
-import requests
 import base64
+import json
 import os
-import pytest
 from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import requests
 
 from app.core.config import ModelEndpointConfig, Settings
 from app.schemas.v1 import SystemHealthComponent
+from app.services import task_queue
 from app.services.model_gateway import DashScopeModelGateway
-from app.services.task_queue import _is_retryable, _retry_details
 from app.services.provider_control_service import ProviderError, SecretCipher
+from app.services.task_queue import _is_retryable, _retry_details
 from app.services.trace import trace_operation
 
 
@@ -81,6 +83,37 @@ def test_worker_enables_rq_scheduler_for_delayed_retries():
     source = (Path(__file__).parents[1] / "app" / "worker.py").read_text(encoding="utf-8")
 
     assert "with_scheduler=True" in source
+
+
+def test_workflow_queue_uses_configured_job_timeout(monkeypatch):
+    captured = {}
+
+    class Connection:
+        def get(self, _key):
+            return None
+
+    class FakeQueue:
+        def __init__(self, name, connection):
+            captured["name"] = name
+            captured["connection"] = connection
+
+        def enqueue(self, function, *args, **kwargs):
+            captured["function"] = function
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(id="job_test")
+
+    monkeypatch.setattr(
+        task_queue,
+        "get_settings",
+        lambda: Settings(app_env="test", workflow_job_timeout_seconds=900),
+    )
+    monkeypatch.setattr(task_queue.redis.Redis, "from_url", lambda _url: Connection())
+    monkeypatch.setattr(task_queue, "Queue", FakeQueue)
+
+    assert task_queue.enqueue_workflow("run_test") == "job_test"
+    assert captured["name"] == task_queue.INTERACTIVE_QUEUE
+    assert captured["kwargs"]["job_timeout"] == 900
 
 
 def test_system_health_accepts_structured_scheduler_details():

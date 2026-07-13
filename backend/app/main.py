@@ -10,7 +10,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.routes import admin, health, v1
+from app.api.routes import admin, discovery, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
 
@@ -96,6 +96,10 @@ def create_app() -> FastAPI:
                 "description": "Paper processing tasks, evidence packs, and grounding.",
             },
             {"name": "Bibliography", "description": "Reference formatting."},
+            {
+                "name": "External Discovery",
+                "description": "Discover open literature and stage licensed PDFs locally.",
+            },
             {"name": "System", "description": "Service health and dependency readiness."},
         ],
     )
@@ -143,6 +147,26 @@ def create_app() -> FastAPI:
             "Catalog",
             "Search papers",
             "Search local papers with metadata, full-text lexical, and optional semantic retrieval.",
+        ),
+        ("get", "/api/v1/discovery/sources"): (
+            "External Discovery",
+            "List discovery sources",
+            "List external scholarly sources and their local configuration status.",
+        ),
+        ("post", "/api/v1/discovery/search"): (
+            "External Discovery",
+            "Search external papers",
+            "Search OpenAlex without creating local paper records or downloading content.",
+        ),
+        ("post", "/api/v1/discovery/works/resolve"): (
+            "External Discovery",
+            "Resolve external paper",
+            "Resolve one OpenAlex work and enrich its open-access PDF candidates with Unpaywall.",
+        ),
+        ("post", "/api/v1/discovery/downloads"): (
+            "External Discovery",
+            "Stage external PDF",
+            "Resolve an external work server-side and store one policy-eligible PDF in local staging.",
         ),
         ("get", "/api/v1/import-batches/{batch_id}"): (
             "Workflow", "Get import batch", "Read progress and failures for a queued local import batch."
@@ -252,6 +276,9 @@ def create_app() -> FastAPI:
     error_statuses = {
         ("get", "/api/v1/papers/meta-catalog"): [400],
         ("post", "/api/v1/papers/search"): [400],
+        ("post", "/api/v1/discovery/search"): [400, 502, 503],
+        ("post", "/api/v1/discovery/works/resolve"): [400, 404, 502, 503],
+        ("post", "/api/v1/discovery/downloads"): [400, 404, 409, 413, 502, 503],
         ("get", "/api/v1/import-batches/{batch_id}"): [404],
         ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): [404],
         ("post", "/api/v1/papers"): [400],
@@ -353,6 +380,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(v1.router)
+    app.include_router(discovery.router)
     app.include_router(admin.router)
 
     return app

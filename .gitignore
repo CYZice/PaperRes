@@ -22,6 +22,7 @@ storage/smoke_pdf_structure_report*.json
 storage/pdfs/*
 storage/parsed/*
 storage/assets/*
+storage/downloads/*
 storage/.reupload-staging/
 storage/smoke_v1_real_pipeline_report.json
 frontend/.*.png

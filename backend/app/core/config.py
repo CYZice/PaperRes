@@ -37,6 +37,14 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://localhost:6379/0"
     storage_root: str = "../storage"
+    discovery_download_root: str = "../storage/downloads"
+    discovery_max_download_bytes: int = 50 * 1024 * 1024
+    discovery_request_timeout_seconds: int = 30
+    discovery_user_agent: str = "Literature-KB/0.1 (external literature discovery)"
+    discovery_allow_fake_ip_dns: bool = False
+    discovery_contact_email: str | None = None
+    openalex_api_key: str | None = None
+    unpaywall_email: str | None = None
     mineru_api_token: str | None = None
     mineru_base_url: str = "https://mineru.net"
     mineru_model_version: str = "vlm"

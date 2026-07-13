@@ -36,6 +36,8 @@ npm run dev
 
 ### 论文与内容层
 
+- 通过 OpenAlex 搜索外部开放论文，并用 Unpaywall 补充 DOI 的 OA PDF 候选。
+- 将许可证满足策略的 PDF 暂存到本地 `storage/downloads/`，不自动创建 Paper。
 - 上传 PDF，创建论文记录。
 - 对论文做 parse，生成 canonical content。
 - 浏览论文摘要、年份、doi、venue、语言、处理状态与能力标记。
@@ -204,6 +206,16 @@ citations/ground -> workflows/{run_id}
 ```text
 papers (upload) -> papers/{paper_id}/operations/{operation} -> tasks/{task_id}
 ```
+
+### 场景 5：先发现外部 OA 论文并暂存 PDF
+
+```text
+discovery/search -> discovery/works/resolve -> discovery/downloads
+```
+
+外部发现与本地论文库是两个边界：`discovery/search` 不创建 Paper，`discovery/downloads`
+只把通过许可证策略的 PDF 和元数据 sidecar 写入 `storage/downloads/`。需要入库时，再对该目录
+使用批量导入命令。下载请求只接受 OpenAlex ID 或 DOI，不接受调用方提供任意 URL。
 
 ## 7. 开发 agent 时建议先看哪里
 

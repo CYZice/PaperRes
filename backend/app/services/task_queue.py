@@ -30,6 +30,8 @@ from app.services.metadata_enrichment_service import MetadataEnrichmentService
 from app.services.mineru_service import MinerUService
 from app.services.paper_search_service import PaperSearchIndexService
 from app.services.provider_control_service import aggregate_provider_metrics
+from app.services.external_errors import classify_external_error
+from app.services.operations_service import evaluate_alerts, flush_api_metrics
 from app.services.remote_import_service import RemoteImportService
 from app.services.workflow_service import CitationGroundingWorkflow, EvidencePackWorkflow
 
@@ -100,6 +102,10 @@ def submit_process_task(
         provider=provider,
         status="queued",
         progress=0.0,
+        stage="queued",
+        attempt_count=0,
+        max_attempts=4,
+        root_task_id=(details or {}).get("root_task_id") or task_id,
         details={
             **(details or {}),
             "options": options or {},
@@ -138,6 +144,10 @@ def submit_embedding_rebuild(db, model: str, config_version: int) -> PaperTask:
         provider="admin",
         status="queued",
         progress=0.0,
+        stage="queued",
+        attempt_count=0,
+        max_attempts=4,
+        root_task_id=task_id,
         details={
             "stage": "queued",
             "target_model": model,
@@ -174,6 +184,10 @@ def submit_embedding_repair(
         provider=provider,
         status="paused" if wait_for_task_id else "queued",
         progress=0.0,
+        stage="waiting_for_cancel" if wait_for_task_id else "queued",
+        attempt_count=0,
+        max_attempts=2,
+        root_task_id=task_id,
         details={
             "stage": "waiting_for_cancel" if wait_for_task_id else "queued",
             "scope": "missing_or_stale_only",
@@ -467,6 +481,12 @@ def execute_task(task_id: str) -> None:
         details["queue"] = queue_details
         details["stage"] = "parsing"
         task.details = details
+        task.stage = "parsing"
+        task.attempt_count = queue_details["attempt"]
+        task.max_attempts = queue_details["max_attempts"]
+        task.next_retry_at = None
+        task.error_code = None
+        task.error_domain = None
         paper.parse_status = "running"
         _mark_batch_item(db, task, "running")
         db.commit()
@@ -481,6 +501,7 @@ def execute_task(task_id: str) -> None:
         MinerUService(db, get_settings()).run_task(
             paper, task, force=force_rebuild and not reuse_parse
         )
+        task.last_completed_stage = "parsing"
         try:
             metadata_result = MetadataEnrichmentService().enrich(
                 paper,
@@ -499,9 +520,11 @@ def execute_task(task_id: str) -> None:
         EvidenceBuilderService(db, get_settings()).build_for_paper(
             paper, task, force=force_rebuild, full_rebuild=bool(options.get("full_rebuild"))
         )
+        task.last_completed_stage = "evidence"
         _check_cancel(task)
         _task_stage(db, task, attempt_row, "multimodal", 0.46)
         EnrichmentService(db, get_settings()).enrich_paper(paper, task=task, force=force_rebuild)
+        task.last_completed_stage = "multimodal"
         _check_cancel(task)
         _task_stage(db, task, attempt_row, "embedding", 0.55)
         if _embedding_rebuild_active(db):
@@ -519,8 +542,10 @@ def execute_task(task_id: str) -> None:
         result = EmbeddingIndexService(db, get_settings()).build_for_paper(
             paper, force_rebuild=force_rebuild, should_cancel=check_embedding_cancel
         )
+        task.last_completed_stage = "embedding"
         _task_stage(db, task, attempt_row, "indexing", 0.9)
         PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+        task.last_completed_stage = "indexing"
         _refresh_and_assert_current_job(db, task)
         task.details = {
             **dict(task.details or {}),
@@ -528,6 +553,7 @@ def execute_task(task_id: str) -> None:
         }
 
         task.status, task.progress, task.finished_at = "succeeded", 1.0, datetime.now(UTC)
+        task.stage = "succeeded"
         task.error_message = None
         queue_details = {
             key: value
@@ -552,6 +578,7 @@ def execute_task(task_id: str) -> None:
         next_tasks = []
         automatic_repair = None
         if task:
+            classified = classify_external_error(exc)
             job = get_current_job()
             details = dict(task.details or {})
             queue_details = dict(details.get("queue") or {})
@@ -566,8 +593,11 @@ def execute_task(task_id: str) -> None:
             details["failed_stage"] = failed_stage
             details["stage"] = "retrying" if will_retry else "failed"
             task.details, task.error_message = details, str(exc)
+            task.error_code, task.error_domain = classified.code, classified.domain
             if will_retry:
-                task.status, task.progress, task.finished_at = "queued", 0.0, None
+                task.status, task.progress, task.finished_at = "retrying", 0.0, None
+                task.stage = "retrying"
+                task.next_retry_at = datetime.fromisoformat(details["queue"]["next_retry_at"]) if details["queue"].get("next_retry_at") else None
                 _mark_batch_item(db, task, "retrying", str(exc))
             else:
                 cancelled = details["queue"].get("error_code") == "TASK_CANCELLED"
@@ -575,6 +605,7 @@ def execute_task(task_id: str) -> None:
                     "cancelled" if cancelled else "failed",
                     datetime.now(UTC),
                 )
+                task.stage = "cancelled" if cancelled else "failed"
                 details["stage"] = (
                     "cancelled" if cancelled else "waiting_manual"
                     if task.operation == EMBEDDING_REPAIR_OPERATION else "failed"
@@ -819,6 +850,18 @@ def _execute_embedding_repair(db, task: PaperTask, job) -> None:
         **dict(task.details or {}), "stage": "succeeded",
         "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
     }
+    source_task_id = details.get("source_task_id")
+    source_task = db.get(PaperTask, source_task_id) if source_task_id else None
+    if source_task and source_task.operation == PROCESS_OPERATION:
+        source_task.details = {
+            **dict(source_task.details or {}),
+            "recovery": {
+                "status": "succeeded",
+                "task_id": task.task_id,
+                "stage": "embedding",
+                "completed_at": datetime.now(UTC).isoformat(),
+            },
+        }
     _finish_attempt(attempt, "succeeded", "succeeded")
     db.commit()
 
@@ -978,12 +1021,13 @@ def release_waiting_embedding_repairs(db) -> list[str]:
 
 
 def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> dict:
+    classified = classify_external_error(exc)
     retries_left = int(getattr(job, "retries_left", 0) or 0)
     retry_index = max(0, len(RQ_RETRY_INTERVALS) - retries_left)
     result = {
         **details,
         "last_error": str(exc),
-        "error_code": _error_code(exc),
+        "error_code": classified.code,
         "provider": getattr(exc, "provider", None) or provider,
         "credential_id": getattr(exc, "credential_id", None),
         "max_attempts": max(
@@ -1000,38 +1044,11 @@ def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> 
 
 
 def _error_code(exc: Exception) -> str:
-    if getattr(exc, "error_code", None):
-        return exc.error_code
-    value = str(exc).lower()
-    error_type = type(exc).__name__.lower()
-    if "429" in value or "rate limit" in value:
-        return "PROVIDER_RATE_LIMITED"
-    if "timeout" in value or "timeout" in error_type:
-        return "PROVIDER_TIMEOUT"
-    if "http 5" in value or "connection" in value or "connection" in error_type:
-        return "PROVIDER_UNAVAILABLE"
-    if "not found" in value or "no longer exists" in value or "missing" in value:
-        return "RESOURCE_NOT_FOUND"
-    if "unsupported" in value or "invalid" in value or "format" in value:
-        return "INVALID_INPUT"
-    if "foreignkeyviolation" in error_type or "foreign key constraint" in value:
-        return "DATA_INTEGRITY_BLOCKED"
-    return "TASK_EXECUTION_FAILED"
+    return classify_external_error(exc).code
 
 
 def _is_retryable(exc: Exception) -> bool:
-    if hasattr(exc, "retryable"):
-        return bool(exc.retryable)
-    value = str(exc).lower()
-    if "http 4" in value and "429" not in value:
-        return False
-    if any(
-        marker in value
-        for marker in ("timeout", "timed out", "connection", "http 429", "http 5", "rate limit")
-    ):
-        return True
-    # Provider clients do not always preserve HTTP details, but their transient class name does.
-    return type(exc).__name__ in {"ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout"}
+    return classify_external_error(exc).retryable
 
 
 def _start_attempt(
@@ -1086,6 +1103,7 @@ def _task_stage(
     _refresh_and_assert_current_job(db, task)
     _check_cancel(task)
     task.progress = progress
+    task.stage = stage
     task.details = {**dict(task.details or {}), "stage": stage}
     attempt.stage = stage
     db.commit()
@@ -1499,12 +1517,19 @@ def _recover_orphan(owner, owner_id: str, kind: str) -> None:
     )
     queue.pop("next_enqueue_at", None)
     owner.status = "retrying"
+    if isinstance(owner, PaperTask):
+        owner.stage = "retrying"
+        owner.error_code = f"ORPHAN_{kind.upper()}_RECOVERED"
+        owner.error_domain = "platform"
     owner.details = {**details, "stage": "retrying", "queue": queue}
 
 
 def watchdog_tick() -> dict:
     try:
-        return watchdog()
+        result = watchdog()
+        flush_api_metrics()
+        evaluate_alerts()
+        return result
     except Exception as exc:
         logger.exception("Maintenance watchdog tick failed")
         return {"error_code": "WATCHDOG_TICK_FAILED", "error_type": type(exc).__name__}

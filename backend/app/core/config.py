@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     embedding_dimension: int = 1024
     embedding_timeout_seconds: int = 60
     paper_search_semantic_timeout_seconds: int = 1
-    model_retry_max_attempts: int = 3
+    model_retry_max_attempts: int = 2
     workflow_job_timeout_seconds: int = 900
     ingest_job_timeout_seconds: int = 7200
 

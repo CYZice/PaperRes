@@ -149,6 +149,39 @@ class ConfigAuditLog(Base):
     )
 
 
+class OperationalMetricHourly(Base):
+    __tablename__ = "operational_metric_hourly"
+    __table_args__ = (UniqueConstraint("bucket_start", "metric", name="uq_operational_metric_hour"),)
+
+    metric_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    metric: Mapped[str] = mapped_column(String(64), index=True)
+    total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    good: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_sum_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_max_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class OperationalAlert(Base):
+    __tablename__ = "operational_alerts"
+
+    alert_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(128), index=True)
+    rule: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(String(20), index=True)
+    status: Mapped[str] = mapped_column(String(20), index=True, default="active")
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    occurrence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    acknowledged_note: Mapped[str | None] = mapped_column(Text)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class EvidenceJudgement(Base):
     __tablename__ = "evidence_judgements"
     __table_args__ = (UniqueConstraint("cache_key", name="uq_evidence_judgement_cache"),)

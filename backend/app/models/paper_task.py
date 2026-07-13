@@ -24,5 +24,13 @@ class PaperTask(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stage: Mapped[str | None] = mapped_column(String(50), index=True)
+    last_completed_stage: Mapped[str | None] = mapped_column(String(50))
+    error_code: Mapped[str | None] = mapped_column(String(64), index=True)
+    error_domain: Mapped[str | None] = mapped_column(String(20), index=True)
+    attempt_count: Mapped[int] = mapped_column(default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(default=4, nullable=False)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    root_task_id: Mapped[str | None] = mapped_column(String(64), index=True)
 
     paper = relationship("Paper", back_populates="tasks")

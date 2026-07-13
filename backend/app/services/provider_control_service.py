@@ -12,7 +12,6 @@ import redis
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from rq import get_current_job
 from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import ModelEndpointConfig, Settings
@@ -400,16 +399,22 @@ def aggregate_provider_metrics() -> dict:
                 "latency_sum_ms": row[9] or 0,
                 "latency_max_ms": row[10] or 0,
             }
-            statement = insert(ProviderMetricHourly).values(**values)
-            statement = statement.on_conflict_do_update(
-                constraint="uq_provider_metric_bucket",
-                set_={
-                    key: value
-                    for key, value in values.items()
-                    if key not in {"metric_id", "bucket_start", "role", "provider", "model"}
-                },
+            existing = db.scalar(
+                select(ProviderMetricHourly).where(
+                    ProviderMetricHourly.bucket_start == values["bucket_start"],
+                    ProviderMetricHourly.role == values["role"],
+                    ProviderMetricHourly.provider == values["provider"],
+                    ProviderMetricHourly.model.is_(None)
+                    if values["model"] is None
+                    else ProviderMetricHourly.model == values["model"],
+                )
             )
-            db.execute(statement)
+            if existing:
+                for key, value in values.items():
+                    if key not in {"metric_id", "bucket_start", "role", "provider", "model"}:
+                        setattr(existing, key, value)
+            else:
+                db.add(ProviderMetricHourly(**values))
         deleted = db.execute(
             delete(ProviderCallEvent).where(ProviderCallEvent.created_at < cutoff)
         ).rowcount

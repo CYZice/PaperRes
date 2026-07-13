@@ -13,6 +13,8 @@ from app.models.operational_control import (
     ProviderConfig,
     ProviderCredential,
     ProviderMetricHourly,
+    OperationalAlert,
+    OperationalMetricHourly,
 )
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
@@ -45,4 +47,6 @@ __all__ = [
     "ProviderConfig",
     "ProviderCredential",
     "ProviderMetricHourly",
+    "OperationalAlert",
+    "OperationalMetricHourly",
 ]

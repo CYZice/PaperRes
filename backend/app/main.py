@@ -2,6 +2,7 @@ import hmac
 import hashlib
 import logging
 import uuid
+from time import perf_counter
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -13,6 +14,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.api.routes import admin, discovery, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
+from app.services.operations_service import record_api_request
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,14 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id},
             )
         return await call_next(request)
+
+
+class ApiMetricsMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        started = perf_counter()
+        response = await call_next(request)
+        record_api_request(request.url.path, response.status_code, round((perf_counter() - started) * 1000))
+        return response
 
 
 def create_app() -> FastAPI:
@@ -104,6 +114,7 @@ def create_app() -> FastAPI:
         ],
     )
     app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token, admin_token=settings.admin_api_token)
+    app.add_middleware(ApiMetricsMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:5174", "http://localhost:5174"],

@@ -17,7 +17,7 @@ class StrictDiscoveryModel(BaseModel):
 
 
 class DiscoverySourceInfo(BaseModel):
-    source: Literal["openalex", "unpaywall"]
+    source: str
     role: Literal["search_and_resolve", "doi_resolver"]
     configured: bool
     requires_key: bool
@@ -41,7 +41,7 @@ class DiscoveryDownloadCandidate(BaseModel):
 
 
 class DiscoveryPaper(BaseModel):
-    source: Literal["openalex"] = "openalex"
+    source: str = "openalex"
     external_id: str
     doi: str | None = None
     arxiv_id: str | None = None
@@ -65,7 +65,7 @@ class DiscoveryPaper(BaseModel):
 
 class DiscoverySearchRequest(StrictDiscoveryModel):
     query: str = Field(min_length=1, max_length=500)
-    source: Literal["openalex"] = "openalex"
+    source: str = "openalex"
     year_from: int | None = Field(default=None, ge=1800, le=2200)
     year_to: int | None = Field(default=None, ge=1800, le=2200)
     open_access_only: bool = True
@@ -81,20 +81,24 @@ class DiscoverySearchRequest(StrictDiscoveryModel):
 
 
 class DiscoverySearchResponse(BaseModel):
-    source: Literal["openalex"] = "openalex"
+    source: str = "openalex"
     items: list[DiscoveryPaper]
     total: int
     next_cursor: str | None = None
 
 
 class DiscoveryResolveRequest(StrictDiscoveryModel):
+    source: str = "openalex"
+    external_id: str | None = Field(default=None, min_length=1, max_length=255)
     openalex_id: str | None = Field(default=None, pattern=r"^W\d+$")
     doi: str | None = Field(default=None, min_length=3, max_length=255)
 
     @model_validator(mode="after")
     def require_one_identifier(self):
-        if bool(self.openalex_id) == bool(self.doi):
-            raise ValueError("Provide exactly one of openalex_id or doi")
+        if sum(bool(value) for value in (self.external_id, self.openalex_id, self.doi)) != 1:
+            raise ValueError("Provide exactly one of external_id, openalex_id or doi")
+        if self.openalex_id and self.source != "openalex":
+            raise ValueError("openalex_id requires source=openalex")
         return self
 
 

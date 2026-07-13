@@ -34,11 +34,12 @@ class RemoteImportService:
         self,
         task: PaperTask,
         *,
+        source: str = "openalex",
         external_id: str,
         license_acknowledged: bool,
     ) -> RemoteImportResult:
         discovery = DiscoveryService(self.settings)
-        paper = discovery.resolve(openalex_id=external_id)
+        paper = discovery.resolve(source=source, external_id=external_id)
         metadata = self._metadata(paper)
         ingestion = IngestionService(
             self.db, self.settings.storage_root, self.settings.max_upload_bytes
@@ -87,7 +88,7 @@ class RemoteImportService:
                     f"{paper.external_id}.pdf",
                     title=paper.title,
                     metadata=metadata,
-                    source_provenance="openalex",
+                    source_provenance=source,
                 )
             registered = self.db.get(Paper, result.paper_id)
             if not registered:
@@ -112,7 +113,7 @@ class RemoteImportService:
             "arxiv_id": paper.arxiv_id,
             "pmid": paper.pmid,
             "pmcid": paper.pmcid,
-            "openalex_id": paper.external_id,
+            f"{paper.source}_id": paper.external_id,
             "venue": paper.venue,
             "abstract": paper.abstract,
             "publication_type": paper.publication_type,

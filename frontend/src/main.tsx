@@ -6,7 +6,7 @@ type View = "dashboard" | "library" | "studio" | "admin" | "reference";
 type Tab = "search" | "context" | "source" | "resource" | "pack" | "grounding";
 type Scope = "library" | "selected" | "custom";
 type Debug = "off" | "basic" | "verbose";
-type CatalogSource = "local" | "all" | "openalex";
+type CatalogSource = "local" | "all" | string;
 type Paper = Record<string, any> & { paper_id: string; title?: string };
 type Task = Record<string, any> & { task_id: string; paper_id?: string; status: string; progress?: number };
 type Hit = Record<string, any> & { evidence_id: string; paper?: Paper; content?: Record<string, string>; assets?: any[] };
@@ -33,6 +33,7 @@ function App() {
   const [yearTo, setYearTo] = useState("");
   const [ready, setReady] = useState("");
   const [catalogSource, setCatalogSource] = useState<CatalogSource>("local");
+  const [discoverySources, setDiscoverySources] = useState<any[]>([{ source: "openalex", role: "search_and_resolve" }]);
   const [literatureMeta, setLiteratureMeta] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [paper, setPaper] = useState<Paper | null>(null);
@@ -103,7 +104,8 @@ function App() {
     try {
       if (catalogSource !== "local") {
         if (!query.trim()) { setPapers([]); setTotal(0); setLiteratureMeta(null); setNotice("远程搜索需要输入关键词。"); return; }
-        const result = await api("POST", "/api/v1/literature/search", { body: { query: query.trim(), search_mode: "hybrid", sources: catalogSource === "all" ? ["local", "openalex"] : ["openalex"], filters: { year_from: from, year_to: to }, page_size: 20, cursor: null } });
+        const remoteSources = discoverySources.map((item: any) => item.source);
+        const result = await api("POST", "/api/v1/literature/search", { body: { query: query.trim(), search_mode: "hybrid", sources: catalogSource === "all" ? ["local", ...remoteSources] : [catalogSource], filters: { year_from: from, year_to: to }, page_size: 20, cursor: null } });
         const items = (result.items || []).map((hit: any) => ({ ...(hit.local_paper || {}), ...hit.metadata, paper_id: hit.local_paper?.paper_id || hit.identity_key, _literature: hit }));
         setPapers(items); setTotal(items.length); setPage(1); setLiteratureMeta(result);
         if (result.partial) setNotice("远程来源发生降级；当前结果仍包含可用的本地数据或缓存。");
@@ -113,7 +115,7 @@ function App() {
       }
     } catch (error) { setNotice(`Library load failed: ${message(error)}`); }
     finally { setLoading(false); }
-  }, [api, catalogSource, page, query, ready, yearFrom, yearTo]);
+  }, [api, catalogSource, discoverySources, page, query, ready, yearFrom, yearTo]);
   const importLiterature = async (item: Paper) => {
     const remote = item._literature?.remote;
     if (!remote || remote.license_policy === "blocked") return;
@@ -121,7 +123,7 @@ function App() {
     if (acknowledged && !window.confirm(`该论文的许可证为 ${remote.license || "未知"}，系统要求确认后才能下载。许可证分类仅是下载策略，不构成法律意见。是否继续？`)) return;
     setBusy(`import:${remote.external_id}`);
     try {
-      let batch = await api("POST", "/api/v1/literature/imports", { body: { items: [{ source: "openalex", external_id: remote.external_id, license_acknowledged: acknowledged }] } });
+      let batch = await api("POST", "/api/v1/literature/imports", { body: { items: [{ source: remote.source, external_id: remote.external_id, license_acknowledged: acknowledged }] } });
       setNotice(`已提交远程导入 ${batch.batch_id}。`);
       for (let attempt = 0; attempt < 180 && !["succeeded", "partial_failed", "failed"].includes(batch.status); attempt += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
@@ -146,6 +148,7 @@ function App() {
   }, [api]);
 
   useEffect(() => { void refreshHealth(); void refreshOverview(); }, [refreshHealth, refreshOverview]);
+  useEffect(() => { void api("GET", "/api/v1/discovery/sources").then((result) => setDiscoverySources((result.items || []).filter((item: any) => item.role === "search_and_resolve"))).catch(() => undefined); }, [api]);
   useEffect(() => { void loadPapers(1); }, [base]); // load after API host changes
   useEffect(() => {
     const refresh = () => {
@@ -214,7 +217,7 @@ function App() {
   const groundClaim = async () => { if (!claim.trim()) return setNotice("Enter a draft before grounding."); if (scope !== "library" && !scopeIds.length) return setNotice("The selected scope has no papers. Select papers in Library first."); setBusy("grounding"); try { const run = await api("POST", "/api/v1/citations/ground", { body: { draft: claim.trim(), scope: { paper_ids: scopeIds } } }); setWorkflowRun(run); setGrounding(await waitWorkflow(run.run_id)); setTab("grounding"); } catch (error) { setNotice(`Citation grounding failed: ${message(error)}`); } finally { setBusy(""); } };
   const loadWorkflowSample = () => { const target = paper || papers.find((item) => item.capabilities?.can_search_evidence || item.processing_status?.embedding === "ready"); if (!target) return setNotice("No searchable paper is loaded. Build evidence and embeddings for a paper first."); const sample = "Non-flammable electrolyte enables Li-metal batteries with aggressive cathode chemistries."; setPackClaims(sample); setClaim(sample); setCustom([target.paper_id]); setScope("custom"); setNotice(`Loaded a workflow sample scoped to ${target.title || target.paper_id}.`); };
 
-  const props: any = { base, setBase, token, setToken, debug, setDebug, health, healthError, refreshHealth, overview, refreshOverview, papers, total, page, query, setQuery, yearFrom, setYearFrom, yearTo, setYearTo, ready, setReady, catalogSource, setCatalogSource, literatureMeta, importLiterature, loading, loadPapers, paper, setPaper, content, assets, drawerTab, setDrawerTab, openPaper, custom, toggleCustom, showUpload, setShowUpload, upload, pipeline, setPipeline, task, scope, setScope, scopeIds, tab, setTab, question, setQuestion, searchEvidence, hits, searchMeta, context, source, resource, pack, packClaims, setPackClaims, claim, setClaim, grounding, workflowRun, evidenceId, setEvidenceId, runContext, runSource, openContext, openSource, openResource, buildPack, groundClaim, loadWorkflowSample, busy, call, recent, notice, showInspector, setShowInspector, showDeveloper, setShowDeveloper, api };
+  const props: any = { base, setBase, token, setToken, debug, setDebug, health, healthError, refreshHealth, overview, refreshOverview, papers, total, page, query, setQuery, yearFrom, setYearFrom, yearTo, setYearTo, ready, setReady, catalogSource, setCatalogSource, discoverySources, literatureMeta, importLiterature, loading, loadPapers, paper, setPaper, content, assets, drawerTab, setDrawerTab, openPaper, custom, toggleCustom, showUpload, setShowUpload, upload, pipeline, setPipeline, task, scope, setScope, scopeIds, tab, setTab, question, setQuestion, searchEvidence, hits, searchMeta, context, source, resource, pack, packClaims, setPackClaims, claim, setClaim, grounding, workflowRun, evidenceId, setEvidenceId, runContext, runSource, openContext, openSource, openResource, buildPack, groundClaim, loadWorkflowSample, busy, call, recent, notice, showInspector, setShowInspector, showDeveloper, setShowDeveloper, api };
   return <div className="app-shell"><Sidebar view={view} setView={setView} developer={() => setShowDeveloper(true)} admin={() => setView("admin")} /><main className="workspace"><Topbar {...props} /><div className="noticebar">{notice}</div>{view === "dashboard" && <Dashboard {...props} />}{view === "library" && <Library {...props} />}{view === "studio" && <Studio {...props} />}{view === "admin" && <Suspense fallback={<div className="page muted">Loading admin workspace...</div>}><AdminView base={base} /></Suspense>}{view === "reference" && <Reference {...props} />}</main>{showInspector && <Inspector call={call} recent={recent} debug={debug} close={() => setShowInspector(false)} />}{paper && <PaperDrawer {...props} close={() => setPaper(null)} />}{showUpload && <UploadModal close={() => setShowUpload(false)} submit={upload} busy={busy === "upload"} />}{showDeveloper && <Developer {...props} close={() => setShowDeveloper(false)} />}</div>;
 }
 

@@ -123,6 +123,22 @@ def test_openalex_search_is_normalized_and_keeps_cursor():
     assert session.calls[0][1]["params"]["api_key"] == "key"
 
 
+def test_registered_provider_dispatches_search_and_resolve():
+    session = FakeSession(
+        [
+            FakeResponse({"meta": {"count": 1}, "results": [openalex_work()]}),
+            FakeResponse(openalex_work()),
+        ]
+    )
+    service = DiscoveryService(Settings(app_env="test"), session=session)
+
+    searched = service.search("openalex", "open science")
+    resolved = service.resolve(source="openalex", external_id="W123")
+
+    assert searched.source == resolved.source == "openalex"
+    assert resolved.external_id == "W123"
+
+
 def test_resolve_adds_unpaywall_candidate_and_deduplicates_urls():
     work = openalex_work()
     session = FakeSession(

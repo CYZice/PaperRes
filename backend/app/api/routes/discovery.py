@@ -54,16 +54,19 @@ def _error(request: Request, code: str, message: str, status_code: int) -> JSONR
 @router.get("/sources", response_model=DiscoverySourcesResponse)
 def sources(request: Request):
     settings = get_settings()
+    discovery = DiscoveryService(settings)
     return _json(
         {
             "items": [
                 {
-                    "source": "openalex",
+                    "source": source,
                     "role": "search_and_resolve",
-                    "configured": bool(settings.openalex_api_key),
+                    "configured": bool(settings.openalex_api_key) if source == "openalex" else True,
                     "requires_key": False,
-                    "notes": "A free API key is recommended for usable daily limits.",
-                },
+                    "notes": "A free API key is recommended for usable daily limits." if source == "openalex" else "",
+                }
+                for source in discovery.providers
+            ] + [
                 {
                     "source": "unpaywall",
                     "role": "doi_resolver",
@@ -80,7 +83,8 @@ def sources(request: Request):
 @router.post("/search", response_model=DiscoverySearchResponse)
 def search(body: DiscoverySearchRequest, request: Request):
     try:
-        result = DiscoveryService(get_settings()).search_openalex(
+        result = DiscoveryService(get_settings()).search(
+            body.source,
             body.query,
             page_size=body.page_size,
             cursor=body.cursor,
@@ -98,7 +102,7 @@ def search(body: DiscoverySearchRequest, request: Request):
 def resolve(body: DiscoveryResolveRequest, request: Request):
     try:
         result = DiscoveryService(get_settings()).resolve(
-            openalex_id=body.openalex_id, doi=body.doi
+            source=body.source, external_id=body.external_id, openalex_id=body.openalex_id, doi=body.doi
         )
         return _json(result, request)
     except DiscoveryError as exc:
@@ -114,7 +118,9 @@ def download(body: DiscoveryDownloadRequest, request: Request):
     settings = get_settings()
     discovery = DiscoveryService(settings)
     try:
-        paper = discovery.resolve(openalex_id=body.openalex_id, doi=body.doi)
+        paper = discovery.resolve(
+            source=body.source, external_id=body.external_id, openalex_id=body.openalex_id, doi=body.doi
+        )
         candidate = discovery.choose_download_candidate(
             paper, allow_unknown_license=body.allow_unknown_license
         )

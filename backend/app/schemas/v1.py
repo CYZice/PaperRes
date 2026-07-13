@@ -354,7 +354,7 @@ class LiteratureSearchFilters(StrictModel):
 class LiteratureSearchRequest(StrictModel):
     query: str = Field(min_length=1, max_length=500)
     search_mode: Literal["lexical", "semantic", "hybrid"] = "hybrid"
-    sources: list[Literal["local", "openalex"]] = Field(
+    sources: list[str] = Field(
         default_factory=lambda: ["local", "openalex"], min_length=1, max_length=2
     )
     filters: LiteratureSearchFilters = Field(default_factory=LiteratureSearchFilters)
@@ -363,7 +363,7 @@ class LiteratureSearchRequest(StrictModel):
 
 
 class LiteratureOrigin(BaseModel):
-    source: Literal["local", "openalex", "unpaywall"]
+    source: str
     id: str
 
 
@@ -384,6 +384,7 @@ class LiteratureMetadata(BaseModel):
 
 
 class LiteratureRemoteInfo(BaseModel):
+    source: str
     external_id: str
     downloadable: bool
     license: str | None = None
@@ -405,7 +406,7 @@ class LiteratureSearchHit(BaseModel):
 
 
 class LiteratureSourceStatus(BaseModel):
-    source: Literal["local", "openalex"]
+    source: str
     status: Literal[
         "ok",
         "cached",
@@ -430,8 +431,8 @@ class LiteratureSearchResponse(BaseModel):
 
 
 class LiteratureImportItem(StrictModel):
-    source: Literal["openalex"] = "openalex"
-    external_id: str = Field(pattern=r"^W\d+$")
+    source: str = "openalex"
+    external_id: str = Field(min_length=1, max_length=255)
     license_acknowledged: bool = False
 
 

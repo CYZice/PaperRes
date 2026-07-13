@@ -28,7 +28,7 @@ class BatchImportService:
     def create_remote_batch(self, items: list[dict]) -> ImportBatch:
         batch = ImportBatch(
             batch_id=new_id("batch"),
-            source="remote:openalex",
+            source=f"remote:{items[0]['source']}" if items else "remote",
             status="processing",
             total_items=len(items),
             details={"kind": "remote_import"},

@@ -40,7 +40,7 @@ class FederatedHit:
 
 
 class LiteratureSearchService:
-    """Federate existing local search with bounded OpenAlex discovery."""
+    """Federate existing local search with registered remote discovery providers."""
 
     def __init__(
         self,
@@ -59,10 +59,15 @@ class LiteratureSearchService:
         state, session_available = self._load_state(request)
         local_started = time.perf_counter()
         executor = None
-        remote_future = None
-        if "openalex" in request.sources:
-            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openalex-search")
-            remote_future = executor.submit(self._remote_page, request, state["remote_cursor"])
+        remote_sources = [source for source in request.sources if source != "local"]
+        remote_futures = {}
+        if remote_sources:
+            executor = ThreadPoolExecutor(max_workers=len(remote_sources), thread_name_prefix="discovery-search")
+            cursors = state.get("remote_cursors") or {"openalex": state.get("remote_cursor", "*")}
+            remote_futures = {
+                source: executor.submit(self._remote_page, request, source, cursors.get(source, "*"))
+                for source in remote_sources
+            }
 
         local_results: list[PaperSearchResult] = []
         local_has_more = False
@@ -102,28 +107,26 @@ class LiteratureSearchService:
             }
         ] if "local" in request.sources else []
 
-        remote_result = DiscoverySearchResponse(items=[], total=0, next_cursor=None)
-        remote_status = None
-        if remote_future is not None:
+        remote_items: list[DiscoveryPaper] = []
+        remote_has_more = False
+        if remote_futures:
             elapsed = time.perf_counter() - local_started
-            try:
-                remote_result, remote_status = remote_future.result(
-                    timeout=max(0.01, self.settings.discovery_search_timeout_seconds - elapsed)
-                )
-            except TimeoutError:
-                remote_status = {
-                    "source": "openalex",
-                    "status": "timeout",
-                    "latency_ms": int(self.settings.discovery_search_timeout_seconds * 1000),
-                    "cache": "miss",
-                    "error_code": "UPSTREAM_TIMEOUT",
-                }
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
-            source_status.append(remote_status)
-            state["remote_cursor"] = remote_result.next_cursor
+            cursors = state.setdefault("remote_cursors", {})
+            for source, future in remote_futures.items():
+                try:
+                    result, remote_status = future.result(
+                        timeout=max(0.01, self.settings.discovery_search_timeout_seconds - elapsed)
+                    )
+                except TimeoutError:
+                    result = DiscoverySearchResponse(source=source, items=[], total=0, next_cursor=None)
+                    remote_status = {"source": source, "status": "timeout", "latency_ms": int(self.settings.discovery_search_timeout_seconds * 1000), "cache": "miss", "error_code": "UPSTREAM_TIMEOUT"}
+                source_status.append(remote_status)
+                remote_items.extend(result.items)
+                remote_has_more |= bool(result.next_cursor)
+                cursors[source] = result.next_cursor
+            executor.shutdown(wait=False, cancel_futures=True)
 
-        hits = self._fuse(local_results, remote_result.items)
+        hits = self._fuse(local_results, remote_items)
         seen = set(state.get("seen") or [])
         page = []
         for hit in hits:
@@ -134,7 +137,7 @@ class LiteratureSearchService:
             if len(page) == request.page_size:
                 break
         state["seen"] = list(seen)[-500:]
-        has_more = local_has_more or bool(remote_result.next_cursor)
+        has_more = local_has_more or remote_has_more
         next_cursor = self._save_state(state) if has_more and session_available else None
         partial = any(item["status"] not in {"ok", "cached"} for item in source_status)
         return {
@@ -146,21 +149,29 @@ class LiteratureSearchService:
         }
 
     def _remote_page(
-        self, request: LiteratureSearchRequest, cursor: str
+        self, request: LiteratureSearchRequest, source: str, cursor: str | None = None
     ) -> tuple[DiscoverySearchResponse, dict]:
+        if cursor is None:  # compatibility for internal callers predating provider selection
+            source, cursor = "openalex", source
         started = time.perf_counter()
-        key = self._remote_cache_key(request, cursor)
+        key = self._remote_cache_key(request, source, cursor)
         cached = self._cache_get(f"literature:remote:fresh:{key}")
         if cached:
             return DiscoverySearchResponse.model_validate(cached), {
-                "source": "openalex",
+                "source": source,
                 "status": "cached",
                 "latency_ms": int((time.perf_counter() - started) * 1000),
                 "cache": "hit",
                 "error_code": None,
             }
         try:
-            result = self.discovery.search_openalex(
+            search = getattr(self.discovery, "search", None)
+            result = (search(source, request.query, page_size=min(100, request.page_size * 2), cursor=cursor,
+                year_from=request.filters.year_from, year_to=request.filters.year_to,
+                open_access_only=request.filters.open_access_only,
+                publication_types=request.filters.publication_types or None,
+                languages=request.filters.language or None)
+                if search else self.discovery.search_openalex(
                 request.query,
                 page_size=min(100, request.page_size * 2),
                 cursor=cursor,
@@ -169,7 +180,7 @@ class LiteratureSearchService:
                 open_access_only=request.filters.open_access_only,
                 publication_types=request.filters.publication_types or None,
                 languages=request.filters.language or None,
-            )
+            ))
             payload = result.model_dump(mode="json")
             self._cache_set(
                 f"literature:remote:fresh:{key}",
@@ -182,7 +193,7 @@ class LiteratureSearchService:
                 self.settings.discovery_cache_stale_seconds,
             )
             return result, {
-                "source": "openalex",
+                "source": source,
                 "status": "ok",
                 "latency_ms": int((time.perf_counter() - started) * 1000),
                 "cache": "miss",
@@ -192,7 +203,7 @@ class LiteratureSearchService:
             stale = self._cache_get(f"literature:remote:stale:{key}")
             if stale:
                 return DiscoverySearchResponse.model_validate(stale), {
-                    "source": "openalex",
+                    "source": source,
                     "status": "stale_cache",
                     "latency_ms": int((time.perf_counter() - started) * 1000),
                     "cache": "stale",
@@ -207,8 +218,8 @@ class LiteratureSearchService:
                 if exc.status_code == 400
                 else "unavailable"
             )
-            return DiscoverySearchResponse(items=[], total=0, next_cursor=None), {
-                "source": "openalex",
+            return DiscoverySearchResponse(source=source, items=[], total=0, next_cursor=None), {
+                "source": source,
                 "status": status,
                 "latency_ms": int((time.perf_counter() - started) * 1000),
                 "cache": "miss",
@@ -245,7 +256,7 @@ class LiteratureSearchService:
             if hit is None:
                 hit = FederatedHit(
                     identity_key=self._primary_identity(
-                        identities, f"openalex:{paper.external_id.lower()}"
+                        identities, f"{paper.source}:{paper.external_id.lower()}"
                     ),
                     identities=identities,
                     metadata=self._remote_metadata(paper),
@@ -258,10 +269,11 @@ class LiteratureSearchService:
                 )
                 entries.append(hit)
             hit.score += 1 / (60 + rank)
-            if not any(item["source"] == "openalex" for item in hit.origins):
-                hit.origins.append({"source": "openalex", "id": paper.external_id})
+            if not any(item["source"] == paper.source for item in hit.origins):
+                hit.origins.append({"source": paper.source, "id": paper.external_id})
             policy, candidate = self._remote_policy(paper)
             hit.remote = {
+                "source": paper.source,
                 "external_id": paper.external_id,
                 "downloadable": policy != "blocked",
                 "license": candidate.license if candidate else None,
@@ -306,7 +318,7 @@ class LiteratureSearchService:
 
     @staticmethod
     def _remote_identities(paper: DiscoveryPaper) -> set[str]:
-        values = {f"openalex:{paper.external_id.lower()}"}
+        values = {f"{paper.source}:{paper.external_id.lower()}"}
         for kind, value in (
             ("doi", paper.doi),
             ("arxiv", paper.arxiv_id),
@@ -319,7 +331,7 @@ class LiteratureSearchService:
 
     @staticmethod
     def _primary_identity(identities: set[str], fallback: str) -> str:
-        for prefix in ("doi:", "openalex:", "arxiv:", "pmid:", "pmcid:"):
+        for prefix in ("doi:", "arxiv:", "pmid:", "pmcid:"):
             value = next((item for item in identities if item.startswith(prefix)), None)
             if value:
                 return value
@@ -422,9 +434,9 @@ class LiteratureSearchService:
         payload = request.model_dump(mode="json", exclude={"cursor"})
         return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
-    def _remote_cache_key(self, request: LiteratureSearchRequest, cursor: str) -> str:
+    def _remote_cache_key(self, request: LiteratureSearchRequest, source: str, cursor: str) -> str:
         payload = request.model_dump(mode="json", exclude={"cursor", "sources", "search_mode"})
-        payload["cursor"] = cursor
+        payload.update(source=source, cursor=cursor)
         return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def _client(self):

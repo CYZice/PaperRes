@@ -737,6 +737,7 @@ def _execute_remote_import(db, task: PaperTask, job) -> None:
     remote = dict((task.details or {}).get("remote") or {})
     result = RemoteImportService(db, get_settings()).run(
         task,
+        source=str(remote.get("source") or task.provider or "openalex"),
         external_id=str(remote["external_id"]),
         license_acknowledged=bool(remote.get("license_acknowledged")),
     )

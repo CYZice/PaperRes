@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from email.utils import parsedate_to_datetime
 from datetime import UTC, datetime
+from typing import Protocol
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
@@ -34,12 +35,67 @@ class DiscoveryError(RuntimeError):
         self.retryable = retryable
 
 
+class DiscoveryProvider(Protocol):
+    source: str
+
+    def search(self, query: str, **filters) -> DiscoverySearchResponse: ...
+
+    def resolve(self, *, external_id: str | None = None, doi: str | None = None) -> DiscoveryPaper: ...
+
+    def download_candidates(self, paper: DiscoveryPaper) -> list[DiscoveryDownloadCandidate]: ...
+
+
+class OpenAlexProvider:
+    source = "openalex"
+
+    def __init__(self, discovery: DiscoveryService) -> None:
+        self.discovery = discovery
+
+    def search(self, query: str, **filters) -> DiscoverySearchResponse:
+        return self.discovery._search_openalex(query, **filters)
+
+    def resolve(self, *, external_id: str | None = None, doi: str | None = None) -> DiscoveryPaper:
+        return self.discovery._resolve_openalex(external_id=external_id, doi=doi)
+
+    def download_candidates(self, paper: DiscoveryPaper) -> list[DiscoveryDownloadCandidate]:
+        return paper.download_candidates
+
+
 class DiscoveryService:
     def __init__(self, settings: Settings, session=None) -> None:
         self.settings = settings
         self.session = session or requests.Session()
+        self.providers: dict[str, DiscoveryProvider] = {"openalex": OpenAlexProvider(self)}
+
+    def provider(self, source: str) -> DiscoveryProvider:
+        try:
+            return self.providers[source.lower()]
+        except KeyError as exc:
+            raise DiscoveryError("DISCOVERY_SOURCE_UNSUPPORTED", f"Unsupported discovery source: {source}.", 400) from exc
+
+    def search(self, source: str, query: str, **filters) -> DiscoverySearchResponse:
+        result = self.provider(source).search(query, **filters)
+        return result.model_copy(update={"source": source.lower()})
 
     def search_openalex(
+        self,
+        query: str,
+        *,
+        page_size: int = 25,
+        cursor: str = "*",
+        year_from: int | None = None,
+        year_to: int | None = None,
+        open_access_only: bool = True,
+        publication_types: list[str] | None = None,
+        languages: list[str] | None = None,
+    ) -> DiscoverySearchResponse:
+        return self.search(
+            "openalex", query, page_size=page_size, cursor=cursor, year_from=year_from,
+            year_to=year_to, open_access_only=open_access_only,
+            publication_types=publication_types, languages=languages,
+        )
+
+    def _search_openalex(
         self,
         query: str,
         *,
@@ -85,8 +141,22 @@ class DiscoveryService:
             next_cursor=meta.get("next_cursor"),
         )
 
-    def resolve(self, *, openalex_id: str | None = None, doi: str | None = None) -> DiscoveryPaper:
-        identifier = openalex_id or f"doi:{self._normalize_doi(doi or '')}"
+    def resolve(
+        self,
+        *,
+        source: str = "openalex",
+        external_id: str | None = None,
+        doi: str | None = None,
+        openalex_id: str | None = None,
+    ) -> DiscoveryPaper:
+        if external_id and openalex_id:
+            raise DiscoveryError("INVALID_IDENTIFIER", "Provide only one external identifier.", 400)
+        paper = self.provider(source).resolve(external_id=external_id or openalex_id, doi=doi)
+        candidates = self.provider(source).download_candidates(paper)
+        return paper.model_copy(update={"source": source.lower(), "download_candidates": candidates})
+
+    def _resolve_openalex(self, *, external_id: str | None = None, doi: str | None = None) -> DiscoveryPaper:
+        identifier = external_id or f"doi:{self._normalize_doi(doi or '')}"
         encoded = quote(identifier, safe=":")
         payload = self._get_json(
             f"{OPENALEX_BASE_URL}/works/{encoded}",

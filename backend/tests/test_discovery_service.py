@@ -4,6 +4,7 @@ import pytest
 
 from app.core.config import Settings
 from app.schemas.discovery import DiscoveryDownloadCandidate
+from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
 
@@ -34,6 +35,33 @@ class FakeSession:
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
         return self.responses.pop(0)
+
+
+class FakeCosNotFoundError(Exception):
+    def get_status_code(self):
+        return 404
+
+
+class FakeCosClient:
+    def __init__(self):
+        self.objects = {}
+        self.uploads = []
+        self.puts = []
+
+    def head_object(self, *, Bucket, Key):
+        del Bucket
+        if Key not in self.objects:
+            raise FakeCosNotFoundError()
+
+    def upload_file(self, *, Bucket, Key, LocalFilePath):
+        del Bucket
+        self.uploads.append(Key)
+        self.objects[Key] = Path(LocalFilePath).read_bytes()
+
+    def put_object(self, *, Bucket, Key, Body, ContentType):
+        del Bucket, ContentType
+        self.puts.append(Key)
+        self.objects[Key] = Body
 
 
 def openalex_work():
@@ -206,6 +234,60 @@ def test_pdf_download_validates_and_stores_by_sha256(tmp_path):
     assert path.suffix == ".pdf"
     assert Path(str(path).removesuffix(".pdf") + ".json").is_file()
     assert result.size_bytes == len(pdf)
+
+
+def test_pdf_download_stores_to_cos_and_deduplicates_by_object_key(tmp_path):
+    pdf = b"%PDF-1.7\nexample"
+    client = FakeCosClient()
+    settings = Settings(
+        app_env="test",
+        discovery_storage_provider="cos",
+        cos_bucket="papers-1234567890",
+        cos_region="ap-shanghai",
+        cos_secret_id="test-id",
+        cos_secret_key="test-key",
+        cos_prefix="literature-kb",
+    )
+    storage = DiscoveryDownloadStorage(settings, cos_client=client)
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/paper.pdf",
+        access="commercial_allowed",
+        license="cc-by",
+        is_oa=True,
+    )
+
+    def download_once():
+        return PdfDownloadService(
+            settings,
+            session=FakeSession([FakeResponse(content=pdf)]),
+            resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
+            storage=storage,
+        ).download("W123", candidate, doi="10.1000/example", title="An open paper")
+
+    first = download_once()
+    second = download_once()
+    object_key = f"literature-kb/{first.storage_key}"
+
+    assert client.objects[object_key] == pdf
+    assert client.uploads == [object_key]
+    assert client.puts == [
+        f"literature-kb/{first.metadata_key}",
+        f"literature-kb/{second.metadata_key}",
+    ]
+    assert first.duplicate is False
+    assert second.duplicate is True
+
+
+def test_cos_bucket_endpoint_is_normalized_for_the_tencent_sdk():
+    settings = Settings(
+        app_env="test",
+        discovery_storage_provider="cos",
+        cos_bucket="gibbs-papers-1334037784",
+        cos_endpoint="https://gibbs-papers-1334037784.cos.ap-shanghai.myqcloud.com/",
+    )
+
+    assert DiscoveryDownloadStorage(settings)._sdk_endpoint() == "cos.ap-shanghai.myqcloud.com"
 
 
 def test_pdf_download_rejects_non_pdf_body(tmp_path):

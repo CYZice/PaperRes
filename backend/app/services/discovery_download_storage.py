@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from app.core.config import Settings
+
+
+class DiscoveryStorageError(RuntimeError):
+    pass
+
+
+class DiscoveryDownloadStorage:
+    """Store validated external PDFs locally or in Tencent COS."""
+
+    def __init__(self, settings: Settings, cos_client=None) -> None:
+        self.settings = settings
+        self.provider = settings.discovery_storage_provider.lower()
+        self.root = Path(settings.discovery_download_root).resolve()
+        self.cos_client = cos_client
+
+    def store(
+        self,
+        temporary_path: Path,
+        storage_key: str,
+        metadata_key: str,
+        metadata: dict[str, Any],
+    ) -> bool:
+        if self.provider == "local":
+            return self._store_local(temporary_path, storage_key, metadata_key, metadata)
+        if self.provider == "cos":
+            return self._store_cos(temporary_path, storage_key, metadata_key, metadata)
+        raise DiscoveryStorageError(
+            "DISCOVERY_STORAGE_PROVIDER must be configured as 'local' or 'cos'."
+        )
+
+    def _store_local(
+        self,
+        temporary_path: Path,
+        storage_key: str,
+        metadata_key: str,
+        metadata: dict[str, Any],
+    ) -> bool:
+        try:
+            pdf_path = self.root / storage_key.removeprefix("downloads/")
+            metadata_path = self.root / metadata_key.removeprefix("downloads/")
+            self.root.mkdir(parents=True, exist_ok=True)
+            duplicate = pdf_path.exists()
+            if not duplicate:
+                temporary_path.replace(pdf_path)
+            metadata_path.write_text(
+                json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            return duplicate
+        except OSError as exc:
+            raise DiscoveryStorageError(
+                "Could not write the local download staging files."
+            ) from exc
+
+    def _store_cos(
+        self,
+        temporary_path: Path,
+        storage_key: str,
+        metadata_key: str,
+        metadata: dict[str, Any],
+    ) -> bool:
+        client = self._get_cos_client()
+        bucket = self._require_cos_setting("cos_bucket")
+        object_key = self._cos_object_key(storage_key)
+        metadata_object_key = self._cos_object_key(metadata_key)
+        try:
+            duplicate = self._cos_object_exists(client, bucket, object_key)
+            if not duplicate:
+                client.upload_file(Bucket=bucket, Key=object_key, LocalFilePath=str(temporary_path))
+            client.put_object(
+                Bucket=bucket,
+                Key=metadata_object_key,
+                Body=json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8"),
+                ContentType="application/json; charset=utf-8",
+            )
+            return duplicate
+        except DiscoveryStorageError:
+            raise
+        except Exception as exc:
+            raise DiscoveryStorageError(
+                "Could not upload the external PDF to Tencent COS."
+            ) from exc
+
+    def _get_cos_client(self):
+        if self.cos_client is not None:
+            return self.cos_client
+        self._require_cos_setting("cos_bucket")
+        region = self._require_cos_setting("cos_region")
+        secret_id = self._require_cos_setting("cos_secret_id")
+        secret_key = self._require_cos_setting("cos_secret_key")
+        try:
+            from qcloud_cos import CosConfig, CosS3Client
+
+            config = CosConfig(
+                Region=region,
+                SecretId=secret_id,
+                SecretKey=secret_key,
+                Endpoint=self._sdk_endpoint(),
+                Scheme="https",
+            )
+            self.cos_client = CosS3Client(config)
+            return self.cos_client
+        except DiscoveryStorageError:
+            raise
+        except Exception as exc:
+            raise DiscoveryStorageError("Could not initialize the Tencent COS client.") from exc
+
+    def _require_cos_setting(self, name: str) -> str:
+        value = getattr(self.settings, name)
+        if not value:
+            raise DiscoveryStorageError(f"COS storage requires {name.upper()} to be configured.")
+        return value
+
+    def _cos_object_exists(self, client, bucket: str, object_key: str) -> bool:
+        try:
+            client.head_object(Bucket=bucket, Key=object_key)
+            return True
+        except Exception as exc:
+            status_getter = getattr(exc, "get_status_code", None)
+            status_code = status_getter() if callable(status_getter) else None
+            if status_code == 404:
+                return False
+            raise DiscoveryStorageError("Could not check the Tencent COS object state.") from exc
+
+    def _cos_object_key(self, storage_key: str) -> str:
+        prefix = self.settings.cos_prefix.strip("/")
+        return f"{prefix}/{storage_key}" if prefix else storage_key
+
+    def _sdk_endpoint(self) -> str | None:
+        endpoint = (self.settings.cos_endpoint or "").strip()
+        if not endpoint:
+            return None
+        endpoint = endpoint.removeprefix("https://").removeprefix("http://").rstrip("/")
+        bucket_prefix = f"{self._require_cos_setting('cos_bucket')}."
+        return endpoint.removeprefix(bucket_prefix)

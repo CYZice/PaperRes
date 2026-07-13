@@ -105,6 +105,39 @@ def test_embedding_index_uses_one_endpoint_snapshot_for_all_batches():
     assert [item.embedding_model for item in added] == endpoints
 
 
+def test_embedding_index_commits_each_completed_batch_and_reports_progress():
+    progress = []
+
+    class Db:
+        commits = 0
+
+        def scalars(self, _statement):
+            return Result()
+
+        def add(self, _item):
+            pass
+
+        def delete(self, _item):
+            pass
+
+        def commit(self):
+            self.commits += 1
+
+    db = Db()
+    service = EmbeddingIndexService(
+        db, Settings(app_env="test", embedding_batch_size=1), ConfiguredGateway()
+    )
+    reps = [
+        SimpleNamespace(representation_id="repr_1", text="one", text_hash="hash-1"),
+        SimpleNamespace(representation_id="repr_2", text="two", text_hash="hash-2"),
+    ]
+
+    service._embed(reps, "paper_1", False, on_progress=lambda *value: progress.append(value))
+
+    assert db.commits == 2
+    assert progress == [(1, 2, 1, 2), (2, 2, 2, 2)]
+
+
 def test_dense_retrieval_filters_by_configured_embedding_model():
     class Db:
         statement = None

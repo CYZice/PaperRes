@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -337,6 +337,108 @@ class PaperSearchResponse(BaseModel):
     search_info: SearchInfo | None = None
 
 
+class LiteratureSearchFilters(StrictModel):
+    year_from: int | None = Field(default=None, ge=1800, le=2200)
+    year_to: int | None = Field(default=None, ge=1800, le=2200)
+    publication_types: list[str] = Field(default_factory=list, max_length=10)
+    language: list[str] = Field(default_factory=list, max_length=10)
+    open_access_only: bool = False
+
+    @model_validator(mode="after")
+    def validate_years(self):
+        if self.year_from and self.year_to and self.year_from > self.year_to:
+            raise ValueError("year_from must be less than or equal to year_to")
+        return self
+
+
+class LiteratureSearchRequest(StrictModel):
+    query: str = Field(min_length=1, max_length=500)
+    search_mode: Literal["lexical", "semantic", "hybrid"] = "hybrid"
+    sources: list[Literal["local", "openalex"]] = Field(
+        default_factory=lambda: ["local", "openalex"], min_length=1, max_length=2
+    )
+    filters: LiteratureSearchFilters = Field(default_factory=LiteratureSearchFilters)
+    page_size: int = Field(default=20, ge=1, le=100)
+    cursor: str | None = None
+
+
+class LiteratureOrigin(BaseModel):
+    source: Literal["local", "openalex", "unpaywall"]
+    id: str
+
+
+class LiteratureMetadata(BaseModel):
+    title: str | None = None
+    authors: list[dict] = Field(default_factory=list)
+    year: int | None = None
+    publication_date: date | None = None
+    doi: str | None = None
+    arxiv_id: str | None = None
+    pmid: str | None = None
+    pmcid: str | None = None
+    venue: str | None = None
+    abstract: str | None = None
+    publication_type: str | None = None
+    language: str | None = None
+    open_access: bool | None = None
+
+
+class LiteratureRemoteInfo(BaseModel):
+    external_id: str
+    downloadable: bool
+    license: str | None = None
+    license_policy: Literal["allowed", "confirmation_required", "blocked"]
+    landing_page_url: str | None = None
+
+
+class LiteratureSearchHit(BaseModel):
+    identity_key: str
+    metadata: LiteratureMetadata
+    origins: list[LiteratureOrigin]
+    local_paper: PaperSummary | None = None
+    remote: LiteratureRemoteInfo | None = None
+    availability: Literal[
+        "local_ready", "local_processing", "remote_downloadable", "metadata_only"
+    ]
+    score: float
+    possible_duplicate: bool = False
+
+
+class LiteratureSourceStatus(BaseModel):
+    source: Literal["local", "openalex"]
+    status: Literal[
+        "ok",
+        "cached",
+        "stale_cache",
+        "timeout",
+        "rate_limited",
+        "unavailable",
+        "unconfigured",
+        "unsupported_filter",
+    ]
+    latency_ms: int
+    cache: Literal["hit", "miss", "stale", "unavailable"] = "miss"
+    error_code: str | None = None
+
+
+class LiteratureSearchResponse(BaseModel):
+    search_id: str
+    items: list[LiteratureSearchHit]
+    next_cursor: str | None = None
+    partial: bool = False
+    source_status: list[LiteratureSourceStatus]
+
+
+class LiteratureImportItem(StrictModel):
+    source: Literal["openalex"] = "openalex"
+    external_id: str = Field(pattern=r"^W\d+$")
+    license_acknowledged: bool = False
+
+
+class LiteratureImportRequest(StrictModel):
+    items: list[LiteratureImportItem] = Field(min_length=1, max_length=50)
+
+
 class IngestPaperResponse(BaseModel):
     paper: PaperSummary
     task: TaskResponse
@@ -491,8 +593,20 @@ class ImportBatchResponse(BaseModel):
     total_items: int
     completed_items: int
     failed_items: int
+    items: list["ImportBatchItemResponse"] = Field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+class ImportBatchItemResponse(BaseModel):
+    item_id: str
+    source_key: str
+    paper_id: str | None = None
+    task_id: str | None = None
+    status: str
+    attempts: int
+    error_message: str | None = None
+    details: dict = Field(default_factory=dict)
 
 
 class ImportBatchRetryResponse(BaseModel):
@@ -505,7 +619,7 @@ class SystemHealthComponent(BaseModel):
     name: str
     status: str
     latency_ms: int
-    detail: str | int | bool | dict[str, int] | None = None
+    detail: str | int | bool | dict[str, Any] | None = None
 
 
 class SystemHealthResponse(BaseModel):

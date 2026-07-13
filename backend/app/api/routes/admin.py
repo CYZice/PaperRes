@@ -18,24 +18,32 @@ from app.core.config import get_settings
 from app.core.ids import new_id
 from app.db.session import get_db
 from app.models.import_batch import ImportBatch, ImportBatchItem
+from app.models.evidence_embedding import EvidenceEmbedding
+from app.models.evidence_representation import EvidenceRepresentation
 from app.models.operational_control import (
     ConfigAuditLog,
     ExecutionAttempt,
     ProviderCallEvent,
     ProviderConfig,
     ProviderCredential,
+    OperationalAlert,
 )
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
 from app.services.provider_control_service import ProviderControlService
+from app.services.operations_service import slo_summary
 from app.services.task_queue import (
     PROCESS_OPERATION,
+    EMBEDDING_REPAIR_OPERATION,
+    REEMBED_PAPER_OPERATION,
     REEMBED_OPERATION,
     QUEUE_NAMES,
     cancel_embedding_rebuild,
     cancel_process_task,
     enqueue_submitted_process,
+    release_waiting_embedding_repairs,
     submit_embedding_rebuild,
+    submit_embedding_repair,
     submit_process_task,
     watchdog,
 )
@@ -88,6 +96,14 @@ class BulkTaskRetry(BaseModel):
     dry_run: bool = True
     include_non_retryable: bool = False
     confirm: bool = False
+
+
+class EmbeddingRepairRequest(BaseModel):
+    paper_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class AlertAck(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)
 
 
 def _connection():
@@ -303,6 +319,59 @@ def overview(db: Session = Depends(get_db)):
     }
 
 
+def _alert_row(row: OperationalAlert) -> dict:
+    return {
+        "alert_id": row.alert_id, "fingerprint": row.fingerprint, "rule": row.rule,
+        "severity": row.severity, "status": row.status, "summary": row.summary,
+        "details": row.details or {}, "occurrence_count": row.occurrence_count,
+        "first_seen_at": row.first_seen_at, "last_seen_at": row.last_seen_at,
+        "acknowledged_at": row.acknowledged_at, "acknowledged_note": row.acknowledged_note,
+        "resolved_at": row.resolved_at,
+    }
+
+
+@router.get("/slo")
+def slo(window: str = "24h"):
+    if window not in {"24h", "30d"}:
+        raise HTTPException(status_code=400, detail="window must be 24h or 30d.")
+    return slo_summary(24 if window == "24h" else 24 * 30)
+
+
+@router.get("/alerts")
+def alerts(status: str | None = None, severity: str | None = None, page: int = 1, page_size: int = 50, db: Session = Depends(get_db)):
+    if page < 1 or not 1 <= page_size <= 200:
+        raise HTTPException(status_code=400, detail="Invalid pagination.")
+    statement = select(OperationalAlert).order_by(OperationalAlert.last_seen_at.desc())
+    if status:
+        statement = statement.where(OperationalAlert.status == status)
+    if severity:
+        statement = statement.where(OperationalAlert.severity == severity)
+    total = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+    rows = db.scalars(statement.offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": [_alert_row(row) for row in rows], "pagination": {"page": page, "page_size": page_size, "total": total}}
+
+
+@router.get("/alerts/{alert_id}")
+def alert_detail(alert_id: str, db: Session = Depends(get_db)):
+    row = db.get(OperationalAlert, alert_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    return _alert_row(row)
+
+
+@router.post("/alerts/{alert_id}/ack")
+def acknowledge_alert(alert_id: str, body: AlertAck, request: Request, db: Session = Depends(get_db)):
+    row = db.get(OperationalAlert, alert_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    if row.status == "resolved":
+        raise HTTPException(status_code=409, detail="Resolved alerts cannot be acknowledged.")
+    row.status, row.acknowledged_at, row.acknowledged_note = "acknowledged", datetime.now(UTC), body.note
+    _audit(db, request, "alert.acknowledge", "alert", alert_id, {"note": body.note})
+    db.commit()
+    return _alert_row(row)
+
+
 @router.get("/processing")
 def processing_tasks(
     status: str | None = None, page: int = 1, page_size: int = 100, db: Session = Depends(get_db)
@@ -319,11 +388,13 @@ def processing_tasks(
     for task, title in rows:
         latest.setdefault(task.paper_id, (task, title))
     items = list(latest.values())
+    recovered_ids = _recovered_process_ids(db)
     if status:
-        items = [item for item in items if item[0].status == status]
+        items = [item for item in items if _effective_process_status(item[0], recovered_ids) == status]
     counts = {}
     for task, _title in latest.values():
-        counts[task.status] = counts.get(task.status, 0) + 1
+        effective_status = _effective_process_status(task, recovered_ids)
+        counts[effective_status] = counts.get(effective_status, 0) + 1
     total = len(items)
     items = items[(page - 1) * page_size : page * page_size]
     return {
@@ -334,16 +405,23 @@ def processing_tasks(
                 "paper_id": task.paper_id,
                 "title": title,
                 "status": task.status,
-                "stage": (task.details or {}).get("failed_stage")
+                "effective_status": _effective_process_status(task, recovered_ids),
+                "stage": "embedding_recovered"
+                if _effective_process_status(task, recovered_ids) == "recovered"
+                else (task.details or {}).get("failed_stage")
                 if task.status in RETRYABLE_TERMINAL_STATUSES
-                else (task.details or {}).get("stage"),
+                else task.stage or (task.details or {}).get("stage"),
                 "progress": task.progress,
-                "error_code": ((task.details or {}).get("queue") or {}).get("error_code"),
+                "error_code": task.error_code or ((task.details or {}).get("queue") or {}).get("error_code"),
+                "error_domain": task.error_domain,
+                "last_completed_stage": task.last_completed_stage,
+                "root_task_id": task.root_task_id,
                 "error_message": task.error_message,
-                "attempt": ((task.details or {}).get("queue") or {}).get("attempt", 0),
-                "max_attempts": ((task.details or {}).get("queue") or {}).get("max_attempts", 0),
-                "next_retry_at": ((task.details or {}).get("queue") or {}).get("next_retry_at"),
-                "manual_retryable": task.status in RETRYABLE_TERMINAL_STATUSES,
+                "attempt": task.attempt_count or ((task.details or {}).get("queue") or {}).get("attempt", 0),
+                "max_attempts": task.max_attempts or ((task.details or {}).get("queue") or {}).get("max_attempts", 0),
+                "next_retry_at": task.next_retry_at or ((task.details or {}).get("queue") or {}).get("next_retry_at"),
+                "recovery_action": "retry_later" if task.error_domain == "external" else "inspect" if task.error_code else None,
+                "manual_retryable": task.status in RETRYABLE_TERMINAL_STATUSES and _effective_process_status(task, recovered_ids) != "recovered",
                 "external_retryable": _external_retryable(task),
                 "updated_at": task.updated_at,
             }
@@ -467,11 +545,33 @@ def retry_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     latest = _latest_process_task(db, task.paper_id) if task.paper_id else None
     if latest is None or latest.task_id != task.task_id:
         raise HTTPException(status_code=409, detail="Historical or superseded tasks cannot be retried.")
+    if _effective_process_status(task, _recovered_process_ids(db)) == "recovered":
+        raise HTTPException(status_code=409, detail="Embedding repair already completed this processing task; full reprocessing is unnecessary.")
     if task.status not in RETRYABLE_TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="Task is not in a retryable terminal state.")
     retry, created = submit_process_task(
-        db, task.paper_id, provider="admin", details={"retry_of": task.task_id}
+        db, task.paper_id, provider="admin", details={"retry_of": task.task_id, "root_task_id": task.root_task_id or task.task_id}
     )
+
+
+def _recovered_process_ids(db: Session) -> set[str]:
+    return {
+        str((repair.details or {}).get("source_task_id"))
+        for repair in db.scalars(
+            select(PaperTask).where(
+                PaperTask.operation == EMBEDDING_REPAIR_OPERATION,
+                PaperTask.status == "succeeded",
+            )
+        ).all()
+        if (repair.details or {}).get("source_task_id")
+    }
+
+
+def _effective_process_status(task: PaperTask, recovered_ids: set[str]) -> str:
+    recovery = (task.details or {}).get("recovery") or {}
+    return "recovered" if task.task_id in recovered_ids or recovery.get("status") == "succeeded" else task.status
+    if created:
+        retry.root_task_id = task.root_task_id or task.task_id
     if created:
         retry = enqueue_submitted_process(db, retry)
     _audit(db, request, "task.retry_process", "task", retry.task_id, {"retry_of": task.task_id})
@@ -490,11 +590,15 @@ def retry_paper_process(paper_id: str, request: Request, db: Session = Depends(g
     latest = _latest_process_task(db, paper_id)
     if not latest:
         raise HTTPException(status_code=409, detail="Paper has no complete processing task to retry.")
+    if _effective_process_status(latest, _recovered_process_ids(db)) == "recovered":
+        raise HTTPException(status_code=409, detail="Embedding repair already completed this processing task; full reprocessing is unnecessary.")
     if latest.status not in RETRYABLE_TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="Paper processing is not in a retryable terminal state.")
     retry, created = submit_process_task(
-        db, paper_id, provider="admin", details={"retry_of": latest.task_id}
+        db, paper_id, provider="admin", details={"retry_of": latest.task_id, "root_task_id": latest.root_task_id or latest.task_id}
     )
+    if created:
+        retry.root_task_id = latest.root_task_id or latest.task_id
     if created:
         retry = enqueue_submitted_process(db, retry)
     _audit(db, request, "paper.retry_process", "paper", paper_id, {"retry_of": latest.task_id})
@@ -591,7 +695,7 @@ def cancel_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     task = db.get(PaperTask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
-    if task.operation not in {PROCESS_OPERATION, REEMBED_OPERATION}:
+    if task.operation not in {PROCESS_OPERATION, REEMBED_OPERATION, EMBEDDING_REPAIR_OPERATION}:
         raise HTTPException(status_code=409, detail="This task cannot be cancelled.")
     next_task_ids = []
     if task.operation == REEMBED_OPERATION:
@@ -741,6 +845,135 @@ def setup_provider(
         "key_count_added": len(body.keys),
         "rebuild_task_id": rebuild.task_id if rebuild else None,
     }
+
+
+@router.get("/embedding-repairs")
+def embedding_repairs(
+    status: str | None = None, error_code: str | None = None, db: Session = Depends(get_db)
+):
+    config = db.scalar(select(ProviderConfig).where(ProviderConfig.role == "embedding"))
+    model = config.model if config else get_settings().embedding_model
+    repair_tasks = db.scalars(
+        select(PaperTask).where(PaperTask.operation == EMBEDDING_REPAIR_OPERATION)
+        .order_by(PaperTask.created_at.desc())
+    ).all()
+    latest_repairs = {}
+    for task in repair_tasks:
+        latest_repairs.setdefault(task.paper_id, task)
+    process_tasks = db.scalars(
+        select(PaperTask).where(PaperTask.operation == PROCESS_OPERATION)
+        .order_by(PaperTask.created_at.desc())
+    ).all()
+    latest_process = {}
+    for task in process_tasks:
+        latest_process.setdefault(task.paper_id, task)
+    candidates = set(latest_repairs) | {
+        paper_id for paper_id, task in latest_process.items()
+        if str((task.details or {}).get("stage")) in {"embedding", "retrying"}
+        or str((task.details or {}).get("failed_stage")) == "embedding"
+    }
+    candidates.update(
+        db.scalars(select(Paper.paper_id).where(Paper.embedding_status != "ready")).all()
+    )
+    papers = db.scalars(select(Paper).where(Paper.paper_id.in_(candidates))).all() if candidates else []
+    items = []
+    for paper in papers:
+        reps = db.scalars(select(EvidenceRepresentation).where(
+            EvidenceRepresentation.evidence.has(paper_id=paper.paper_id),
+            EvidenceRepresentation.status == "success",
+            EvidenceRepresentation.is_active.is_(True),
+            EvidenceRepresentation.indexable.is_(True),
+        )).all()
+        embeddings = {
+            item.representation_id: item
+            for item in db.scalars(select(EvidenceEmbedding).where(
+                EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]),
+                EvidenceEmbedding.embedding_model == model,
+            )).all()
+        } if reps else {}
+        healthy = sum(
+            bool(item and item.status == "success" and item.embedding_dim == 1024 and item.text_hash == rep.text_hash)
+            for rep in reps for item in [embeddings.get(rep.representation_id)]
+        )
+        task = latest_repairs.get(paper.paper_id)
+        process = latest_process.get(paper.paper_id)
+        current = task or process
+        queue = ((current.details if current else {}) or {}).get("queue") or {}
+        stage = ((current.details if current else {}) or {}).get("stage")
+        item = {
+            "paper_id": paper.paper_id,
+            "title": paper.title,
+            "status": task.status if task else paper.embedding_status,
+            "stage": stage or paper.embedding_status,
+            "task_id": task.task_id if task else None,
+            "process_task_id": process.task_id if process else None,
+            "healthy_count": healthy,
+            "pending_count": len(reps) - healthy,
+            "total_count": len(reps),
+            "progress": (task.details or {}).get("progress") if task else None,
+            "error_code": queue.get("error_code"),
+            "error_message": current.error_message if current else None,
+            "next_retry_at": queue.get("next_retry_at"),
+            "updated_at": current.updated_at if current else paper.updated_at,
+            "can_stop_and_retry": bool(
+                process and process.status in {"queued", "running", "retrying"}
+                and (stage == "embedding" or (process.details or {}).get("failed_stage") == "embedding")
+            ),
+        }
+        if status and item["status"] != status:
+            continue
+        if error_code and item["error_code"] != error_code:
+            continue
+        items.append(item)
+    return {"model": model, "items": sorted(items, key=lambda item: str(item["updated_at"]), reverse=True)}
+
+
+@router.post("/embedding-repairs")
+def create_embedding_repairs(
+    body: EmbeddingRepairRequest, request: Request, db: Session = Depends(get_db)
+):
+    created = []
+    for paper_id in dict.fromkeys(body.paper_ids):
+        task, was_created = submit_embedding_repair(db, paper_id)
+        if was_created:
+            created.append(task)
+            _audit(db, request, "embedding.repair.create", "paper", paper_id, {"scope": "missing_or_stale_only"})
+    db.commit()
+    for task in created:
+        enqueue_submitted_process(db, task)
+    return {"task_ids": [task.task_id for task in created], "created": len(created)}
+
+
+@router.post("/embedding-repairs/stop-and-retry")
+def stop_and_retry_embedding(
+    body: EmbeddingRepairRequest, request: Request, db: Session = Depends(get_db)
+):
+    created = []
+    for paper_id in dict.fromkeys(body.paper_ids):
+        process = db.scalar(select(PaperTask).where(
+            PaperTask.paper_id == paper_id,
+            PaperTask.operation == PROCESS_OPERATION,
+            PaperTask.status.in_(("queued", "running", "retrying")),
+        ).order_by(PaperTask.created_at.desc()).limit(1))
+        if not process:
+            raise HTTPException(status_code=409, detail=f"Paper {paper_id} has no active processing task.")
+        details = process.details or {}
+        if details.get("stage") != "embedding" and details.get("failed_stage") != "embedding":
+            raise HTTPException(status_code=409, detail=f"Paper {paper_id} is not in embedding stage.")
+        cancel_process_task(db, process)
+        wait_for = process.task_id if process.status not in {"cancelled", "failed", "succeeded"} else None
+        repair, was_created = submit_embedding_repair(
+            db, paper_id, wait_for_task_id=wait_for, source_task_id=process.task_id
+        )
+        if was_created:
+            created.append(repair)
+        _audit(db, request, "embedding.repair.stop_and_retry", "paper", paper_id, {"process_task_id": process.task_id})
+    released = release_waiting_embedding_repairs(db)
+    db.commit()
+    for task in [*created, *(db.get(PaperTask, task_id) for task_id in released)]:
+        if task and task.status == "queued":
+            enqueue_submitted_process(db, task)
+    return {"task_ids": [task.task_id for task in created], "waiting_for_cancel": len(created) - len(released)}
 
 
 @router.get("/embedding-rebuild")

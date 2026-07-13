@@ -37,6 +37,25 @@ class Settings(BaseSettings):
     )
     redis_url: str = "redis://localhost:6379/0"
     storage_root: str = "../storage"
+    discovery_download_root: str = "../storage/downloads"
+    discovery_storage_provider: str = "local"
+    discovery_max_download_bytes: int = 50 * 1024 * 1024
+    discovery_request_timeout_seconds: int = 30
+    discovery_search_timeout_seconds: float = 3.0
+    discovery_cache_fresh_seconds: int = 300
+    discovery_cache_stale_seconds: int = 86400
+    literature_search_session_seconds: int = 900
+    discovery_user_agent: str = "Literature-KB/0.1 (external literature discovery)"
+    discovery_allow_fake_ip_dns: bool = False
+    discovery_contact_email: str | None = None
+    openalex_api_key: str | None = None
+    unpaywall_email: str | None = None
+    cos_bucket: str | None = None
+    cos_region: str | None = None
+    cos_endpoint: str | None = None
+    cos_secret_id: str | None = None
+    cos_secret_key: str | None = None
+    cos_prefix: str = "literature-kb"
     mineru_api_token: str | None = None
     mineru_base_url: str = "https://mineru.net"
     mineru_model_version: str = "vlm"
@@ -52,7 +71,7 @@ class Settings(BaseSettings):
     embedding_dimension: int = 1024
     embedding_timeout_seconds: int = 60
     paper_search_semantic_timeout_seconds: int = 1
-    model_retry_max_attempts: int = 3
+    model_retry_max_attempts: int = 2
     workflow_job_timeout_seconds: int = 900
     ingest_job_timeout_seconds: int = 7200
 
@@ -101,7 +120,13 @@ class Settings(BaseSettings):
                 else {}
             )
 
-        return init_settings, dotenv_admin_token, env_settings, dotenv_settings, file_secret_settings
+        return (
+            init_settings,
+            dotenv_admin_token,
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+        )
 
     @property
     def embedding_endpoint(self) -> ModelEndpointConfig:

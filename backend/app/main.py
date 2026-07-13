@@ -2,6 +2,7 @@ import hmac
 import hashlib
 import logging
 import uuid
+from time import perf_counter
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -10,9 +11,10 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.routes import admin, health, v1
+from app.api.routes import admin, discovery, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
+from app.services.operations_service import record_api_request
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,14 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class ApiMetricsMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        started = perf_counter()
+        response = await call_next(request)
+        record_api_request(request.url.path, response.status_code, round((perf_counter() - started) * 1000))
+        return response
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     settings.validate_runtime_config()
@@ -96,10 +106,15 @@ def create_app() -> FastAPI:
                 "description": "Paper processing tasks, evidence packs, and grounding.",
             },
             {"name": "Bibliography", "description": "Reference formatting."},
+            {
+                "name": "External Discovery",
+                "description": "Discover open literature and stage licensed PDFs locally.",
+            },
             {"name": "System", "description": "Service health and dependency readiness."},
         ],
     )
     app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token, admin_token=settings.admin_api_token)
+    app.add_middleware(ApiMetricsMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:5174", "http://localhost:5174"],
@@ -144,11 +159,41 @@ def create_app() -> FastAPI:
             "Search papers",
             "Search local papers with metadata, full-text lexical, and optional semantic retrieval.",
         ),
+        ("post", "/api/v1/literature/search"): (
+            "Catalog",
+            "Search local and external literature",
+            "Federate local paper retrieval with bounded OpenAlex discovery and explicit degradation status.",
+        ),
+        ("post", "/api/v1/literature/imports"): (
+            "Workflow",
+            "Import external literature",
+            "Queue confirmed OpenAlex works for staging, canonical registration, and complete processing.",
+        ),
+        ("get", "/api/v1/discovery/sources"): (
+            "External Discovery",
+            "List discovery sources",
+            "List external scholarly sources and their local configuration status.",
+        ),
+        ("post", "/api/v1/discovery/search"): (
+            "External Discovery",
+            "Search external papers",
+            "Search OpenAlex without creating local paper records or downloading content.",
+        ),
+        ("post", "/api/v1/discovery/works/resolve"): (
+            "External Discovery",
+            "Resolve external paper",
+            "Resolve one OpenAlex work and enrich its open-access PDF candidates with Unpaywall.",
+        ),
+        ("post", "/api/v1/discovery/downloads"): (
+            "External Discovery",
+            "Stage external PDF",
+            "Resolve an external work server-side and store one policy-eligible PDF in local staging.",
+        ),
         ("get", "/api/v1/import-batches/{batch_id}"): (
-            "Workflow", "Get import batch", "Read progress and failures for a queued local import batch."
+            "Workflow", "Get import batch", "Read per-item progress and failures for a local or remote import batch."
         ),
         ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): (
-            "Workflow", "Retry failed import items", "Queue only failed import items that already have a canonical paper."
+            "Workflow", "Retry failed import items", "Queue failed local or remote import items without repeating completed stages."
         ),
         ("post", "/api/v1/papers"): (
             "Workflow",
@@ -252,6 +297,9 @@ def create_app() -> FastAPI:
     error_statuses = {
         ("get", "/api/v1/papers/meta-catalog"): [400],
         ("post", "/api/v1/papers/search"): [400],
+        ("post", "/api/v1/discovery/search"): [400, 502, 503],
+        ("post", "/api/v1/discovery/works/resolve"): [400, 404, 502, 503],
+        ("post", "/api/v1/discovery/downloads"): [400, 404, 409, 413, 502, 503],
         ("get", "/api/v1/import-batches/{batch_id}"): [404],
         ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): [404],
         ("post", "/api/v1/papers"): [400],
@@ -353,6 +401,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(v1.router)
+    app.include_router(discovery.router)
     app.include_router(admin.router)
 
     return app

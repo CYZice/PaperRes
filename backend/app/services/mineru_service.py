@@ -61,18 +61,22 @@ class MinerUService:
             "enable_formula": self.settings.mineru_enable_formula,
             "is_ocr": self.settings.mineru_is_ocr,
         }
-        body = self._json(self.http.post(f"{base}/api/v4/file-urls/batch", headers=headers, json=payload, timeout=30))
-        batch_id = body["data"]["batch_id"]
-        upload_url = body["data"]["file_urls"][0]
-        provider.update({"name": "mineru", "batch_id": batch_id, "state": "uploading"})
-        details["provider"] = provider
-        task.details = details
-        self.db.commit()
+        batch_id = provider.get("batch_id")
+        if not batch_id:
+            body = self._json(self.http.post(f"{base}/api/v4/file-urls/batch", headers=headers, json=payload, timeout=30))
+            batch_id = body["data"]["batch_id"]
+            upload_url = body["data"]["file_urls"][0]
+            provider.update({"name": "mineru", "batch_id": batch_id, "state": "uploading"})
+            details["provider"] = provider
+            task.details = details
+            self.db.commit()
 
-        with pdf_path.open("rb") as stream:
-            upload = self.http.put(upload_url, data=stream, timeout=180)
-        if upload.status_code not in {200, 201, 204}:
-            raise MinerUError(f"MinerU upload failed: {upload.status_code}")
+            with pdf_path.open("rb") as stream:
+                upload = self.http.put(upload_url, data=stream, timeout=180)
+            if upload.status_code not in {200, 201, 204}:
+                error = MinerUError(f"MinerU upload failed: {upload.status_code}")
+                error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
+                raise error
 
         deadline = time.monotonic() + 20 * 60
         while time.monotonic() < deadline:
@@ -88,7 +92,13 @@ class MinerUService:
                 time.sleep(5)
                 continue
             if state != "done":
-                raise MinerUError(parsed.get("err_msg") or f"MinerU parse ended with {state!r}.")
+                provider.pop("batch_id", None)
+                details["provider"] = provider
+                task.details = details
+                self.db.commit()
+                error = MinerUError(parsed.get("err_msg") or f"MinerU parse ended with {state!r}.")
+                error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
+                raise error
             zip_url = parsed.get("full_zip_url")
             if not zip_url:
                 raise MinerUError("MinerU completed without full_zip_url.")
@@ -104,7 +114,9 @@ class MinerUService:
             paper.parse_version = self.settings.mineru_model_version
             self.db.commit()
             return details["result"]
-        raise MinerUError("MinerU parse timed out after 20 minutes.")
+        error = MinerUError("MinerU parse timed out after 20 minutes; the remote batch will be resumed.")
+        error.error_code, error.retryable = "PROVIDER_TIMEOUT", True
+        raise error
 
     def _path(self, key: str) -> Path:
         path = (self.root / key).resolve()

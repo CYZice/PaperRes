@@ -30,6 +30,9 @@ from app.services.metadata_enrichment_service import MetadataEnrichmentService
 from app.services.mineru_service import MinerUService
 from app.services.paper_search_service import PaperSearchIndexService
 from app.services.provider_control_service import aggregate_provider_metrics
+from app.services.external_errors import classify_external_error
+from app.services.operations_service import evaluate_alerts, flush_api_metrics
+from app.services.remote_import_service import RemoteImportService
 from app.services.workflow_service import CitationGroundingWorkflow, EvidencePackWorkflow
 
 RQ_RETRY_INTERVALS = [120, 600, 1800]
@@ -40,8 +43,10 @@ INGEST_QUEUE = "literature-ingest"
 MAINTENANCE_QUEUE = "literature-maintenance"
 QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
 PROCESS_OPERATION = "process"
+REMOTE_IMPORT_OPERATION = "remote_import"
 REEMBED_OPERATION = "reembed_all"
 REEMBED_PAPER_OPERATION = "reembed_paper"
+EMBEDDING_REPAIR_OPERATION = "embedding_repair"
 ACTIVE_PROCESS_STATUSES = ("queued", "running", "retrying", "paused")
 ACTIVE_JOB_STATUSES = {
     JobStatus.QUEUED,
@@ -97,6 +102,10 @@ def submit_process_task(
         provider=provider,
         status="queued",
         progress=0.0,
+        stage="queued",
+        attempt_count=0,
+        max_attempts=4,
+        root_task_id=(details or {}).get("root_task_id") or task_id,
         details={
             **(details or {}),
             "options": options or {},
@@ -135,6 +144,10 @@ def submit_embedding_rebuild(db, model: str, config_version: int) -> PaperTask:
         provider="admin",
         status="queued",
         progress=0.0,
+        stage="queued",
+        attempt_count=0,
+        max_attempts=4,
+        root_task_id=task_id,
         details={
             "stage": "queued",
             "target_model": model,
@@ -144,6 +157,51 @@ def submit_embedding_rebuild(db, model: str, config_version: int) -> PaperTask:
     )
     db.add(task)
     return task
+
+
+def submit_embedding_repair(
+    db, paper_id: str, *, provider: str = "admin", wait_for_task_id: str | None = None,
+    source_task_id: str | None = None,
+) -> tuple[PaperTask, bool]:
+    """Create a missing-or-stale-only repair task without reprocessing the PDF."""
+    paper = db.scalar(select(Paper).where(Paper.paper_id == paper_id).with_for_update())
+    if not paper:
+        raise ValueError("Paper not found.")
+    active = db.scalar(
+        select(PaperTask).where(
+            PaperTask.paper_id == paper_id,
+            PaperTask.operation == EMBEDDING_REPAIR_OPERATION,
+            PaperTask.status.in_(ACTIVE_PROCESS_STATUSES),
+        ).order_by(PaperTask.created_at.desc()).limit(1)
+    )
+    if active:
+        return active, False
+    task_id = new_id("task")
+    task = PaperTask(
+        task_id=task_id,
+        paper_id=paper_id,
+        operation=EMBEDDING_REPAIR_OPERATION,
+        provider=provider,
+        status="paused" if wait_for_task_id else "queued",
+        progress=0.0,
+        stage="waiting_for_cancel" if wait_for_task_id else "queued",
+        attempt_count=0,
+        max_attempts=2,
+        root_task_id=task_id,
+        details={
+            "stage": "waiting_for_cancel" if wait_for_task_id else "queued",
+            "scope": "missing_or_stale_only",
+            "source_task_id": source_task_id,
+            "wait_for_task_id": wait_for_task_id,
+            "queue": {
+                "attempt": 0, "max_attempts": 2, "job_id": task_id,
+                "delivery_status": "pending", "enqueue_attempt": 0,
+            },
+        },
+    )
+    paper.embedding_status = "queued"
+    db.add(task)
+    return task, True
 
 
 def enqueue_submitted_process(db, task: PaperTask) -> PaperTask:
@@ -183,17 +241,23 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
         task = db.get(PaperTask, task_id)
         queue_name = (
             MAINTENANCE_QUEUE
-            if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION, REEMBED_PAPER_OPERATION}
+            if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION, REEMBED_PAPER_OPERATION, EMBEDDING_REPAIR_OPERATION}
             else INGEST_QUEUE
         )
     finally:
         db.close()
+    retry = (
+        Retry(max=1, interval=[120])
+        if task and task.operation == EMBEDDING_REPAIR_OPERATION
+        else Retry(max=3, interval=RQ_RETRY_INTERVALS)
+    )
     return _enqueue_unique(
         queue_name,
         execute_task,
         task_id,
         job_id=job_id or task_id,
         job_timeout=get_settings().ingest_job_timeout_seconds,
+        retry=retry,
     )
 
 
@@ -239,13 +303,13 @@ def enqueue_submitted_workflow(db, run: WorkflowRun) -> WorkflowRun:
     return run
 
 
-def _enqueue_unique(queue_name, function, owner_id: str, *, job_id: str, job_timeout=None) -> str:
+def _enqueue_unique(queue_name, function, owner_id: str, *, job_id: str, job_timeout=None, retry=None) -> str:
     connection = redis.Redis.from_url(get_settings().redis_url)
     if connection.get(f"admin:queue:paused:{queue_name}"):
         queue_name = f"{queue_name}-paused"
     kwargs = {
         "job_id": job_id,
-        "retry": Retry(max=3, interval=RQ_RETRY_INTERVALS),
+        "retry": retry or Retry(max=3, interval=RQ_RETRY_INTERVALS),
         "unique": True,
     }
     if job_timeout is not None:
@@ -384,6 +448,12 @@ def execute_task(task_id: str) -> None:
         if task.operation == REEMBED_PAPER_OPERATION:
             _execute_embedding_rebuild_paper(db, task, job)
             return
+        if task.operation == EMBEDDING_REPAIR_OPERATION:
+            _execute_embedding_repair(db, task, job)
+            return
+        if task.operation == REMOTE_IMPORT_OPERATION:
+            _execute_remote_import(db, task, job)
+            return
         if task.operation != PROCESS_OPERATION:
             task.status = "stale"
             task.finished_at = datetime.now(UTC)
@@ -411,6 +481,12 @@ def execute_task(task_id: str) -> None:
         details["queue"] = queue_details
         details["stage"] = "parsing"
         task.details = details
+        task.stage = "parsing"
+        task.attempt_count = queue_details["attempt"]
+        task.max_attempts = queue_details["max_attempts"]
+        task.next_retry_at = None
+        task.error_code = None
+        task.error_domain = None
         paper.parse_status = "running"
         _mark_batch_item(db, task, "running")
         db.commit()
@@ -425,6 +501,7 @@ def execute_task(task_id: str) -> None:
         MinerUService(db, get_settings()).run_task(
             paper, task, force=force_rebuild and not reuse_parse
         )
+        task.last_completed_stage = "parsing"
         try:
             metadata_result = MetadataEnrichmentService().enrich(
                 paper,
@@ -443,9 +520,11 @@ def execute_task(task_id: str) -> None:
         EvidenceBuilderService(db, get_settings()).build_for_paper(
             paper, task, force=force_rebuild, full_rebuild=bool(options.get("full_rebuild"))
         )
+        task.last_completed_stage = "evidence"
         _check_cancel(task)
         _task_stage(db, task, attempt_row, "multimodal", 0.46)
         EnrichmentService(db, get_settings()).enrich_paper(paper, task=task, force=force_rebuild)
+        task.last_completed_stage = "multimodal"
         _check_cancel(task)
         _task_stage(db, task, attempt_row, "embedding", 0.55)
         if _embedding_rebuild_active(db):
@@ -456,11 +535,17 @@ def execute_task(task_id: str) -> None:
             _finish_attempt(attempt_row, "paused", "embedding_paused")
             db.commit()
             return
+        def check_embedding_cancel() -> None:
+            db.refresh(task)
+            _check_cancel(task)
+
         result = EmbeddingIndexService(db, get_settings()).build_for_paper(
-            paper, force_rebuild=force_rebuild
+            paper, force_rebuild=force_rebuild, should_cancel=check_embedding_cancel
         )
+        task.last_completed_stage = "embedding"
         _task_stage(db, task, attempt_row, "indexing", 0.9)
         PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+        task.last_completed_stage = "indexing"
         _refresh_and_assert_current_job(db, task)
         task.details = {
             **dict(task.details or {}),
@@ -468,6 +553,7 @@ def execute_task(task_id: str) -> None:
         }
 
         task.status, task.progress, task.finished_at = "succeeded", 1.0, datetime.now(UTC)
+        task.stage = "succeeded"
         task.error_message = None
         queue_details = {
             key: value
@@ -490,18 +576,28 @@ def execute_task(task_id: str) -> None:
         task = db.get(PaperTask, task_id)
         will_retry = False
         next_tasks = []
+        automatic_repair = None
         if task:
+            classified = classify_external_error(exc)
             job = get_current_job()
-            will_retry = bool(job and job.retries_left and _is_retryable(exc))
             details = dict(task.details or {})
             queue_details = dict(details.get("queue") or {})
             failed_stage = str(details.get("stage") or "processing")
+            process_embedding_error = (
+                task.operation == PROCESS_OPERATION
+                and failed_stage == "embedding"
+                and _is_retryable(exc)
+            )
+            will_retry = bool(job and job.retries_left and _is_retryable(exc) and not process_embedding_error)
             details["queue"] = _retry_details(queue_details, exc, job, task.provider)
             details["failed_stage"] = failed_stage
             details["stage"] = "retrying" if will_retry else "failed"
             task.details, task.error_message = details, str(exc)
+            task.error_code, task.error_domain = classified.code, classified.domain
             if will_retry:
-                task.status, task.progress, task.finished_at = "queued", 0.0, None
+                task.status, task.progress, task.finished_at = "retrying", 0.0, None
+                task.stage = "retrying"
+                task.next_retry_at = datetime.fromisoformat(details["queue"]["next_retry_at"]) if details["queue"].get("next_retry_at") else None
                 _mark_batch_item(db, task, "retrying", str(exc))
             else:
                 cancelled = details["queue"].get("error_code") == "TASK_CANCELLED"
@@ -509,9 +605,15 @@ def execute_task(task_id: str) -> None:
                     "cancelled" if cancelled else "failed",
                     datetime.now(UTC),
                 )
-                details["stage"] = "cancelled" if cancelled else "failed"
+                task.stage = "cancelled" if cancelled else "failed"
+                details["stage"] = (
+                    "cancelled" if cancelled else "waiting_manual"
+                    if task.operation == EMBEDDING_REPAIR_OPERATION else "failed"
+                )
                 task.details = details
                 paper = db.get(Paper, task.paper_id)
+                if paper and task.operation == EMBEDDING_REPAIR_OPERATION and not cancelled:
+                    paper.embedding_status = "failed"
                 if paper and task.operation == PROCESS_OPERATION:
                     stage = str((task.details or {}).get("failed_stage") or "")
                     if cancelled:
@@ -524,6 +626,10 @@ def execute_task(task_id: str) -> None:
                         paper.multimodal_status = "failed"
                     elif stage in {"embedding", "indexing"}:
                         paper.embedding_status = "failed"
+                if process_embedding_error:
+                    automatic_repair, _created = submit_embedding_repair(
+                        db, task.paper_id, provider="automatic", source_task_id=task.task_id
+                    )
                 next_tasks = _finish_batch_item(
                     db, task, "cancelled" if cancelled else "failed", str(exc)
                 )
@@ -537,6 +643,8 @@ def execute_task(task_id: str) -> None:
                 details["queue"].get("next_retry_at"),
             )
             db.commit()
+            if automatic_repair:
+                enqueue_submitted_process(db, automatic_repair)
             if task.operation == REEMBED_PAPER_OPERATION and not will_retry:
                 _update_embedding_rebuild_parent(db, task)
             for next_task_id in next_tasks:
@@ -611,6 +719,72 @@ def _execute_embedding_rebuild(db, task: PaperTask, job) -> None:
         _finish_embedding_rebuild(db, task)
 
 
+def _execute_remote_import(db, task: PaperTask, job) -> None:
+    details = dict(task.details or {})
+    queue = dict(details.get("queue") or {})
+    queue["attempt"] = int(queue.get("attempt", 0)) + 1
+    queue["max_attempts"] = queue["attempt"] + int(getattr(job, "retries_left", 0) or 0)
+    queue["delivery_status"] = "started"
+    for key in ("next_retry_at", "next_enqueue_at", "last_error", "error_code"):
+        queue.pop(key, None)
+    task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
+    task.details = {**details, "stage": "resolving", "queue": queue}
+    _mark_batch_item(db, task, "running")
+    db.commit()
+    attempt = _start_attempt(
+        db, "task", task.task_id, queue["attempt"], "resolving", task.provider
+    )
+    remote = dict((task.details or {}).get("remote") or {})
+    result = RemoteImportService(db, get_settings()).run(
+        task,
+        external_id=str(remote["external_id"]),
+        license_acknowledged=bool(remote.get("license_acknowledged")),
+    )
+    task.paper_id = result.paper.paper_id
+    task.status, task.progress, task.finished_at, task.error_message = (
+        "succeeded",
+        1.0,
+        datetime.now(UTC),
+        None,
+    )
+    task.details = {
+        **dict(task.details or {}),
+        "stage": "succeeded",
+        "result": {
+            "paper_id": result.paper.paper_id,
+            "duplicate": result.duplicate,
+            "staged_storage_key": result.staged_storage_key,
+        },
+    }
+    _finish_attempt(attempt, "succeeded", "succeeded")
+    item = db.get(ImportBatchItem, (task.details or {}).get("batch_item_id"))
+    next_tasks = []
+    ready = (
+        result.paper.parse_status == "succeeded"
+        and result.paper.evidence_status == "ready"
+        and result.paper.embedding_status == "ready"
+    )
+    if item:
+        item.paper_id = result.paper.paper_id
+        item.details = {
+            **dict(item.details or {}),
+            "stage": "ready" if ready else "processing",
+            "import_task_id": task.task_id,
+            "duplicate": result.duplicate,
+            "staged_storage_key": result.staged_storage_key,
+        }
+        if ready:
+            next_tasks = _finish_batch_item(db, task, "succeeded")
+        else:
+            item.status = "pending"
+            next_tasks = dispatch_batch_window(db, item.batch_id)
+    db.commit()
+    for next_task_id in next_tasks:
+        next_task = db.get(PaperTask, next_task_id)
+        if next_task:
+            enqueue_submitted_process(db, next_task)
+
+
 def _execute_embedding_rebuild_paper(db, task: PaperTask, job) -> None:
     details = dict(task.details or {})
     queue = dict(details.get("queue") or {})
@@ -632,6 +806,64 @@ def _execute_embedding_rebuild_paper(db, task: PaperTask, job) -> None:
     task.details = {**dict(task.details or {}), "stage": "succeeded", "result": {"embedded": result.embedded_count, "skipped": result.skipped_count}}
     db.commit()
     _update_embedding_rebuild_parent(db, task)
+
+
+def _execute_embedding_repair(db, task: PaperTask, job) -> None:
+    paper = db.get(Paper, task.paper_id)
+    if not paper:
+        raise RuntimeError("Task paper no longer exists.")
+    details = dict(task.details or {})
+    queue = dict(details.get("queue") or {})
+    queue["attempt"] = int(queue.get("attempt", 0)) + 1
+    queue["max_attempts"] = queue["attempt"] + int(getattr(job, "retries_left", 0) or 0)
+    queue["delivery_status"] = "started"
+    for key in ("next_retry_at", "last_error", "error_code"):
+        queue.pop(key, None)
+    task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
+    task.details = {**details, "stage": "embedding", "queue": queue}
+    paper.embedding_status = "building"
+    db.commit()
+    attempt = _start_attempt(db, "task", task.task_id, queue["attempt"], "embedding", task.provider)
+
+    def check_cancel() -> None:
+        db.refresh(task)
+        _check_cancel(task)
+
+    def report_progress(batch: int, total: int, embedded: int, target: int) -> None:
+        db.refresh(task)
+        _check_cancel(task)
+        task.progress = embedded / target if target else 1.0
+        task.details = {
+            **dict(task.details or {}),
+            "stage": "embedding",
+            "progress": {"batch": batch, "total_batches": total, "embedded": embedded, "target": target},
+        }
+        db.commit()
+
+    result = EmbeddingIndexService(db, get_settings()).build_for_paper(
+        paper, should_cancel=check_cancel, on_progress=report_progress
+    )
+    check_cancel()
+    PaperSearchIndexService(db, get_settings()).build_for_paper(paper, include_embedding=True)
+    task.status, task.progress, task.finished_at, task.error_message = "succeeded", 1.0, datetime.now(UTC), None
+    task.details = {
+        **dict(task.details or {}), "stage": "succeeded",
+        "result": {"embedded": result.embedded_count, "skipped": result.skipped_count},
+    }
+    source_task_id = details.get("source_task_id")
+    source_task = db.get(PaperTask, source_task_id) if source_task_id else None
+    if source_task and source_task.operation == PROCESS_OPERATION:
+        source_task.details = {
+            **dict(source_task.details or {}),
+            "recovery": {
+                "status": "succeeded",
+                "task_id": task.task_id,
+                "stage": "embedding",
+                "completed_at": datetime.now(UTC).isoformat(),
+            },
+        }
+    _finish_attempt(attempt, "succeeded", "succeeded")
+    db.commit()
 
 
 def _update_embedding_rebuild_parent(db, child: PaperTask) -> None:
@@ -698,33 +930,48 @@ def _resume_embedding_task(db, task: PaperTask, paper: Paper) -> None:
 def _finish_batch_item(
     db, task: PaperTask, status: str, error_message: str | None = None
 ) -> list[str]:
-    item_id = (task.details or {}).get("batch_item_id")
-    if not item_id:
-        return []
-    item = db.get(ImportBatchItem, item_id)
-    if not item or item.status == status:
-        return []
-    batch = db.get(ImportBatch, item.batch_id)
-    item.status, item.error_message = status, error_message
-    if batch:
+    next_tasks = []
+    batch_ids = set()
+    for item_id in _batch_item_ids(task):
+        item = db.get(ImportBatchItem, item_id)
+        if not item or item.status == status:
+            continue
+        item.status, item.error_message = status, error_message
+        item.details = {
+            **dict(getattr(item, "details", None) or {}),
+            "stage": "ready" if status == "succeeded" else status,
+            "task_id": getattr(task, "task_id", None),
+        }
+        batch = db.get(ImportBatch, item.batch_id)
+        if not batch:
+            continue
+        batch_ids.add(batch.batch_id)
         if status == "succeeded":
             batch.completed_items += 1
         elif status in {"failed", "cancelled"}:
             batch.failed_items += 1
+    for batch_id in batch_ids:
+        batch = db.get(ImportBatch, batch_id)
         pending = db.scalar(
             select(ImportBatchItem.item_id)
             .where(
-                ImportBatchItem.batch_id == batch.batch_id,
+                ImportBatchItem.batch_id == batch_id,
                 ImportBatchItem.status.in_(
-                    ("pending", "ingesting", "queued", "running", "retrying")
+                    ("pending", "queued", "running", "retrying")
                 ),
             )
             .limit(1)
         )
         if not pending:
-            batch.status = "failed" if batch.failed_items else "succeeded"
-        return dispatch_batch_window(db, batch.batch_id)
-    return []
+            batch.status = (
+                "partial_failed"
+                if batch.failed_items and batch.completed_items
+                else "failed"
+                if batch.failed_items
+                else "succeeded"
+            )
+        next_tasks.extend(dispatch_batch_window(db, batch_id))
+    return next_tasks
 
 
 def cancel_process_task(db, task: PaperTask) -> list[str]:
@@ -751,13 +998,36 @@ def cancel_embedding_rebuild(db, task: PaperTask) -> None:
         cancel_process_task(db, child)
 
 
+def release_waiting_embedding_repairs(db) -> list[str]:
+    """Release repair successors only after the cancelled owner is terminal."""
+    released = []
+    for repair in db.scalars(
+        select(PaperTask).where(
+            PaperTask.operation == EMBEDDING_REPAIR_OPERATION,
+            PaperTask.status == "paused",
+        )
+    ).all():
+        predecessor_id = (repair.details or {}).get("wait_for_task_id")
+        predecessor = db.get(PaperTask, predecessor_id) if predecessor_id else None
+        if not predecessor or predecessor.status not in TERMINAL_OWNER_STATUSES:
+            continue
+        details = dict(repair.details or {})
+        queue = dict(details.get("queue") or {})
+        queue.update(delivery_status="pending", job_id=repair.task_id)
+        repair.status = "queued"
+        repair.details = {**details, "stage": "queued", "queue": queue}
+        released.append(repair.task_id)
+    return released
+
+
 def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> dict:
+    classified = classify_external_error(exc)
     retries_left = int(getattr(job, "retries_left", 0) or 0)
     retry_index = max(0, len(RQ_RETRY_INTERVALS) - retries_left)
     result = {
         **details,
         "last_error": str(exc),
-        "error_code": _error_code(exc),
+        "error_code": classified.code,
         "provider": getattr(exc, "provider", None) or provider,
         "credential_id": getattr(exc, "credential_id", None),
         "max_attempts": max(
@@ -774,38 +1044,11 @@ def _retry_details(details: dict, exc: Exception, job, provider: str | None) -> 
 
 
 def _error_code(exc: Exception) -> str:
-    if getattr(exc, "error_code", None):
-        return exc.error_code
-    value = str(exc).lower()
-    error_type = type(exc).__name__.lower()
-    if "429" in value or "rate limit" in value:
-        return "PROVIDER_RATE_LIMITED"
-    if "timeout" in value or "timeout" in error_type:
-        return "PROVIDER_TIMEOUT"
-    if "http 5" in value or "connection" in value or "connection" in error_type:
-        return "PROVIDER_UNAVAILABLE"
-    if "not found" in value or "no longer exists" in value or "missing" in value:
-        return "RESOURCE_NOT_FOUND"
-    if "unsupported" in value or "invalid" in value or "format" in value:
-        return "INVALID_INPUT"
-    if "foreignkeyviolation" in error_type or "foreign key constraint" in value:
-        return "DATA_INTEGRITY_BLOCKED"
-    return "TASK_EXECUTION_FAILED"
+    return classify_external_error(exc).code
 
 
 def _is_retryable(exc: Exception) -> bool:
-    if hasattr(exc, "retryable"):
-        return bool(exc.retryable)
-    value = str(exc).lower()
-    if "http 4" in value and "429" not in value:
-        return False
-    if any(
-        marker in value
-        for marker in ("timeout", "timed out", "connection", "http 429", "http 5", "rate limit")
-    ):
-        return True
-    # Provider clients do not always preserve HTTP details, but their transient class name does.
-    return type(exc).__name__ in {"ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout"}
+    return classify_external_error(exc).retryable
 
 
 def _start_attempt(
@@ -860,6 +1103,7 @@ def _task_stage(
     _refresh_and_assert_current_job(db, task)
     _check_cancel(task)
     task.progress = progress
+    task.stage = stage
     task.details = {**dict(task.details or {}), "stage": stage}
     attempt.stage = stage
     db.commit()
@@ -873,18 +1117,26 @@ def _check_cancel(task: PaperTask) -> None:
         raise error
 
 
+def _batch_item_ids(task: PaperTask) -> list[str]:
+    details = task.details or {}
+    values = list(details.get("batch_item_ids") or [])
+    if details.get("batch_item_id") and details["batch_item_id"] not in values:
+        values.append(details["batch_item_id"])
+    return values
+
+
 def _mark_batch_item(db, task: PaperTask, status: str, error_message: str | None = None) -> None:
-    item_id = (task.details or {}).get("batch_item_id")
-    if not item_id:
-        return
-    item = db.get(ImportBatchItem, item_id)
-    if item and item.status not in {"succeeded", "failed", "cancelled"}:
-        item.status = status
-        item.error_message = error_message
-        item.details = {
-            "stage": (task.details or {}).get("stage"),
-            "queue": (task.details or {}).get("queue"),
-        }
+    for item_id in _batch_item_ids(task):
+        item = db.get(ImportBatchItem, item_id)
+        if item and item.status not in {"succeeded", "failed", "cancelled"}:
+            item.status = status
+            item.error_message = error_message
+            item.details = {
+                **dict(item.details or {}),
+                "stage": (task.details or {}).get("stage"),
+                "queue": (task.details or {}).get("queue"),
+                "task_id": task.task_id,
+            }
 
 
 def _record_enqueue_failure(db, task: PaperTask, exc: Exception) -> list[str]:
@@ -977,6 +1229,7 @@ def _refresh_and_assert_current_job(db, owner) -> None:
 
 
 def dispatch_batch_window(db, batch_id: str) -> list[str]:
+    db.flush()
     batch = db.get(ImportBatch, batch_id)
     active = int(
         db.scalar(
@@ -995,26 +1248,70 @@ def dispatch_batch_window(db, batch_id: str) -> list[str]:
         .where(
             ImportBatchItem.batch_id == batch_id,
             ImportBatchItem.status == "pending",
-            ImportBatchItem.paper_id.is_not(None),
         )
         .order_by(ImportBatchItem.created_at)
         .limit(capacity)
     ).all()
     task_ids = []
     for item in items:
-        task, created = submit_process_task(
-            db,
-            item.paper_id,
-            provider="batch",
-            details={"batch_id": batch_id, "batch_item_id": item.item_id},
-        )
+        if item.paper_id:
+            task, created = submit_process_task(
+                db,
+                item.paper_id,
+                provider="batch",
+                details={"batch_id": batch_id, "batch_item_id": item.item_id},
+            )
+        elif batch and batch.source.startswith("remote:"):
+            task_id = new_id("task")
+            payload = dict(item.metadata_payload or {})
+            task = PaperTask(
+                task_id=task_id,
+                paper_id=None,
+                operation=REMOTE_IMPORT_OPERATION,
+                provider=str(payload.get("source") or "openalex"),
+                status="queued",
+                progress=0.0,
+                details={
+                    "batch_id": batch_id,
+                    "batch_item_id": item.item_id,
+                    "stage": "queued",
+                    "remote": payload,
+                    "queue": {
+                        "attempt": 0,
+                        "max_attempts": 4,
+                        "job_id": task_id,
+                        "delivery_status": "pending",
+                        "enqueue_attempt": 0,
+                    },
+                },
+            )
+            db.add(task)
+            created = True
+        else:
+            continue
         if created:
             item.status, item.attempts = "queued", item.attempts + 1
+            item.details = {
+                **dict(item.details or {}),
+                "stage": "queued",
+                "task_id": task.task_id,
+            }
             task_ids.append(task.task_id)
         else:
-            item.status, item.error_message = "failed", "Paper already has an active process task."
-            if batch:
-                batch.failed_items += 1
+            task_details = dict(task.details or {})
+            batch_item_ids = list(task_details.get("batch_item_ids") or [])
+            existing_item_id = task_details.get("batch_item_id")
+            if existing_item_id and existing_item_id not in batch_item_ids:
+                batch_item_ids.append(existing_item_id)
+            if item.item_id not in batch_item_ids:
+                batch_item_ids.append(item.item_id)
+            task.details = {**task_details, "batch_item_ids": batch_item_ids}
+            item.status = "queued" if task.status == "paused" else task.status
+            item.details = {
+                **dict(item.details or {}),
+                "stage": "processing",
+                "task_id": task.task_id,
+            }
     return task_ids
 
 
@@ -1051,6 +1348,7 @@ def _watchdog_once(connection, settings) -> dict:
     recovered_ids, workflow_recovered_ids, enqueue_retry_ids, workflow_retry_ids = [], [], [], []
     promoted, reconciled = [], []
     try:
+        enqueue_retry_ids.extend(release_waiting_embedding_repairs(db))
         for task in db.scalars(
             select(PaperTask)
             .where(PaperTask.status == "running", PaperTask.updated_at < cutoff)
@@ -1142,7 +1440,7 @@ def _watchdog_once(connection, settings) -> dict:
         db = SessionLocal()
         try:
             task = db.get(PaperTask, task_id)
-            if task and task.status == "retrying":
+            if task and task.status in {"queued", "retrying"}:
                 enqueue_submitted_process(db, task)
                 delivery = ((task.details or {}).get("queue") or {}).get("delivery_status")
                 if delivery in {"enqueued", "started"}:
@@ -1219,12 +1517,19 @@ def _recover_orphan(owner, owner_id: str, kind: str) -> None:
     )
     queue.pop("next_enqueue_at", None)
     owner.status = "retrying"
+    if isinstance(owner, PaperTask):
+        owner.stage = "retrying"
+        owner.error_code = f"ORPHAN_{kind.upper()}_RECOVERED"
+        owner.error_domain = "platform"
     owner.details = {**details, "stage": "retrying", "queue": queue}
 
 
 def watchdog_tick() -> dict:
     try:
-        return watchdog()
+        result = watchdog()
+        flush_api_metrics()
+        evaluate_alerts()
+        return result
     except Exception as exc:
         logger.exception("Maintenance watchdog tick failed")
         return {"error_code": "WATCHDOG_TICK_FAILED", "error_type": type(exc).__name__}

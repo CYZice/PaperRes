@@ -16,7 +16,6 @@ from app.services.ingestion_service import IngestionService
 from app.services.task_queue import (
     dispatch_batch_window,
     enqueue_submitted_process,
-    submit_process_task,
 )
 
 
@@ -25,6 +24,41 @@ class BatchImportService:
 
     def __init__(self, db: Session, settings: Settings) -> None:
         self.db, self.settings = db, settings
+
+    def create_remote_batch(self, items: list[dict]) -> ImportBatch:
+        batch = ImportBatch(
+            batch_id=new_id("batch"),
+            source="remote:openalex",
+            status="processing",
+            total_items=len(items),
+            details={"kind": "remote_import"},
+        )
+        self.db.add(batch)
+        seen = set()
+        for value in items:
+            source_key = f"{value['source']}:{value['external_id']}"
+            if source_key in seen:
+                continue
+            seen.add(source_key)
+            self.db.add(
+                ImportBatchItem(
+                    item_id=new_id("batchitem"),
+                    batch_id=batch.batch_id,
+                    source_key=source_key,
+                    status="pending",
+                    metadata_payload=value,
+                    details={"stage": "queued"},
+                )
+            )
+        batch.total_items = len(seen)
+        self.db.commit()
+        task_ids = dispatch_batch_window(self.db, batch.batch_id)
+        self.db.commit()
+        for task_id in task_ids:
+            task = self.db.get(PaperTask, task_id)
+            if task:
+                enqueue_submitted_process(self.db, task)
+        return batch
 
     def import_directory(self, source: str, manifest_path: str | None = None) -> ImportBatch:
         if "://" in source:
@@ -39,7 +73,7 @@ class BatchImportService:
         self.db.commit()
         for path in files:
             key = path.relative_to(root).as_posix()
-            item = ImportBatchItem(item_id=new_id("batchitem"), batch_id=batch.batch_id, source_key=key, status="ingesting", metadata_payload=manifest.get(key) or {})
+            item = ImportBatchItem(item_id=new_id("batchitem"), batch_id=batch.batch_id, source_key=key, status="running", metadata_payload=manifest.get(key) or {})
             self.db.add(item)
             self.db.commit()
             try:
@@ -75,31 +109,35 @@ class BatchImportService:
         return batch
 
     def retry_failed(self, batch: ImportBatch) -> int:
-        items = self.db.scalars(select(ImportBatchItem).where(ImportBatchItem.batch_id == batch.batch_id, ImportBatchItem.status == "failed", ImportBatchItem.paper_id.is_not(None))).all()
-        task_ids = []
-        for item in items:
-            task, created = submit_process_task(
-                self.db,
-                item.paper_id,
-                provider="batch",
-                details={"batch_id": batch.batch_id, "batch_item_id": item.item_id},
+        items = self.db.scalars(
+            select(ImportBatchItem).where(
+                ImportBatchItem.batch_id == batch.batch_id,
+                ImportBatchItem.status == "failed",
             )
-            if created:
-                item.status, item.error_message, item.attempts = "queued", None, item.attempts + 1
-                task_ids.append(task.task_id)
-        batch.failed_items = max(0, batch.failed_items - len(task_ids))
+        ).all()
+        for item in items:
+            item.status, item.error_message = "pending", None
+            item.details = {**dict(item.details or {}), "stage": "queued"}
+        batch.failed_items = max(0, batch.failed_items - len(items))
         batch.status = "processing"
+        task_ids = dispatch_batch_window(self.db, batch.batch_id)
         self.db.commit()
         for task_id in task_ids:
             task = self.db.get(PaperTask, task_id)
             if task:
                 enqueue_submitted_process(self.db, task)
-        return len(task_ids)
+        return len(items)
 
     def _refresh_batch(self, batch: ImportBatch) -> None:
-        pending = self.db.scalar(select(ImportBatchItem.item_id).where(ImportBatchItem.batch_id == batch.batch_id, ImportBatchItem.status.in_(("pending", "ingesting", "queued", "running", "retrying"))).limit(1))
+        pending = self.db.scalar(select(ImportBatchItem.item_id).where(ImportBatchItem.batch_id == batch.batch_id, ImportBatchItem.status.in_(("pending", "queued", "running", "retrying"))).limit(1))
         if not pending:
-            batch.status = "failed" if batch.failed_items else "succeeded"
+            batch.status = (
+                "partial_failed"
+                if batch.failed_items and batch.completed_items
+                else "failed"
+                if batch.failed_items
+                else "succeeded"
+            )
 
     def _manifest(self, path: Path) -> dict[str, dict]:
         if not path.is_file():

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import socket
 import tempfile
 from hashlib import sha256
@@ -12,6 +11,7 @@ import requests
 
 from app.core.config import Settings
 from app.schemas.discovery import DiscoveryDownloadCandidate, LocalPdfDownloadResponse
+from app.services.discovery_download_storage import DiscoveryDownloadStorage, DiscoveryStorageError
 
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
@@ -24,11 +24,11 @@ class PdfDownloadError(RuntimeError):
 
 
 class PdfDownloadService:
-    def __init__(self, settings: Settings, session=None, resolver=None) -> None:
+    def __init__(self, settings: Settings, session=None, resolver=None, storage=None) -> None:
         self.settings = settings
         self.session = session or requests.Session()
         self.resolver = resolver or socket.getaddrinfo
-        self.root = Path(settings.discovery_download_root).resolve()
+        self.storage = storage or DiscoveryDownloadStorage(settings)
 
     def download(
         self,
@@ -47,7 +47,6 @@ class PdfDownloadService:
                 "The selected PDF candidate does not satisfy the download license policy.",
                 409,
             )
-        self.root.mkdir(parents=True, exist_ok=True)
         response, final_url = self._open(candidate.url)
         temporary_path = None
         try:
@@ -60,7 +59,7 @@ class PdfDownloadService:
             size = 0
             first_bytes = b""
             with tempfile.NamedTemporaryFile(
-                mode="wb", dir=self.root, suffix=".part", delete=False
+                mode="wb", suffix=".part", delete=False
             ) as output:
                 temporary_path = Path(output.name)
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
@@ -80,37 +79,30 @@ class PdfDownloadService:
                     "INVALID_PDF", "Downloaded response is not a valid PDF file.", 502
                 )
             checksum = digest.hexdigest()
-            pdf_path = self.root / f"{checksum}.pdf"
-            duplicate = pdf_path.exists()
-            if duplicate:
-                temporary_path.unlink(missing_ok=True)
-            else:
-                temporary_path.replace(pdf_path)
-            metadata_path = self.root / f"{checksum}.json"
-            metadata_path.write_text(
-                json.dumps(
-                    {
-                        "path": pdf_path.name,
-                        "external_id": external_id,
-                        "doi": doi,
-                        "title": title,
-                        "source_provider": candidate.provider,
-                        "source_url": self._redact_url(final_url),
-                        "license": candidate.license,
-                        "access": candidate.access,
-                        "sha256": checksum,
-                        "size_bytes": size,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            storage_key = f"downloads/{checksum}.pdf"
+            metadata_key = f"downloads/{checksum}.json"
+            duplicate = self.storage.store(
+                temporary_path,
+                storage_key,
+                metadata_key,
+                {
+                    "path": Path(storage_key).name,
+                    "external_id": external_id,
+                    "doi": doi,
+                    "title": title,
+                    "source_provider": candidate.provider,
+                    "source_url": self._redact_url(final_url),
+                    "license": candidate.license,
+                    "access": candidate.access,
+                    "sha256": checksum,
+                    "size_bytes": size,
+                },
             )
             return LocalPdfDownloadResponse(
                 external_id=external_id,
                 doi=doi,
-                storage_key=f"downloads/{pdf_path.name}",
-                metadata_key=f"downloads/{metadata_path.name}",
+                storage_key=storage_key,
+                metadata_key=metadata_key,
                 sha256=checksum,
                 size_bytes=size,
                 source_provider=candidate.provider,
@@ -119,7 +111,7 @@ class PdfDownloadService:
                 access=candidate.access,
                 duplicate=duplicate,
             )
-        except (OSError, ValueError) as exc:
+        except (DiscoveryStorageError, OSError, ValueError) as exc:
             raise PdfDownloadError(
                 "PDF_STORAGE_FAILED", "Could not store downloaded PDF.", 500
             ) from exc

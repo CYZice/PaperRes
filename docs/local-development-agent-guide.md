@@ -79,6 +79,15 @@ UNPAYWALL_EMAIL=research@example.org
 DISCOVERY_DOWNLOAD_ROOT=../storage/downloads
 DISCOVERY_ALLOW_FAKE_IP_DNS=false
 
+# 仅外部论文下载暂存可选使用 COS；真实密钥只放本机 .env 或部署密钥系统。
+DISCOVERY_STORAGE_PROVIDER=local
+COS_BUCKET=gibbs-papers-1234567890
+COS_REGION=ap-shanghai
+COS_ENDPOINT=gibbs-papers-1234567890.cos.ap-shanghai.myqcloud.com
+COS_SECRET_ID=
+COS_SECRET_KEY=
+COS_PREFIX=literature-kb
+
 # 使用 MinerU 解析 PDF 时需要。
 MINERU_API_TOKEN=...
 ```
@@ -176,8 +185,10 @@ $staged = Invoke-RestMethod `
   -Body (@{ openalex_id = $openAlexId; allow_unknown_license = $false } | ConvertTo-Json)
 ```
 
-文件写入 `storage/downloads/{sha256}.pdf`，同名 JSON 保存来源和许可证；它们不会自动入库
-或上传。下载接口不接受任意 URL，只能按 OpenAlex ID 或 DOI 由服务端重新解析候选。
+本地模式下文件写入 `storage/downloads/{sha256}.pdf`，同名 JSON 保存来源和许可证；它们不会
+自动入库。设置 `DISCOVERY_STORAGE_PROVIDER=cos` 后，文件改为写入
+`{COS_PREFIX}/downloads/{sha256}.{pdf,json}`，但不会迁移现有 Paper 或 MinerU 资产。下载接口
+不接受任意 URL，只能按 OpenAlex ID 或 DOI 由服务端重新解析候选。
 
 Clash 等代理把公网域名解析到 `198.18.0.0/15` 时，确认是受控本机 Fake-IP 后可设置
 `DISCOVERY_ALLOW_FAKE_IP_DNS=true`。该兼容项生产环境默认保持关闭。

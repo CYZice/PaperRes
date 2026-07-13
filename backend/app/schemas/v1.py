@@ -53,7 +53,7 @@ class ProcessingStatus(BaseModel):
     fulltext: Literal["missing", "local_pdf", "parsed_artifacts", "content_ready"]
     parse: Literal["not_started", "queued", "running", "succeeded", "failed"]
     evidence: Literal["not_started", "building", "ready", "failed"]
-    embedding: Literal["not_started", "building", "ready", "failed"]
+    embedding: Literal["not_started", "queued", "building", "ready", "failed"]
     multimodal: Literal["not_started", "partial", "ready", "failed"]
 
 

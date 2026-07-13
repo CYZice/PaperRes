@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.schemas.v1 import ProcessingStatus
 
 
 def test_openapi_exposes_only_v1_literature_contract() -> None:
@@ -54,6 +55,18 @@ def test_paper_search_supports_hybrid_fields_without_a_new_route() -> None:
     assert set(request["search_mode"]["enum"]) == {"lexical", "semantic", "hybrid"}
     assert "facets" in request
     assert {"facets", "search_info"}.issubset(response)
+
+
+def test_processing_status_allows_queued_embedding() -> None:
+    status = ProcessingStatus(
+        fulltext="local_pdf",
+        parse="queued",
+        evidence="not_started",
+        embedding="queued",
+        multimodal="not_started",
+    )
+
+    assert status.embedding == "queued"
 
 
 def test_external_discovery_contract_is_separate_from_local_catalog() -> None:

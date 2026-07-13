@@ -61,6 +61,31 @@ def test_model_gateway_retries_only_transient_http_statuses(monkeypatch):
     assert delays and 1 <= delays[0] <= 1.5
 
 
+def test_model_gateway_classifies_quota_403_separately_from_auth():
+    response = _Response(403)
+    response.text = "user quota is not enough"
+    gateway = DashScopeModelGateway(Settings(app_env="test"), _Http([response]))
+
+    class Control:
+        error = None
+        def lease(self, *_args): return nullcontext()
+        def report_success(self, *_args): pass
+        def report_failure(self, _endpoint, error): self.error = error
+        def record_event(self, *_args): pass
+
+    control = Control()
+    gateway.control = control
+    endpoint = ModelEndpointConfig(
+        role="embedding", provider="dashscope", base_url="https://example.test",
+        api_key="key", model="embed", credential_id="credential",
+    )
+
+    result = gateway._controlled_post(endpoint, "/embeddings", "embedding", max_attempts=1, json={})
+
+    assert result is response
+    assert control.error.error_code == "PROVIDER_QUOTA_EXHAUSTED"
+
+
 def test_retry_details_keep_task_queued_until_retry_is_exhausted():
     details = _retry_details({"attempt": 1}, requests.Timeout("provider timed out"), _Job(), "dashscope")
 
@@ -493,6 +518,49 @@ def test_cancelled_batch_task_releases_its_window(monkeypatch):
     assert batch.failed_items == 1
     assert task.details["queue"]["delivery_status"] == "cancelled"
     assert "next_enqueue_at" not in task.details["queue"]
+
+
+def test_one_processing_task_completes_all_attached_batch_items(monkeypatch):
+    items = {
+        "item_1": SimpleNamespace(
+            batch_id="batch_1", status="running", error_message=None, details={}
+        ),
+        "item_2": SimpleNamespace(
+            batch_id="batch_2", status="queued", error_message=None, details={}
+        ),
+    }
+    batches = {
+        "batch_1": SimpleNamespace(
+            batch_id="batch_1", failed_items=0, completed_items=0, status="processing"
+        ),
+        "batch_2": SimpleNamespace(
+            batch_id="batch_2", failed_items=0, completed_items=0, status="processing"
+        ),
+    }
+    task = SimpleNamespace(
+        task_id="task_shared",
+        details={"batch_item_id": "item_1", "batch_item_ids": ["item_1", "item_2"]},
+    )
+
+    class Db:
+        def get(self, model, owner_id):
+            return items[owner_id] if model is task_queue.ImportBatchItem else batches[owner_id]
+
+        def scalar(self, _statement):
+            return None
+
+    monkeypatch.setattr(
+        task_queue,
+        "dispatch_batch_window",
+        lambda _db, batch_id: [f"next:{batch_id}"],
+    )
+
+    next_ids = task_queue._finish_batch_item(Db(), task, "succeeded")
+
+    assert set(next_ids) == {"next:batch_1", "next:batch_2"}
+    assert all(item.status == "succeeded" for item in items.values())
+    assert all(item.details["stage"] == "ready" for item in items.values())
+    assert all(batch.status == "succeeded" for batch in batches.values())
 
 
 def test_watchdog_tick_failure_does_not_escape(monkeypatch):

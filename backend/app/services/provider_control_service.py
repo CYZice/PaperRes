@@ -307,7 +307,7 @@ class ProviderControlService:
                 credential.consecutive_failures += 1
                 credential.last_failure_at = now
                 credential.last_error_code = error.error_code
-                if error.http_status in {401, 403}:
+                if error.http_status == 401:
                     credential.status = "disabled"
                 elif delay:
                     credential.cooldown_until = now + timedelta(seconds=delay)

@@ -430,6 +430,10 @@ class DashScopeModelGateway(ModelGateway):
                     if status == 429
                     else None
                 )
+                response_text = str(getattr(response, "text", "")).lower()
+                quota_exhausted = status == 403 and any(
+                    marker in response_text for marker in ("quota", "balance", "insufficient", "credit")
+                )
                 error = ProviderError(
                     f"Provider returned HTTP {status}.",
                     role=current.role,
@@ -440,7 +444,11 @@ class DashScopeModelGateway(ModelGateway):
                         "PROVIDER_RATE_LIMITED"
                         if status == 429
                         else "PROVIDER_AUTH_FAILED"
-                        if status in {401, 403}
+                        if status == 401
+                        else "PROVIDER_QUOTA_EXHAUSTED"
+                        if quota_exhausted
+                        else "PROVIDER_FORBIDDEN"
+                        if status == 403
                         else "PROVIDER_UNAVAILABLE"
                         if status >= 500
                         else "PROVIDER_BAD_REQUEST"

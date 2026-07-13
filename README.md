@@ -37,7 +37,9 @@ npm run dev
 ### 论文与内容层
 
 - 通过 OpenAlex 搜索外部开放论文，并用 Unpaywall 补充 DOI 的 OA PDF 候选。
-- 将许可证满足策略的 PDF 暂存到本地 `storage/downloads/` 或腾讯 COS，不自动创建 Paper。
+- 通过统一入口同时搜索本地论文与 OpenAlex，按 DOI / OpenAlex / arXiv / PMID 精确合并结果。
+- 用户确认后，将远程 PDF 暂存到本地或腾讯 COS，再登记为规范 `Paper` 并自动完成解析、Evidence、Embedding 与索引。
+- 保留低层 discovery 下载接口用于“只暂存”，不会自动创建 `Paper`。
 - 上传 PDF，创建论文记录。
 - 对论文做 parse，生成 canonical content。
 - 浏览论文摘要、年份、doi、venue、语言、处理状态与能力标记。
@@ -74,7 +76,7 @@ npm run dev
 ### 最短调用链
 
 ```text
-发现论文 -> 检索 evidence -> 读取 evidence content -> 回源 source -> 视需要调用 pack / ground
+联合搜索 -> 确认导入 -> 下载暂存 -> 本地登记与处理 -> 检索 evidence -> 回源 source
 ```
 
 ### 路径 A：检索核验型 agent

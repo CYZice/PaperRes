@@ -2061,6 +2061,10 @@ DISCOVERY_DOWNLOAD_ROOT=../storage/downloads
 DISCOVERY_STORAGE_PROVIDER=local
 DISCOVERY_MAX_DOWNLOAD_BYTES=52428800
 DISCOVERY_REQUEST_TIMEOUT_SECONDS=30
+DISCOVERY_SEARCH_TIMEOUT_SECONDS=3
+DISCOVERY_CACHE_FRESH_SECONDS=300
+DISCOVERY_CACHE_STALE_SECONDS=86400
+LITERATURE_SEARCH_SESSION_SECONDS=900
 DISCOVERY_ALLOW_FAKE_IP_DNS=false
 
 # 仅当 DISCOVERY_STORAGE_PROVIDER=cos 时需要；不要提交真实密钥。
@@ -2154,6 +2158,81 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 使用 Clash 等 Fake-IP 代理时，公网域名可能被本机解析到 `198.18.0.0/15`，此时下载会默认
 失败。确认该网段由受控本机代理接管后，可以显式设置 `DISCOVERY_ALLOW_FAKE_IP_DNS=true`；
 该选项仍拒绝 URL 直接使用 Fake-IP 或其他私网 IP，生产环境不建议开启。
+
+### `POST /api/v1/literature/search`
+
+统一入口并发检索本地 `PaperSearchService` 与 OpenAlex。远程总等待预算默认 3 秒；OpenAlex
+失败时仍返回本地结果，并通过 `partial=true` 与 `source_status[]` 表示 `timeout`、
+`rate_limited`、`stale_cache` 等降级状态。Redis 可用时，远程查询有 5 分钟新鲜缓存、
+24 小时陈旧缓存，搜索会话保存 15 分钟；Redis 不可用时仍可返回实时第一页。
+
+```json
+{
+  "query": "retrieval augmented generation",
+  "search_mode": "hybrid",
+  "sources": ["local", "openalex"],
+  "filters": {
+    "year_from": 2023,
+    "year_to": 2026,
+    "publication_types": ["article"],
+    "language": ["en"],
+    "open_access_only": false
+  },
+  "page_size": 20,
+  "cursor": null
+}
+```
+
+同一 DOI、OpenAlex ID、arXiv 或 PMID 会精确合并；只有标题近似时仅返回
+`possible_duplicate=true`，不会自动合并。`availability` 区分 `local_ready`、
+`local_processing`、`remote_downloadable` 与 `metadata_only`。
+
+### `POST /api/v1/literature/imports`
+
+提交 1–50 个 OpenAlex ID。接口不接受 PDF URL、COS key 或任意下载地址；worker 会重新解析
+来源和许可证。`confirmation_required` 的结果必须设置 `license_acknowledged=true`。
+
+```json
+{
+  "items": [
+    {
+      "source": "openalex",
+      "external_id": "W2741809807",
+      "license_acknowledged": false
+    }
+  ]
+}
+```
+
+成功提交返回 `202` 与 `ImportBatchResponse`。轮询
+`GET /api/v1/import-batches/{batch_id}` 可查看每个 item 的 `details.stage`、`task_id`、
+`paper_id`、失败原因和重试时间；失败项调用
+`POST /api/v1/import-batches/{batch_id}/retry-failed`。任务阶段依次为 resolve、下载、暂存、
+登记、完整处理和 ready。COS 已暂存但后续失败时，重试会直接回读 staged key；本地 PDF 已登记
+但模型失败时，重试只恢复处理，不重新下载。
+
+四层存储边界如下：
+
+1. 远程发现结果只是临时元数据，不是 `Paper`。
+2. `/discovery/downloads` 与远程导入的下载阶段只负责暂存。
+3. `STORAGE_ROOT` 中的 PDF 与数据库 `Paper` / `ResourceAsset` 是长期规范对象。
+4. Evidence 与 Embedding ready 后，论文才成为本地全文可检索、可核验对象。
+
+建议在腾讯 COS 桶侧为 `{COS_PREFIX}/downloads/` 配置 7 天生命周期；应用不会主动删除暂存
+对象。许可证分类是系统下载策略，不构成法律意见。
+
+### Embedding 故障恢复（管理员）
+
+`GET /api/v1/admin/embedding-repairs` 返回 Embedding 未就绪或正在恢复的论文，以及健康、待补、
+批次进度、错误码和下一次重试时间。管理员可以调用：
+
+- `POST /api/v1/admin/embedding-repairs`，请求体为 `{"paper_ids":["paper_..."]}`，只补齐缺失或
+  文本已变化的向量；已健康的向量不会重新调用模型。
+- `POST /api/v1/admin/embedding-repairs/stop-and-retry`，对处于 Embedding 阶段的完整处理任务发出
+  安全停止请求，并在当前 HTTP 请求结束后启动仅向量恢复任务。
+
+恢复任务在任务层最多自动重试一次；再次失败后保留为 `waiting_manual`，等待管理员修复 Provider
+后重新触发。全库 `embedding-rebuild` 仅用于模型切换或全局修复，不应用于单篇故障。
 
 ## 16. 给 agent 组的最短导航
 

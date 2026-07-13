@@ -4,8 +4,9 @@
 
 ## 适用范围
 
-配置只影响 `POST /api/v1/discovery/downloads`：通过 OpenAlex/Unpaywall 发现并通过许可证策略的
-PDF 会写入 COS。现有 Paper 上传、MinerU 解析和 assets 仍使用本地 `STORAGE_ROOT`。
+配置影响 `POST /api/v1/discovery/downloads` 的低层暂存，以及
+`POST /api/v1/literature/imports` 正式远程导入中的下载暂存。正式导入随后会从 COS 流式回读
+PDF，登记到本地 `STORAGE_ROOT`，并继续执行解析、Evidence、Embedding 与索引。
 
 对象默认使用以下键：
 
@@ -75,6 +76,27 @@ uv sync
 
 在 COS 控制台中对应为 `{COS_PREFIX}/downloads/...`。同一 PDF 再次下载时按 SHA-256 去重，响应会
 返回 `duplicate: true`，但 sidecar 元数据会更新。
+
+准备好 API、worker、PostgreSQL、Redis、模型和 COS 配置后，可以先执行无副作用预检：
+
+```powershell
+.\backend\scripts\smoke_remote_literature_import.ps1 -PreflightOnly
+```
+
+再执行真实端到端测试。该命令会下载一篇明确允许的开放论文、写入 COS 和本地库、运行完整
+处理链，并重复导入一次验证幂等：
+
+```powershell
+.\backend\scripts\smoke_remote_literature_import.ps1 `
+  -Query "retrieval augmented generation" `
+  -TimeoutMinutes 30
+```
+
+若 API 配置了 Bearer Token，额外传入 `-ApiToken`。测试脚本不会读取、打印或保存 COS 密钥。
+只有明确要验证本地暂存模式时才传 `-AllowLocalStaging`。
+
+建议在 COS 控制台为 `{COS_PREFIX}/downloads/` 配置 7 天生命周期。COS 在这条链路中是可恢复的
+短期暂存层，`STORAGE_ROOT` 才是本地论文的长期规范原件。
 
 ## 本地网络说明
 

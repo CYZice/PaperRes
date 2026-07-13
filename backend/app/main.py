@@ -2,13 +2,14 @@ import hmac
 import hashlib
 import logging
 import uuid
-from time import perf_counter
+from time import perf_counter, time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routes import admin, discovery, health, v1
@@ -17,6 +18,29 @@ from app.schemas.v1 import ErrorResponse
 from app.services.operations_service import record_api_request
 
 logger = logging.getLogger(__name__)
+SESSION_COOKIE = "literature_kb_session"
+SESSION_TTL_SECONDS = 8 * 60 * 60
+
+
+class LoginRequest(BaseModel):
+    token: str
+
+
+def _make_session(token: str) -> str:
+    expires_at = str(int(time()) + SESSION_TTL_SECONDS)
+    signature = hmac.new(token.encode(), expires_at.encode(), hashlib.sha256).hexdigest()
+    return f"{expires_at}.{signature}"
+
+
+def _has_valid_session(session: str | None, token: str | None) -> bool:
+    if not session or not token:
+        return False
+    try:
+        expires_at, signature = session.split(".", 1)
+        expected = hmac.new(token.encode(), expires_at.encode(), hashlib.sha256).hexdigest()
+        return int(expires_at) >= time() and hmac.compare_digest(signature, expected)
+    except (TypeError, ValueError):
+        return False
 
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
@@ -38,13 +62,17 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
             or request.url.path == "/openapi.json"
             or request.url.path.startswith("/docs")
             or request.url.path == "/redoc"
+            or request.url.path.startswith("/auth/")
         ):
             return await call_next(request)
 
         authorization = request.headers.get("authorization", "")
         prefix = "Bearer "
         supplied = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
-        if not supplied or not hmac.compare_digest(supplied, self.token):
+        if (
+            (not supplied or not hmac.compare_digest(supplied, self.token))
+            and not _has_valid_session(request.cookies.get(SESSION_COOKIE), self.token)
+        ):
             request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
             return JSONResponse(
                 {
@@ -122,6 +150,32 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.post("/auth/login")
+    async def login(payload: LoginRequest):
+        if not settings.api_auth_token or not hmac.compare_digest(payload.token, settings.api_auth_token):
+            return JSONResponse({"error": "Invalid login token."}, status_code=401)
+        response = JSONResponse({"authenticated": True})
+        response.set_cookie(
+            key=SESSION_COOKIE,
+            value=_make_session(settings.api_auth_token),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=settings.app_env == "production",
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    @app.get("/auth/session")
+    async def session(request: Request):
+        return {"authenticated": _has_valid_session(request.cookies.get(SESSION_COOKIE), settings.api_auth_token)}
+
+    @app.post("/auth/logout")
+    async def logout():
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request, exc):

@@ -11,7 +11,7 @@ Literature KB 是一个面向科研 / 检索型 agent 的文献证据库。它�
 - **可生成引用产物**：能构建 Evidence Pack，也能对 draft 做 Citation Grounding。
 - **可追踪状态**：能区分 paper processing task 与 workflow run，方便外部 agent 做轮询和恢复。
 
-如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。本地启动、远程部署边界和可直接复用的 Agent 调用示例见 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)。
+如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。本地启动、远程部署边界和可直接复用的 Agent 调用示例见 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)；服务器 rootless Docker 部署见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 前端体验与接入指南
 

@@ -2046,7 +2046,116 @@ POST /api/v1/papers -> POST /api/v1/papers/{paper_id}/operations/{operation} -> 
 
 ---
 
-## 15. 给 agent 组的最短导航
+## 15. External Discovery
+
+External Discovery 用于从公共学术数据源发现开放论文，并把一个符合许可证策略的 PDF
+暂存到本地。它不查询本地 Evidence，也不会自动创建 `Paper`。
+
+### 配置
+
+```dotenv
+DISCOVERY_CONTACT_EMAIL=research@example.org
+OPENALEX_API_KEY=replace-with-free-openalex-key
+UNPAYWALL_EMAIL=research@example.org
+DISCOVERY_DOWNLOAD_ROOT=../storage/downloads
+DISCOVERY_STORAGE_PROVIDER=local
+DISCOVERY_MAX_DOWNLOAD_BYTES=52428800
+DISCOVERY_REQUEST_TIMEOUT_SECONDS=30
+DISCOVERY_ALLOW_FAKE_IP_DNS=false
+
+# 仅当 DISCOVERY_STORAGE_PROVIDER=cos 时需要；不要提交真实密钥。
+COS_BUCKET=gibbs-papers-1234567890
+COS_REGION=ap-shanghai
+COS_ENDPOINT=gibbs-papers-1234567890.cos.ap-shanghai.myqcloud.com
+COS_SECRET_ID=
+COS_SECRET_KEY=
+COS_PREFIX=literature-kb
+```
+
+OpenAlex key 可以留空进行低额度试用，但建议申请免费 key。Unpaywall 不需要 key，但要求提供
+联系邮箱。真实值只能放在本地 `.env` 或部署密钥系统中。
+
+### `GET /api/v1/discovery/sources`
+
+返回当前支持的数据源、用途与配置状态。`configured=false` 不一定代表完全不可调用，例如
+OpenAlex 允许低额度匿名试用；它表示尚未配置推荐的生产身份信息。
+
+### `POST /api/v1/discovery/search`
+
+通过 OpenAlex 搜索外部论文：
+
+```json
+{
+  "query": "retrieval augmented generation",
+  "year_from": 2023,
+  "year_to": 2026,
+  "open_access_only": true,
+  "publication_types": ["article"],
+  "page_size": 25,
+  "cursor": "*"
+}
+```
+
+响应使用 OpenAlex cursor。读取 `next_cursor` 并传入下一次请求；不要构造或修改 cursor。
+返回的 `download_candidates` 是候选，不代表已经下载或已经进入本地论文库。
+
+### `POST /api/v1/discovery/works/resolve`
+
+按 OpenAlex ID 或 DOI 解析一篇论文，并在配置邮箱时通过 Unpaywall 补充 OA 候选：
+
+```json
+{"openalex_id": "W2741809807"}
+```
+
+也可以使用：
+
+```json
+{"doi": "10.1038/nature12373"}
+```
+
+两个标识符必须且只能提供一个。候选的 `access` 可能是：
+
+- `commercial_allowed`
+- `noncommercial_only`
+- `open_license_other`
+- `unknown`
+- `restricted`
+
+### `POST /api/v1/discovery/downloads`
+
+服务端会重新解析论文并选择一个许可证满足策略的候选，不接受调用方传入 URL：
+
+```json
+{
+  "openalex_id": "W2741809807",
+  "allow_unknown_license": false
+}
+```
+
+默认拒绝许可证未知或受限的候选。明确设置 `allow_unknown_license=true` 只表示调用方接受
+未知许可证风险，仍不会绕过网络地址、文件大小或 PDF 内容校验。
+
+成功返回 `201`。默认本地模式下，文件保存在：
+
+```text
+storage/downloads/{sha256}.pdf
+storage/downloads/{sha256}.json
+```
+
+JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查询参数不会写入 sidecar，
+以免持久化临时签名或访问令牌。下载器只允许 HTTPS 公网地址，逐次校验重定向，拒绝私网、
+回环地址、超限文件和非 `%PDF-` 内容。
+
+将 `DISCOVERY_STORAGE_PROVIDER=cos` 后，外部下载暂存会写入腾讯 COS，实际对象键为
+`{COS_PREFIX}/downloads/{sha256}.{pdf,json}`；返回的 `storage_key` 仍是与后端无关的
+`downloads/...`。该模式仅覆盖本节的外部下载暂存，现有 Paper、MinerU 和资产下载仍使用
+`STORAGE_ROOT`。对象不设置公读 ACL，下载接口也不会返回 COS 直链或临时签名。
+
+使用 Clash 等 Fake-IP 代理时，公网域名可能被本机解析到 `198.18.0.0/15`，此时下载会默认
+失败。确认该网段由受控本机代理接管后，可以显式设置 `DISCOVERY_ALLOW_FAKE_IP_DNS=true`；
+该选项仍拒绝 URL 直接使用 Fake-IP 或其他私网 IP，生产环境不建议开启。
+
+## 16. 给 agent 组的最短导航
 
 如果你是做 agent 接入，通常按下面顺序读文档最省时间：
 

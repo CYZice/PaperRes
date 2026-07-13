@@ -54,3 +54,17 @@ def test_paper_search_supports_hybrid_fields_without_a_new_route() -> None:
     assert set(request["search_mode"]["enum"]) == {"lexical", "semantic", "hybrid"}
     assert "facets" in request
     assert {"facets", "search_info"}.issubset(response)
+
+
+def test_external_discovery_contract_is_separate_from_local_catalog() -> None:
+    schema = app.openapi()
+    paths = schema["paths"]
+
+    assert "/api/v1/discovery/sources" in paths
+    assert "/api/v1/discovery/search" in paths
+    assert "/api/v1/discovery/works/resolve" in paths
+    assert "/api/v1/discovery/downloads" in paths
+    assert paths["/api/v1/discovery/search"]["post"]["responses"]["200"]["content"]
+
+    request = schema["components"]["schemas"]["DiscoveryDownloadRequest"]
+    assert "url" not in request["properties"]

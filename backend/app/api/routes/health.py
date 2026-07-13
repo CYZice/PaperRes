@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
 
 import redis
@@ -9,7 +9,11 @@ from sqlalchemy import func, select, text
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal, engine
-from app.models.operational_control import ProviderConfig, ProviderCredential
+from app.models.operational_control import (
+    ProviderCallEvent,
+    ProviderConfig,
+    ProviderCredential,
+)
 from app.schemas.v1 import HealthResponse, SystemHealthResponse
 from rq.registry import ScheduledJobRegistry
 from app.services.task_queue import QUEUE_NAMES
@@ -115,6 +119,83 @@ def system_health() -> dict:
             else f"database configuration required for: {', '.join(gateway['detail']['missing_roles'])}"
         )
     checks.append(gateway)
+
+    def discovery_components() -> list[dict]:
+        db = SessionLocal()
+        try:
+            values = []
+            for provider, configured, note in (
+                (
+                    "openalex",
+                    bool(settings.openalex_api_key or settings.discovery_contact_email),
+                    "anonymous access remains available when production identity is absent",
+                ),
+                (
+                    "unpaywall",
+                    bool(settings.unpaywall_email),
+                    "contact email is required for DOI enrichment",
+                ),
+            ):
+                latest = db.scalar(
+                    select(ProviderCallEvent)
+                    .where(
+                        ProviderCallEvent.role == "discovery",
+                        ProviderCallEvent.provider == provider,
+                    )
+                    .order_by(ProviderCallEvent.created_at.desc())
+                    .limit(1)
+                )
+                recent_failure = bool(
+                    latest
+                    and latest.status == "failure"
+                    and latest.created_at >= datetime.now(UTC) - timedelta(hours=1)
+                )
+                component_status = (
+                    "not_configured"
+                    if provider == "unpaywall" and not configured
+                    else "unavailable"
+                    if recent_failure
+                    else "healthy"
+                )
+                values.append(
+                    {
+                        "name": provider,
+                        "status": component_status,
+                        "latency_ms": latest.latency_ms if latest else 0,
+                        "detail": {
+                            "configured": configured,
+                            "last_status": latest.status if latest else None,
+                            "last_error_code": latest.error_code if latest else None,
+                            "last_checked_at": latest.created_at if latest else None,
+                            "note": note,
+                        },
+                    }
+                )
+            required_cos = (
+                settings.cos_bucket,
+                settings.cos_region,
+                settings.cos_secret_id,
+                settings.cos_secret_key,
+            )
+            values.append(
+                {
+                    "name": "discovery_storage",
+                    "status": "healthy"
+                    if settings.discovery_storage_provider == "local" or all(required_cos)
+                    else "not_configured",
+                    "latency_ms": 0,
+                    "detail": {"provider": settings.discovery_storage_provider},
+                }
+            )
+            return values
+        finally:
+            db.close()
+
+    discovery = _component("discovery", discovery_components)
+    if discovery["status"] == "healthy":
+        checks.extend(discovery["detail"])
+    else:
+        checks.append(discovery)
     connection = redis.Redis.from_url(settings.redis_url)
     overdue = sum(len(ScheduledJobRegistry(name, connection=connection).get_expired_job_ids()) for name in QUEUE_NAMES)
     scheduled = sum(len(ScheduledJobRegistry(name, connection=connection).get_job_ids()) for name in QUEUE_NAMES)
@@ -130,5 +211,11 @@ def system_health() -> dict:
         "status": "degraded" if degraded else "healthy",
         "checked_at": datetime.now(UTC).isoformat(),
         "components": checks,
-        "capabilities": ["paper_catalog", "agent_api", "pipeline"],
+        "capabilities": [
+            "paper_catalog",
+            "literature_federation",
+            "remote_import",
+            "agent_api",
+            "pipeline",
+        ],
     }

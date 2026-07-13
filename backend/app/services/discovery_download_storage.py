@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,7 @@ from app.core.config import Settings
 
 
 class DiscoveryStorageError(RuntimeError):
-    pass
+    retryable = True
 
 
 class DiscoveryDownloadStorage:
@@ -34,6 +35,40 @@ class DiscoveryDownloadStorage:
         raise DiscoveryStorageError(
             "DISCOVERY_STORAGE_PROVIDER must be configured as 'local' or 'cos'."
         )
+
+    def download_to_path(self, storage_key: str, destination: Path) -> None:
+        """Stream one staged PDF into a local ingestion file."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.provider == "local":
+                source = self.root / storage_key.removeprefix("downloads/")
+                with source.open("rb") as input_stream, destination.open("wb") as output:
+                    shutil.copyfileobj(input_stream, output, length=1024 * 1024)
+                return
+            if self.provider != "cos":
+                raise DiscoveryStorageError(
+                    "DISCOVERY_STORAGE_PROVIDER must be configured as 'local' or 'cos'."
+                )
+            response = self._get_cos_client().get_object(
+                Bucket=self._require_cos_setting("cos_bucket"),
+                Key=self._cos_object_key(storage_key),
+            )
+            body = response["Body"]
+            try:
+                raw_stream = body.get_raw_stream() if hasattr(body, "get_raw_stream") else body
+                with destination.open("wb") as output:
+                    shutil.copyfileobj(raw_stream, output, length=1024 * 1024)
+            finally:
+                close = getattr(body, "close", None)
+                if callable(close):
+                    close()
+        except DiscoveryStorageError:
+            raise
+        except Exception as exc:
+            destination.unlink(missing_ok=True)
+            raise DiscoveryStorageError(
+                "Could not read the staged PDF from discovery storage."
+            ) from exc
 
     def _store_local(
         self,

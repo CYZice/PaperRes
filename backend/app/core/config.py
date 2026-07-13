@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     discovery_storage_provider: str = "local"
     discovery_max_download_bytes: int = 50 * 1024 * 1024
     discovery_request_timeout_seconds: int = 30
+    discovery_search_timeout_seconds: float = 3.0
+    discovery_cache_fresh_seconds: int = 300
+    discovery_cache_stale_seconds: int = 86400
+    literature_search_session_seconds: int = 900
     discovery_user_agent: str = "Literature-KB/0.1 (external literature discovery)"
     discovery_allow_fake_ip_dns: bool = False
     discovery_contact_email: str | None = None

@@ -1,26 +1,37 @@
 from __future__ import annotations
 
+import time
+from email.utils import parsedate_to_datetime
+from datetime import UTC, datetime
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
+from rq import get_current_job
 
 from app.core.config import Settings
+from app.core.ids import new_id
+from app.db.session import SessionLocal
+from app.models.operational_control import ProviderCallEvent
 from app.schemas.discovery import (
     AccessClass,
     DiscoveryDownloadCandidate,
     DiscoveryPaper,
     DiscoverySearchResponse,
 )
+from app.services.trace import get_current_trace
 
 OPENALEX_BASE_URL = "https://api.openalex.org"
 UNPAYWALL_BASE_URL = "https://api.unpaywall.org/v2"
 
 
 class DiscoveryError(RuntimeError):
-    def __init__(self, code: str, message: str, status_code: int = 502) -> None:
+    def __init__(
+        self, code: str, message: str, status_code: int = 502, *, retryable: bool = False
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.retryable = retryable
 
 
 class DiscoveryService:
@@ -38,6 +49,7 @@ class DiscoveryService:
         year_to: int | None = None,
         open_access_only: bool = True,
         publication_types: list[str] | None = None,
+        languages: list[str] | None = None,
     ) -> DiscoverySearchResponse:
         filters = []
         if open_access_only:
@@ -48,6 +60,8 @@ class DiscoveryService:
             )
         if publication_types:
             filters.append("type:" + "|".join(publication_types))
+        if languages:
+            filters.append("language:" + "|".join(languages))
         params = {
             "search": query,
             "per-page": page_size,
@@ -56,7 +70,13 @@ class DiscoveryService:
         if filters:
             params["filter"] = ",".join(filters)
         params.update(self._openalex_identity())
-        payload = self._get_json(f"{OPENALEX_BASE_URL}/works", params=params, source="OpenAlex")
+        payload = self._get_json(
+            f"{OPENALEX_BASE_URL}/works",
+            params=params,
+            source="OpenAlex",
+            timeout_seconds=self.settings.discovery_search_timeout_seconds,
+            max_attempts=2,
+        )
         meta = payload.get("meta") or {}
         items = [self._paper(item) for item in payload.get("results") or []]
         return DiscoverySearchResponse(
@@ -116,6 +136,41 @@ class DiscoveryService:
                 0 if item.host_type == "publisher" else 1,
             ),
         )
+
+    @staticmethod
+    def license_policy(candidate: DiscoveryDownloadCandidate) -> str:
+        """Classify product download policy; this is not a legal determination."""
+        if candidate.access == "restricted":
+            return "blocked"
+        if candidate.access in {"unknown", "noncommercial_only", "open_license_other"}:
+            return "confirmation_required"
+        normalized = (candidate.license or "").lower().replace("_", "-")
+        if "-nc" in normalized or "-nd" in normalized:
+            return "confirmation_required"
+        return "allowed"
+
+    def choose_import_candidate(
+        self, paper: DiscoveryPaper, *, license_acknowledged: bool = False
+    ) -> DiscoveryDownloadCandidate:
+        candidates = [
+            item
+            for item in paper.download_candidates
+            if self.license_policy(item) == "allowed"
+            or (license_acknowledged and self.license_policy(item) == "confirmation_required")
+        ]
+        if not candidates:
+            raise DiscoveryError(
+                "LICENSE_CONFIRMATION_REQUIRED"
+                if any(
+                    self.license_policy(item) == "confirmation_required"
+                    for item in paper.download_candidates
+                )
+                else "NO_DOWNLOAD_CANDIDATE",
+                "No downloadable PDF satisfies the configured license policy.",
+                409,
+            )
+        allowed_paper = paper.model_copy(update={"download_candidates": candidates})
+        return self.choose_download_candidate(allowed_paper, allow_unknown_license=True)
 
     def _paper(self, value: dict) -> DiscoveryPaper:
         ids = value.get("ids") or {}
@@ -206,33 +261,171 @@ class DiscoveryService:
             if item.get("url_for_pdf")
         ]
 
-    def _get_json(self, url: str, *, params: dict, source: str) -> dict:
+    def _get_json(
+        self,
+        url: str,
+        *,
+        params: dict,
+        source: str,
+        timeout_seconds: float | None = None,
+        max_attempts: int = 1,
+    ) -> dict:
+        started = time.perf_counter()
         try:
-            response = self.session.get(
+            payload = self._request_json(
                 url,
                 params=params,
-                headers={"User-Agent": self.settings.discovery_user_agent},
-                timeout=self.settings.discovery_request_timeout_seconds,
+                source=source,
+                timeout_seconds=timeout_seconds,
+                max_attempts=max_attempts,
             )
-        except requests.RequestException as exc:
-            raise DiscoveryError("UPSTREAM_UNAVAILABLE", f"{source} request failed.") from exc
+        except DiscoveryError as exc:
+            self._record_call(
+                source,
+                url,
+                "failure",
+                round((time.perf_counter() - started) * 1000),
+                exc,
+            )
+            raise
+        self._record_call(
+            source,
+            url,
+            "success",
+            round((time.perf_counter() - started) * 1000),
+        )
+        return payload
+
+    def _request_json(
+        self,
+        url: str,
+        *,
+        params: dict,
+        source: str,
+        timeout_seconds: float | None = None,
+        max_attempts: int = 1,
+    ) -> dict:
+        response = None
+        deadline = (
+            time.perf_counter() + timeout_seconds if timeout_seconds is not None else None
+        )
+        for attempt in range(max(1, max_attempts)):
+            remaining = (
+                max(0.05, deadline - time.perf_counter())
+                if deadline is not None
+                else self.settings.discovery_request_timeout_seconds
+            )
+            try:
+                response = self.session.get(
+                    url,
+                    params=params,
+                    headers={"User-Agent": self.settings.discovery_user_agent},
+                    timeout=(min(1, remaining), remaining),
+                )
+            except requests.RequestException as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise DiscoveryError(
+                    "UPSTREAM_TIMEOUT"
+                    if isinstance(exc, requests.Timeout)
+                    else "UPSTREAM_UNAVAILABLE",
+                    f"{source} request failed.",
+                    retryable=True,
+                ) from exc
+            if response.status_code not in {408, 429, 500, 502, 503, 504} or attempt + 1 >= max_attempts:
+                break
+            retry_after = response.headers.get("Retry-After")
+            delay = 0.1
+            if retry_after:
+                try:
+                    delay = min(1.0, max(0.0, float(retry_after)))
+                except ValueError:
+                    try:
+                        value = parsedate_to_datetime(retry_after)
+                        if value.tzinfo is None:
+                            value = value.replace(tzinfo=UTC)
+                        delay = min(1.0, max(0.0, (value - datetime.now(UTC)).total_seconds()))
+                    except (TypeError, ValueError):
+                        pass
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - time.perf_counter()))
+            if delay:
+                time.sleep(delay)
+        assert response is not None
         if response.status_code == 404:
             raise DiscoveryError("EXTERNAL_WORK_NOT_FOUND", f"{source} work not found.", 404)
         if response.status_code == 429:
-            raise DiscoveryError("UPSTREAM_RATE_LIMITED", f"{source} rate limit exceeded.", 503)
+            raise DiscoveryError(
+                "UPSTREAM_RATE_LIMITED",
+                f"{source} rate limit exceeded.",
+                503,
+                retryable=True,
+            )
         if response.status_code >= 400:
             raise DiscoveryError(
-                "UPSTREAM_ERROR", f"{source} returned HTTP {response.status_code}."
+                "UPSTREAM_ERROR",
+                f"{source} returned HTTP {response.status_code}.",
+                400 if response.status_code == 400 else 502,
+                retryable=response.status_code >= 500,
             )
         try:
             payload = response.json()
         except (TypeError, ValueError) as exc:
             raise DiscoveryError(
-                "UPSTREAM_INVALID_RESPONSE", f"{source} returned invalid JSON."
+                "UPSTREAM_INVALID_RESPONSE",
+                f"{source} returned invalid JSON.",
+                retryable=True,
             ) from exc
         if not isinstance(payload, dict):
-            raise DiscoveryError("UPSTREAM_INVALID_RESPONSE", f"{source} returned invalid data.")
+            raise DiscoveryError(
+                "UPSTREAM_INVALID_RESPONSE",
+                f"{source} returned invalid data.",
+                retryable=True,
+            )
         return payload
+
+    def _record_call(
+        self,
+        source: str,
+        url: str,
+        status: str,
+        latency_ms: int,
+        error: DiscoveryError | None = None,
+    ) -> None:
+        if self.settings.app_env == "test":
+            return
+        trace = get_current_trace()
+        job = get_current_job()
+        error_code = error.code if error else None
+        error_code = {
+            "UPSTREAM_RATE_LIMITED": "PROVIDER_RATE_LIMITED",
+            "UPSTREAM_TIMEOUT": "PROVIDER_TIMEOUT",
+        }.get(error_code, error_code)
+        db = SessionLocal()
+        try:
+            db.add(
+                ProviderCallEvent(
+                    event_id=new_id("pevent"),
+                    role="discovery",
+                    provider=source.lower(),
+                    model=None,
+                    credential_id=None,
+                    operation="search" if url.rstrip("/").endswith("works") else "resolve",
+                    status=status,
+                    error_code=error_code,
+                    http_status=error.status_code if error else 200,
+                    latency_ms=latency_ms,
+                    attempt=1,
+                    request_id=trace.request_id if trace else None,
+                    trace_id=trace.trace_id if trace else None,
+                    task_id=str(job.args[0]) if job and job.args else None,
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
 
     def _openalex_identity(self) -> dict[str, str]:
         values = {}

@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import requests
 
 from app.core.config import Settings
-from app.schemas.discovery import DiscoveryDownloadCandidate, LocalPdfDownloadResponse
+from app.schemas.discovery import DiscoveryDownloadCandidate, DiscoveryDownloadResponse
 from app.services.discovery_download_storage import DiscoveryDownloadStorage, DiscoveryStorageError
 
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
@@ -21,6 +21,13 @@ class PdfDownloadError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.retryable = code in {
+            "PDF_UPSTREAM_UNAVAILABLE",
+            "PDF_RATE_LIMITED",
+            "PDF_UPSTREAM_ERROR",
+            "PDF_HOST_UNRESOLVED",
+            "PDF_STORAGE_FAILED",
+        }
 
 
 class PdfDownloadService:
@@ -38,7 +45,7 @@ class PdfDownloadService:
         doi: str | None = None,
         title: str | None = None,
         allow_unknown_license: bool = False,
-    ) -> LocalPdfDownloadResponse:
+    ) -> DiscoveryDownloadResponse:
         if candidate.access in {"restricted", "unknown"} and not (
             candidate.access == "unknown" and allow_unknown_license
         ):
@@ -98,7 +105,7 @@ class PdfDownloadService:
                     "size_bytes": size,
                 },
             )
-            return LocalPdfDownloadResponse(
+            return DiscoveryDownloadResponse(
                 external_id=external_id,
                 doi=doi,
                 storage_key=storage_key,

@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from app.schemas.discovery import DiscoveryDownloadCandidate
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
+from app.services.remote_import_service import RemoteImportService
 
 
 class FakeResponse:
@@ -62,6 +64,10 @@ class FakeCosClient:
         del Bucket, ContentType
         self.puts.append(Key)
         self.objects[Key] = Body
+
+    def get_object(self, *, Bucket, Key):
+        del Bucket
+        return {"Body": BytesIO(self.objects[Key])}
 
 
 def openalex_work():
@@ -288,6 +294,57 @@ def test_cos_bucket_endpoint_is_normalized_for_the_tencent_sdk():
     )
 
     assert DiscoveryDownloadStorage(settings)._sdk_endpoint() == "cos.ap-shanghai.myqcloud.com"
+
+
+def test_cos_staged_pdf_can_be_streamed_back_for_ingestion(tmp_path):
+    client = FakeCosClient()
+    settings = Settings(
+        app_env="test",
+        discovery_storage_provider="cos",
+        cos_bucket="papers-1234567890",
+        cos_region="ap-shanghai",
+        cos_secret_id="test-id",
+        cos_secret_key="test-key",
+        cos_prefix="literature-kb",
+    )
+    storage = DiscoveryDownloadStorage(settings, cos_client=client)
+    client.objects["literature-kb/downloads/example.pdf"] = b"%PDF-1.7\nstaged"
+    target = tmp_path / "restored.pdf"
+
+    storage.download_to_path("downloads/example.pdf", target)
+
+    assert target.read_bytes() == b"%PDF-1.7\nstaged"
+
+
+@pytest.mark.parametrize(
+    ("access", "license_value", "expected"),
+    [
+        ("commercial_allowed", "cc-by", "allowed"),
+        ("noncommercial_only", "cc-by-nc", "confirmation_required"),
+        ("open_license_other", "cc-by-nd", "confirmation_required"),
+        ("unknown", None, "confirmation_required"),
+        ("restricted", None, "blocked"),
+    ],
+)
+def test_license_policy_is_explicit(access, license_value, expected):
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/paper.pdf",
+        access=access,
+        license=license_value,
+        is_oa=access != "restricted",
+    )
+
+    assert DiscoveryService.license_policy(candidate) == expected
+
+
+def test_remote_import_does_not_persist_source_url_query_or_fragment():
+    assert (
+        RemoteImportService._clean_url(
+            "https://repository.example/paper?signature=secret#download"
+        )
+        == "https://repository.example/paper"
+    )
 
 
 def test_pdf_download_rejects_non_pdf_body(tmp_path):

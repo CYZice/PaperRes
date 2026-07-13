@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import exists, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -19,7 +20,7 @@ from app.db.session import get_db
 from app.models.citation_context import CitationContext
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
-from app.models.import_batch import ImportBatch
+from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
 from app.models.paper_reference import PaperReference
@@ -46,6 +47,9 @@ from app.schemas.v1 import (
     ImportBatchResponse,
     ImportBatchRetryResponse,
     IngestPaperResponse,
+    LiteratureImportRequest,
+    LiteratureSearchRequest,
+    LiteratureSearchResponse,
     MetaCatalogResponse,
     Pagination,
     PaperContentResponse,
@@ -64,6 +68,7 @@ from app.schemas.v1 import (
 )
 from app.services.batch_import_service import BatchImportService
 from app.services.ingestion_service import IngestionService
+from app.services.literature_search_service import LiteratureSearchService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
 from app.services.retrieval_service import RetrievalError, RetrievalService
 from app.services.task_queue import (
@@ -296,6 +301,37 @@ def _summary(db: Session, paper: Paper) -> PaperSummary:
     )
 
 
+def _import_batch_payload(db: Session, batch: ImportBatch) -> dict:
+    items = db.scalars(
+        select(ImportBatchItem)
+        .where(ImportBatchItem.batch_id == batch.batch_id)
+        .order_by(ImportBatchItem.created_at, ImportBatchItem.item_id)
+    ).all()
+    return {
+        "batch_id": batch.batch_id,
+        "source": batch.source,
+        "status": batch.status,
+        "total_items": batch.total_items,
+        "completed_items": batch.completed_items,
+        "failed_items": batch.failed_items,
+        "created_at": batch.created_at,
+        "updated_at": batch.updated_at,
+        "items": [
+            {
+                "item_id": item.item_id,
+                "source_key": item.source_key,
+                "paper_id": item.paper_id,
+                "task_id": (item.details or {}).get("task_id"),
+                "status": item.status,
+                "attempts": item.attempts,
+                "error_message": item.error_message,
+                "details": item.details or {},
+            }
+            for item in items
+        ],
+    }
+
+
 def _hit(
     db: Session, evidence: EvidenceUnit, rep: EvidenceRepresentation, score: float | None = None
 ) -> EvidenceHit:
@@ -509,6 +545,66 @@ def search_papers(body: PaperSearchRequest, request: Request, db: Session = Depe
         )
 
 
+@router.post("/literature/search", response_model=LiteratureSearchResponse)
+def search_literature(
+    body: LiteratureSearchRequest, request: Request, db: Session = Depends(get_db)
+):
+    try:
+        result = LiteratureSearchService(db, get_settings()).search(body)
+    except ValueError as exc:
+        return _error(request, "INVALID_CURSOR", str(exc), 400)
+    except SQLAlchemyError:
+        db.rollback()
+        return _error(
+            request,
+            "LOCAL_CATALOG_UNAVAILABLE",
+            "The local paper catalog is unavailable.",
+            503,
+        )
+
+    items = []
+    for hit in result["items"]:
+        local_summary = _summary(db, hit.local_paper) if hit.local_paper else None
+        if hit.local_paper:
+            availability = (
+                "local_ready"
+                if hit.local_paper.evidence_status == "ready"
+                and hit.local_paper.embedding_status == "ready"
+                else "local_processing"
+            )
+        elif hit.remote and hit.remote["downloadable"]:
+            availability = "remote_downloadable"
+        else:
+            availability = "metadata_only"
+        items.append(
+            {
+                "identity_key": hit.identity_key,
+                "metadata": hit.metadata,
+                "origins": hit.origins,
+                "local_paper": local_summary,
+                "remote": hit.remote,
+                "availability": availability,
+                "score": hit.score,
+                "possible_duplicate": hit.possible_duplicate,
+            }
+        )
+    return _json({**result, "items": items}, request)
+
+
+@router.post(
+    "/literature/imports",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=ImportBatchResponse,
+)
+def import_literature(
+    body: LiteratureImportRequest, request: Request, db: Session = Depends(get_db)
+):
+    batch = BatchImportService(db, get_settings()).create_remote_batch(
+        [item.model_dump() for item in body.items]
+    )
+    return _json(_import_batch_payload(db, batch), request, status.HTTP_202_ACCEPTED)
+
+
 @router.get("/import-batches/{batch_id}", response_model=ImportBatchResponse)
 def get_import_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
     batch = db.get(ImportBatch, batch_id)
@@ -516,19 +612,7 @@ def get_import_batch(batch_id: str, request: Request, db: Session = Depends(get_
         return _error(
             request, "IMPORT_BATCH_NOT_FOUND", "Import batch not found.", 404, batch_id=batch_id
         )
-    return _json(
-        {
-            "batch_id": batch.batch_id,
-            "source": batch.source,
-            "status": batch.status,
-            "total_items": batch.total_items,
-            "completed_items": batch.completed_items,
-            "failed_items": batch.failed_items,
-            "created_at": batch.created_at,
-            "updated_at": batch.updated_at,
-        },
-        request,
-    )
+    return _json(_import_batch_payload(db, batch), request)
 
 
 @router.post("/import-batches/{batch_id}/retry-failed", response_model=ImportBatchRetryResponse)

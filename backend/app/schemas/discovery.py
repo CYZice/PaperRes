@@ -102,7 +102,7 @@ class DiscoveryDownloadRequest(DiscoveryResolveRequest):
     allow_unknown_license: bool = False
 
 
-class LocalPdfDownloadResponse(BaseModel):
+class DiscoveryDownloadResponse(BaseModel):
     external_id: str
     doi: str | None = None
     storage_key: str
@@ -114,3 +114,7 @@ class LocalPdfDownloadResponse(BaseModel):
     license: str | None = None
     access: AccessClass
     duplicate: bool = False
+
+
+# Compatibility alias for clients importing the pre-federation schema name.
+LocalPdfDownloadResponse = DiscoveryDownloadResponse

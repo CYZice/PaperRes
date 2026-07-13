@@ -10,12 +10,12 @@ from fastapi.responses import JSONResponse
 from app.core.config import get_settings
 from app.schemas.discovery import (
     DiscoveryDownloadRequest,
+    DiscoveryDownloadResponse,
     DiscoveryPaper,
     DiscoveryResolveRequest,
     DiscoverySearchRequest,
     DiscoverySearchResponse,
     DiscoverySourcesResponse,
-    LocalPdfDownloadResponse,
 )
 from app.services.discovery_service import DiscoveryError, DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
@@ -107,7 +107,7 @@ def resolve(body: DiscoveryResolveRequest, request: Request):
 
 @router.post(
     "/downloads",
-    response_model=LocalPdfDownloadResponse,
+    response_model=DiscoveryDownloadResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def download(body: DiscoveryDownloadRequest, request: Request):

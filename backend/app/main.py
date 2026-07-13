@@ -148,6 +148,16 @@ def create_app() -> FastAPI:
             "Search papers",
             "Search local papers with metadata, full-text lexical, and optional semantic retrieval.",
         ),
+        ("post", "/api/v1/literature/search"): (
+            "Catalog",
+            "Search local and external literature",
+            "Federate local paper retrieval with bounded OpenAlex discovery and explicit degradation status.",
+        ),
+        ("post", "/api/v1/literature/imports"): (
+            "Workflow",
+            "Import external literature",
+            "Queue confirmed OpenAlex works for staging, canonical registration, and complete processing.",
+        ),
         ("get", "/api/v1/discovery/sources"): (
             "External Discovery",
             "List discovery sources",
@@ -169,10 +179,10 @@ def create_app() -> FastAPI:
             "Resolve an external work server-side and store one policy-eligible PDF in local staging.",
         ),
         ("get", "/api/v1/import-batches/{batch_id}"): (
-            "Workflow", "Get import batch", "Read progress and failures for a queued local import batch."
+            "Workflow", "Get import batch", "Read per-item progress and failures for a local or remote import batch."
         ),
         ("post", "/api/v1/import-batches/{batch_id}/retry-failed"): (
-            "Workflow", "Retry failed import items", "Queue only failed import items that already have a canonical paper."
+            "Workflow", "Retry failed import items", "Queue failed local or remote import items without repeating completed stages."
         ),
         ("post", "/api/v1/papers"): (
             "Workflow",

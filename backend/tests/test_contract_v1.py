@@ -68,3 +68,17 @@ def test_external_discovery_contract_is_separate_from_local_catalog() -> None:
 
     request = schema["components"]["schemas"]["DiscoveryDownloadRequest"]
     assert "url" not in request["properties"]
+
+
+def test_federated_search_and_remote_import_contracts_are_explicit() -> None:
+    schema = app.openapi()
+    paths = schema["paths"]
+
+    assert "/api/v1/literature/search" in paths
+    assert "/api/v1/literature/imports" in paths
+    assert paths["/api/v1/literature/imports"]["post"]["responses"]["202"]
+    import_item = schema["components"]["schemas"]["LiteratureImportItem"]["properties"]
+    assert "url" not in import_item
+    assert "storage_key" not in import_item
+    batch = schema["components"]["schemas"]["ImportBatchResponse"]["properties"]
+    assert "items" in batch

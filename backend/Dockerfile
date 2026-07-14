@@ -9,7 +9,8 @@ WORKDIR /app
 COPY alembic.ini ./
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install .
+RUN pip install --no-cache-dir "setuptools>=40.8" \
+    && pip install --no-cache-dir --no-build-isolation .
 
 EXPOSE 8000
 

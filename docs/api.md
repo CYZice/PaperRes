@@ -2061,7 +2061,7 @@ DISCOVERY_DOWNLOAD_ROOT=../storage/downloads
 DISCOVERY_STORAGE_PROVIDER=local
 DISCOVERY_MAX_DOWNLOAD_BYTES=52428800
 DISCOVERY_REQUEST_TIMEOUT_SECONDS=30
-DISCOVERY_SEARCH_TIMEOUT_SECONDS=3
+DISCOVERY_SEARCH_TIMEOUT_SECONDS=8
 DISCOVERY_CACHE_FRESH_SECONDS=300
 DISCOVERY_CACHE_STALE_SECONDS=86400
 LITERATURE_SEARCH_SESSION_SECONDS=900
@@ -2186,6 +2186,10 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 同一 DOI、OpenAlex ID、arXiv 或 PMID 会精确合并；只有标题近似时仅返回
 `possible_duplicate=true`，不会自动合并。`availability` 区分 `local_ready`、
 `local_processing`、`remote_downloadable` 与 `metadata_only`。
+
+联合检索按每个来源独立计算排序位置，标题与查询完全一致的论文优先展示。
+`origins` 只包含实际命中元数据的本地或远程检索来源，不包含仅提供下载链接的服务。
+应用 cursor 会先返回本轮已获取但尚未展示的结果，再推进各来源 cursor，避免跨来源聚合时漏项。
 
 ### `POST /api/v1/literature/imports`
 

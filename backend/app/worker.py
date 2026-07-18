@@ -1,21 +1,25 @@
 import argparse
 import os
 
-from rq import SimpleWorker, Worker
 import redis
+from rq import SimpleWorker, Worker
 
 from app.core.config import get_settings
 from app.services.task_queue import (
     INGEST_QUEUE,
     INTERACTIVE_QUEUE,
     MAINTENANCE_QUEUE,
+    REMOTE_IMPORT_QUEUE,
     ensure_maintenance_jobs,
 )
 
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--role", choices=("interactive", "ingest", "maintenance", "all"), default="all")
+    parser.add_argument(
+        "--role",
+        choices=("interactive", "ingest", "maintenance", "remote", "all"),
+        default="all",
+    )
     args = parser.parse_args()
     settings = get_settings()
     settings.validate_runtime_config()
@@ -25,7 +29,13 @@ if __name__ == "__main__":
         "interactive": [INTERACTIVE_QUEUE],
         "ingest": [INGEST_QUEUE],
         "maintenance": [MAINTENANCE_QUEUE],
-        "all": [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE],
+        "remote": [REMOTE_IMPORT_QUEUE],
+        "all": [
+            INTERACTIVE_QUEUE,
+            INGEST_QUEUE,
+            MAINTENANCE_QUEUE,
+            REMOTE_IMPORT_QUEUE,
+        ],
     }[args.role]
     if args.role in {"maintenance", "all"}:
         ensure_maintenance_jobs()

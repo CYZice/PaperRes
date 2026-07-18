@@ -262,6 +262,29 @@ def test_enqueue_task_reuses_an_active_duplicate_job(monkeypatch):
     assert captured["kwargs"]["job_timeout"] == 7200
 
 
+def test_remote_import_is_routed_to_dedicated_queue(monkeypatch):
+    captured = {}
+
+    class Db:
+        def get(self, _model, _task_id):
+            return SimpleNamespace(operation=task_queue.REMOTE_IMPORT_OPERATION)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(task_queue, "SessionLocal", Db)
+    monkeypatch.setattr(
+        task_queue,
+        "_enqueue_unique",
+        lambda queue_name, *_args, **_kwargs: captured.setdefault("queue", queue_name),
+    )
+
+    task_queue.enqueue_task("task_remote")
+
+    assert captured["queue"] == task_queue.REMOTE_IMPORT_QUEUE
+    assert task_queue.REMOTE_IMPORT_QUEUE in task_queue.QUEUE_NAMES
+
+
 def test_enqueue_task_rejects_a_terminal_duplicate_job(monkeypatch):
     class Db:
         def get(self, _model, _task_id):

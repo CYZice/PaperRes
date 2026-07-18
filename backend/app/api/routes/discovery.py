@@ -61,9 +61,15 @@ def sources(request: Request):
                 {
                     "source": source,
                     "role": "search_and_resolve",
-                    "configured": bool(settings.openalex_api_key) if source == "openalex" else True,
-                    "requires_key": False,
-                    "notes": "A free API key is recommended for usable daily limits." if source == "openalex" else "",
+                    "configured": bool(settings.core_api_key) if source == "core" else True,
+                    "requires_key": source == "core",
+                    "notes": (
+                        "CORE_API_KEY is required."
+                        if source == "core"
+                        else "Requests are globally limited to one every three seconds."
+                        if source == "arxiv"
+                        else "A free API key is recommended for usable daily limits."
+                    ),
                 }
                 for source in discovery.providers
             ] + [

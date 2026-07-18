@@ -106,7 +106,7 @@ uv run alembic upgrade head
 
 ### 3.5 分别启动 API 与 worker
 
-打开两个 PowerShell 窗口，均进入 `backend` 并激活虚拟环境。
+打开 PowerShell 窗口，均进入 `backend` 并激活虚拟环境。API、交互、解析、维护分别使用独立进程；远程下载启动两个 worker：
 
 窗口 A：
 
@@ -114,13 +114,17 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-窗口 B：
-
 ```powershell
-uv run python -m app.worker
+uv run python -m app.worker --role interactive
+uv run python -m app.worker --role ingest
+uv run python -m app.worker --role maintenance
+uv run python -m app.worker --role remote
+uv run python -m app.worker --role remote
 ```
 
-Windows 上 worker 会使用 `SimpleWorker`；这是项目针对 Windows 本地开发的兼容行为。
+以上每条 worker 命令需要在独立窗口运行。Windows 上 worker 使用一次只处理一个 job 的
+`SimpleWorker`，所以两个 remote 进程才能并行下载两篇论文。`BATCH_ACTIVE_WINDOW`
+只控制批次中提前排队的数量，不会增加 worker 并发。
 
 ## 4. 启动验证与接口发现
 

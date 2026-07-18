@@ -583,6 +583,7 @@ def search_literature(
                 "origins": hit.origins,
                 "local_paper": local_summary,
                 "remote": hit.remote,
+                "remote_options": hit.remote_options,
                 "availability": availability,
                 "score": hit.score,
                 "possible_duplicate": hit.possible_duplicate,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -24,7 +25,13 @@ from app.schemas.v1 import (
     SearchRange,
 )
 from app.services.discovery_service import DiscoveryError, DiscoveryService
-from app.services.paper_search_service import PaperSearchResult, PaperSearchService, normalized_identifier
+from app.services.paper_search_service import (
+    PaperSearchResult,
+    PaperSearchService,
+    normalized_identifier,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -35,8 +42,10 @@ class FederatedHit:
     score: float
     local_paper: Paper | None = None
     remote: dict | None = None
+    remote_options: list[dict] = field(default_factory=list)
     possible_duplicate: bool = False
     identities: set[str] = field(default_factory=set)
+    record_keys: set[str] = field(default_factory=set)
 
 
 class LiteratureSearchService:
@@ -59,18 +68,25 @@ class LiteratureSearchService:
         state, session_available = self._load_state(request)
         local_started = time.perf_counter()
         executor = None
-        remote_sources = [source for source in request.sources if source != "local"]
+        exhausted_sources = set(state.get("remote_exhausted") or [])
+        selected_remote_sources = [source for source in request.sources if source != "local"]
+        remote_sources = [source for source in selected_remote_sources if source not in exhausted_sources]
         remote_futures = {}
+        future_cursors = {}
+        cursors = state.setdefault(
+            "remote_cursors", {"openalex": state.get("remote_cursor", "*")}
+        )
         if remote_sources:
             executor = ThreadPoolExecutor(max_workers=len(remote_sources), thread_name_prefix="discovery-search")
-            cursors = state.get("remote_cursors") or {"openalex": state.get("remote_cursor", "*")}
+            future_cursors = {source: cursors.get(source, "*") for source in remote_sources}
             remote_futures = {
-                source: executor.submit(self._remote_page, request, source, cursors.get(source, "*"))
+                source: executor.submit(self._remote_page, request, source, future_cursors[source])
                 for source in remote_sources
             }
 
         local_results: list[PaperSearchResult] = []
         local_has_more = False
+        local_stop = int(state["local_offset"])
         if "local" in request.sources:
             filters = PaperFilters(
                 year=SearchRange(
@@ -94,9 +110,8 @@ class LiteratureSearchService:
                 candidates = [item for item in candidates if item.paper.open_access is True]
             start = int(state["local_offset"])
             stop = start + request.page_size * 2
+            local_stop = stop
             local_results = candidates[start:stop]
-            local_has_more = stop < len(candidates)
-            state["local_offset"] = stop
         source_status = [
             {
                 "source": "local",
@@ -106,37 +121,93 @@ class LiteratureSearchService:
                 "error_code": None,
             }
         ] if "local" in request.sources else []
+        source_status.extend(
+            {
+                "source": source,
+                "status": "ok",
+                "latency_ms": 0,
+                "cache": "miss",
+                "error_code": None,
+            }
+            for source in selected_remote_sources
+            if source in exhausted_sources
+        )
 
         remote_items: list[DiscoveryPaper] = []
         remote_has_more = False
+        remote_pages: dict[str, DiscoverySearchResponse] = {}
         if remote_futures:
-            elapsed = time.perf_counter() - local_started
-            cursors = state.setdefault("remote_cursors", {})
+            deadline = local_started + self.settings.discovery_search_timeout_seconds
             for source, future in remote_futures.items():
                 try:
                     result, remote_status = future.result(
-                        timeout=max(0.01, self.settings.discovery_search_timeout_seconds - elapsed)
+                        timeout=max(0.01, deadline - time.perf_counter())
                     )
                 except TimeoutError:
+                    stale = self._stale_remote_page(
+                        request,
+                        source,
+                        future_cursors[source],
+                        "UPSTREAM_TIMEOUT",
+                        int(self.settings.discovery_search_timeout_seconds * 1000),
+                    )
+                    if stale:
+                        result, remote_status = stale
+                    else:
+                        result = DiscoverySearchResponse(source=source, items=[], total=0, next_cursor=None)
+                        remote_status = {"source": source, "status": "timeout", "latency_ms": int(self.settings.discovery_search_timeout_seconds * 1000), "cache": "miss", "error_code": "UPSTREAM_TIMEOUT"}
+                except Exception:
+                    logger.exception("Unhandled discovery provider failure", extra={"source": source})
                     result = DiscoverySearchResponse(source=source, items=[], total=0, next_cursor=None)
-                    remote_status = {"source": source, "status": "timeout", "latency_ms": int(self.settings.discovery_search_timeout_seconds * 1000), "cache": "miss", "error_code": "UPSTREAM_TIMEOUT"}
+                    remote_status = {"source": source, "status": "unavailable", "latency_ms": int((time.perf_counter() - local_started) * 1000), "cache": "miss", "error_code": "UPSTREAM_UNAVAILABLE"}
                 source_status.append(remote_status)
                 remote_items.extend(result.items)
-                remote_has_more |= bool(result.next_cursor)
-                cursors[source] = result.next_cursor
+                if remote_status["status"] in {"ok", "cached", "stale_cache"}:
+                    remote_pages[source] = result
             executor.shutdown(wait=False, cancel_futures=True)
 
-        hits = self._fuse(local_results, remote_items)
+        hits = self._fuse(local_results, remote_items, request.query)
         seen = set(state.get("seen") or [])
+        seen_records = set(state.get("seen_records") or [])
         page = []
         for hit in hits:
-            if hit.identity_key in seen:
+            if hit.identity_key in seen or hit.record_keys & seen_records:
+                seen.add(hit.identity_key)
+                seen_records.update(hit.record_keys)
                 continue
             page.append(hit)
             seen.add(hit.identity_key)
+            seen_records.update(hit.record_keys)
             if len(page) == request.page_size:
                 break
+
+        local_keys = {
+            self._record_key("local", item.paper.paper_id) for item in local_results
+        }
+        if "local" in request.sources and local_keys <= seen_records:
+            state["local_offset"] = local_stop
+            local_has_more = local_stop < len(candidates)
+        elif local_keys:
+            local_has_more = True
+
+        for source, result in remote_pages.items():
+            page_keys = {
+                self._record_key(source, paper.external_id) for paper in result.items
+            }
+            if page_keys <= seen_records:
+                cursors[source] = result.next_cursor
+                if result.next_cursor is None:
+                    exhausted_sources.add(source)
+                else:
+                    remote_has_more = True
+            else:
+                cursors[source] = future_cursors[source]
+                exhausted_sources.discard(source)
+                remote_has_more = True
+
+        state["remote_exhausted"] = sorted(exhausted_sources)
         state["seen"] = list(seen)[-500:]
+        state["seen_records"] = list(seen_records)[-1000:]
         has_more = local_has_more or remote_has_more
         next_cursor = self._save_state(state) if has_more and session_available else None
         partial = any(item["status"] not in {"ok", "cached"} for item in source_status)
@@ -149,10 +220,8 @@ class LiteratureSearchService:
         }
 
     def _remote_page(
-        self, request: LiteratureSearchRequest, source: str, cursor: str | None = None
+        self, request: LiteratureSearchRequest, source: str, cursor: str
     ) -> tuple[DiscoverySearchResponse, dict]:
-        if cursor is None:  # compatibility for internal callers predating provider selection
-            source, cursor = "openalex", source
         started = time.perf_counter()
         key = self._remote_cache_key(request, source, cursor)
         cached = self._cache_get(f"literature:remote:fresh:{key}")
@@ -200,16 +269,16 @@ class LiteratureSearchService:
                 "error_code": None,
             }
         except DiscoveryError as exc:
-            stale = self._cache_get(f"literature:remote:stale:{key}")
+            stale = self._stale_remote_page(
+                request, source, cursor, exc.code,
+                int((time.perf_counter() - started) * 1000),
+            )
             if stale:
-                return DiscoverySearchResponse.model_validate(stale), {
-                    "source": source,
-                    "status": "stale_cache",
-                    "latency_ms": int((time.perf_counter() - started) * 1000),
-                    "cache": "stale",
-                    "error_code": exc.code,
-                }
+                return stale
             status = (
+                "unconfigured"
+                if exc.code == "DISCOVERY_SOURCE_UNCONFIGURED"
+                else
                 "rate_limited"
                 if exc.code == "UPSTREAM_RATE_LIMITED"
                 else "timeout"
@@ -225,14 +294,49 @@ class LiteratureSearchService:
                 "cache": "miss",
                 "error_code": exc.code,
             }
+        except Exception:
+            logger.exception("Unhandled discovery provider failure", extra={"source": source})
+            stale = self._stale_remote_page(
+                request, source, cursor, "UPSTREAM_UNAVAILABLE",
+                int((time.perf_counter() - started) * 1000),
+            )
+            if stale:
+                return stale
+            return DiscoverySearchResponse(source=source, items=[], total=0, next_cursor=None), {
+                "source": source, "status": "unavailable",
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "cache": "miss", "error_code": "UPSTREAM_UNAVAILABLE",
+            }
+
+    def _stale_remote_page(
+        self,
+        request: LiteratureSearchRequest,
+        source: str,
+        cursor: str,
+        error_code: str,
+        latency_ms: int,
+    ) -> tuple[DiscoverySearchResponse, dict] | None:
+        key = self._remote_cache_key(request, source, cursor)
+        stale = self._cache_get(f"literature:remote:stale:{key}")
+        if not stale:
+            return None
+        return DiscoverySearchResponse.model_validate(stale), {
+            "source": source,
+            "status": "stale_cache",
+            "latency_ms": latency_ms,
+            "cache": "stale",
+            "error_code": error_code,
+        }
 
     def _fuse(
-        self, local: list[PaperSearchResult], remote: list[DiscoveryPaper]
+        self,
+        local: list[PaperSearchResult],
+        remote: list[DiscoveryPaper],
+        query: str | None = None,
     ) -> list[FederatedHit]:
         entries: list[FederatedHit] = []
         identity_map: dict[str, FederatedHit] = {}
         local_ids = self._local_identifiers([item.paper for item in local])
-        local_titles = []
         for rank, result in enumerate(local, start=1):
             paper = result.paper
             identities = local_ids.get(paper.paper_id, set()) | self._paper_identities(paper)
@@ -244,15 +348,36 @@ class LiteratureSearchService:
                 origins=[{"source": "local", "id": paper.paper_id}],
                 local_paper=paper,
                 score=1 / (60 + rank),
+                record_keys={self._record_key("local", paper.paper_id)},
             )
             entries.append(hit)
             for value in identities:
                 identity_map[value] = hit
-            local_titles.append((paper.title, paper.year))
 
-        for rank, paper in enumerate(remote, start=1):
+        source_order = {"openalex": 0, "core": 1, "arxiv": 2}
+        remote = sorted(remote, key=lambda paper: source_order.get(paper.source, 9))
+        source_ranks: dict[str, int] = {}
+        for paper in remote:
+            source_ranks[paper.source] = source_ranks.get(paper.source, 0) + 1
+            rank = source_ranks[paper.source]
             identities = self._remote_identities(paper)
-            hit = next((identity_map[value] for value in identities if value in identity_map), None)
+            matches = []
+            for value in identities:
+                existing = identity_map.get(value)
+                if existing and all(existing is not item for item in matches):
+                    matches.append(existing)
+            hit = next((item for item in matches if item.local_paper), matches[0] if matches else None)
+            for other in matches:
+                if other is hit:
+                    continue
+                hit.score += other.score
+                hit.identities.update(other.identities)
+                hit.origins.extend(origin for origin in other.origins if origin not in hit.origins)
+                hit.remote_options.extend(other.remote_options)
+                hit.possible_duplicate |= other.possible_duplicate
+                hit.record_keys.update(other.record_keys)
+                if other in entries:
+                    entries.remove(other)
             if hit is None:
                 hit = FederatedHit(
                     identity_key=self._primary_identity(
@@ -263,27 +388,57 @@ class LiteratureSearchService:
                     origins=[],
                     score=0.0,
                     possible_duplicate=any(
-                        self._similar_title(paper.title, paper.year, title, year)
-                        for title, year in local_titles
+                        self._similar_title(
+                            paper.title, paper.year,
+                            item.metadata.get("title"), item.metadata.get("year"),
+                        )
+                        for item in entries
                     ),
                 )
                 entries.append(hit)
+            else:
+                incoming = self._remote_metadata(paper)
+                for key, value in incoming.items():
+                    current = hit.metadata.get(key)
+                    if current is None or current == "" or current == []:
+                        hit.metadata[key] = value
+            hit.identities.update(identities)
+            hit.record_keys.add(self._record_key(paper.source, paper.external_id))
             hit.score += 1 / (60 + rank)
             if not any(item["source"] == paper.source for item in hit.origins):
                 hit.origins.append({"source": paper.source, "id": paper.external_id})
             policy, candidate = self._remote_policy(paper)
-            hit.remote = {
+            option = {
                 "source": paper.source,
                 "external_id": paper.external_id,
                 "downloadable": policy != "blocked",
                 "license": candidate.license if candidate else None,
                 "license_policy": policy,
+                "version": candidate.version if candidate else None,
+                "priority": 0,
                 "landing_page_url": paper.landing_page_url,
+                "_rank": DiscoveryService.source_candidate_rank(candidate, paper.source),
             }
-            for provider in {item.provider for item in paper.download_candidates} - {"openalex"}:
-                hit.origins.append({"source": provider, "id": paper.doi or paper.external_id})
-            for value in identities:
+            if not any(
+                item["source"] == paper.source and item["external_id"] == paper.external_id
+                for item in hit.remote_options
+            ):
+                hit.remote_options.append(option)
+            for value in hit.identities:
                 identity_map[value] = hit
+
+        query_title = self._title_key(query, None).removesuffix(":")
+        for hit in entries:
+            hit.identity_key = self._primary_identity(hit.identities, hit.identity_key)
+            if query_title and query_title == self._title_key(
+                hit.metadata.get("title"), None
+            ).removesuffix(":"):
+                hit.score += 1.0
+            hit.remote_options.sort(key=self._remote_option_rank)
+            for index, option in enumerate(hit.remote_options):
+                option["priority"] = len(hit.remote_options) - index
+                option.pop("_rank", None)
+            hit.remote = hit.remote_options[0] if hit.remote_options else None
 
         return sorted(
             entries,
@@ -293,6 +448,10 @@ class LiteratureSearchService:
             ),
             reverse=True,
         )
+
+    @staticmethod
+    def _remote_option_rank(option: dict) -> tuple:
+        return option["_rank"]
 
     def _local_identifiers(self, papers: list[Paper]) -> dict[str, set[str]]:
         result = {paper.paper_id: set() for paper in papers}
@@ -374,10 +533,7 @@ class LiteratureSearchService:
     @staticmethod
     def _remote_policy(paper: DiscoveryPaper):
         ranked = sorted(
-            paper.download_candidates,
-            key=lambda item: {"allowed": 0, "confirmation_required": 1, "blocked": 2}[
-                DiscoveryService.license_policy(item)
-            ],
+            paper.download_candidates, key=DiscoveryService.import_candidate_rank
         )
         candidate = ranked[0] if ranked else None
         return (DiscoveryService.license_policy(candidate) if candidate else "blocked"), candidate
@@ -385,6 +541,10 @@ class LiteratureSearchService:
     @staticmethod
     def _title_key(title: str | None, year: int | None) -> str:
         return f"{re.sub(r'[^a-z0-9\u4e00-\u9fff]+', '', (title or '').casefold())}:{year or ''}"
+
+    @staticmethod
+    def _record_key(source: str, external_id: str) -> str:
+        return f"{source.casefold()}:{external_id.casefold()}"
 
     @classmethod
     def _similar_title(

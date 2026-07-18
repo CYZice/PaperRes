@@ -57,7 +57,7 @@ services:
       retries: 6
     restart: unless-stopped
 
-  worker:
+  worker-ingest: &worker-service
     build: ./backend
     env_file: .env
     environment:
@@ -79,8 +79,22 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    command: python -m app.worker
+    command: python -m app.worker --role ingest
     restart: unless-stopped
+
+  worker-interactive:
+    <<: *worker-service
+    command: python -m app.worker --role interactive
+
+  worker-maintenance:
+    <<: *worker-service
+    command: python -m app.worker --role maintenance
+
+  worker-remote:
+    <<: *worker-service
+    command: python -m app.worker --role remote
+    deploy:
+      replicas: 2
 
   web:
     build:

@@ -14,10 +14,10 @@ from sqlalchemy import delete, func, select
 from app.core.config import get_settings
 from app.core.ids import new_id
 from app.db.session import SessionLocal
-from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
+from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.operational_control import ExecutionAttempt
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
@@ -26,22 +26,25 @@ from app.schemas.v1 import CitationGroundRequest, EvidencePackRequest
 from app.services.embedding_index_service import EmbeddingIndexService
 from app.services.enrichment_service import EnrichmentService
 from app.services.evidence_builder import EvidenceBuilderService
+from app.services.external_errors import classify_external_error
 from app.services.metadata_enrichment_service import MetadataEnrichmentService
 from app.services.mineru_service import MinerUService
+from app.services.operations_service import evaluate_alerts, flush_api_metrics
 from app.services.paper_search_service import PaperSearchIndexService
 from app.services.provider_control_service import aggregate_provider_metrics
-from app.services.external_errors import classify_external_error
-from app.services.operations_service import evaluate_alerts, flush_api_metrics
 from app.services.remote_import_service import RemoteImportService
+from app.services.task_queue_constants import (
+    INGEST_QUEUE,
+    INTERACTIVE_QUEUE,
+    MAINTENANCE_QUEUE,
+    QUEUE_NAMES,
+    REMOTE_IMPORT_QUEUE,
+)
 from app.services.workflow_service import CitationGroundingWorkflow, EvidencePackWorkflow
 
 RQ_RETRY_INTERVALS = [120, 600, 1800]
 QUEUE_ENQUEUE_RETRY_INTERVALS = [60, 300]
 QUEUE_ENQUEUE_MAX_FAILURES = 3
-INTERACTIVE_QUEUE = "literature-interactive"
-INGEST_QUEUE = "literature-ingest"
-MAINTENANCE_QUEUE = "literature-maintenance"
-QUEUE_NAMES = [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE]
 PROCESS_OPERATION = "process"
 REMOTE_IMPORT_OPERATION = "remote_import"
 REEMBED_OPERATION = "reembed_all"
@@ -240,7 +243,9 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
     try:
         task = db.get(PaperTask, task_id)
         queue_name = (
-            MAINTENANCE_QUEUE
+            REMOTE_IMPORT_QUEUE
+            if task and task.operation == REMOTE_IMPORT_OPERATION
+            else MAINTENANCE_QUEUE
             if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION, REEMBED_PAPER_OPERATION, EMBEDDING_REPAIR_OPERATION}
             else INGEST_QUEUE
         )
@@ -737,8 +742,10 @@ def _execute_remote_import(db, task: PaperTask, job) -> None:
     remote = dict((task.details or {}).get("remote") or {})
     result = RemoteImportService(db, get_settings()).run(
         task,
-        source=str(remote.get("source") or task.provider or "openalex"),
-        external_id=str(remote["external_id"]),
+        source=remote.get("source"),
+        external_id=remote.get("external_id"),
+        options=remote.get("options") or None,
+        preferred_source=remote.get("preferred_source"),
         license_acknowledged=bool(remote.get("license_acknowledged")),
     )
     task.paper_id = result.paper.paper_id
@@ -773,6 +780,8 @@ def _execute_remote_import(db, task: PaperTask, job) -> None:
             "import_task_id": task.task_id,
             "duplicate": result.duplicate,
             "staged_storage_key": result.staged_storage_key,
+            "source_attempts": (task.details or {}).get("source_attempts", []),
+            "selected_source": (task.details or {}).get("selected_source"),
         }
         if ready:
             next_tasks = _finish_batch_item(db, task, "succeeded")
@@ -1269,7 +1278,7 @@ def dispatch_batch_window(db, batch_id: str) -> list[str]:
                 task_id=task_id,
                 paper_id=None,
                 operation=REMOTE_IMPORT_OPERATION,
-                provider=str(payload.get("source") or "openalex"),
+                provider=str(payload.get("preferred_source") or payload.get("source") or "auto"),
                 status="queued",
                 progress=0.0,
                 details={

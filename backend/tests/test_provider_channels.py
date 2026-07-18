@@ -9,9 +9,9 @@ from sqlalchemy.orm import Session
 from app.api.routes import admin
 from app.core.config import Settings
 from app.models.operational_control import (
+    ProviderCallEvent,
     ProviderConfig,
     ProviderCredential,
-    ProviderCallEvent,
 )
 from app.services import provider_control_service
 from app.services.provider_control_service import ProviderControlService, ProviderError
@@ -20,6 +20,9 @@ from app.services.provider_control_service import ProviderControlService, Provid
 class RedisStub:
     def incr(self, _key):
         return 1
+
+    def get(self, _key):
+        return None
 
 
 @pytest.fixture
@@ -54,6 +57,7 @@ def test_provider_credentials_require_a_role_config():
 
 def test_unconfigured_roles_never_report_or_read_environment_keys(db, monkeypatch):
     monkeypatch.setenv("EMBEDDING_API_KEY", "sk-retired-environment-key")
+    monkeypatch.setattr(admin, "_connection", RedisStub)
 
     provider = next(item for item in admin.providers(db)["items"] if item["role"] == "embedding")
     keys = admin.provider_keys("embedding", db)

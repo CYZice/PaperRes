@@ -60,8 +60,7 @@ class IngestionService:
         try:
             existing = self.find_existing(metadata)
             if existing:
-                self._apply_metadata(existing, metadata, source_provenance)
-                self._register_identifiers(existing, metadata)
+                self.merge_existing(existing, metadata, source_provenance)
                 return self._duplicate(existing, task_id, filename, source_provenance)
             with path.open("wb") as output:
                 while chunk := stream.read(1024 * 1024):
@@ -76,8 +75,7 @@ class IngestionService:
             existing = self.db.scalar(select(Paper).where(Paper.pdf_sha256 == pdf_hash).limit(1))
             if existing:
                 path.unlink(missing_ok=True)
-                self._apply_metadata(existing, metadata, source_provenance)
-                self._register_identifiers(existing, metadata)
+                self.merge_existing(existing, metadata, source_provenance)
                 return self._duplicate(existing, task_id, filename, source_provenance)
             supplied_title = title or metadata.get("title")
             paper = Paper(paper_id=paper_id, title=supplied_title or Path(filename).stem, source_provenance=source_provenance, pdf_storage_key=key, pdf_sha256=pdf_hash, parse_status="not_started", evidence_status="not_started", embedding_status="not_started", multimodal_status="not_started", metadata_provenance={"title": source_provenance if supplied_title else "filename"})
@@ -97,12 +95,21 @@ class IngestionService:
                 existing = self.db.scalar(select(Paper).where(Paper.pdf_sha256 == pdf_hash).limit(1)) or self.find_existing(metadata)
                 if not existing:
                     raise
+                self.merge_existing(existing, metadata, source_provenance)
                 return self._duplicate(existing, task_id, filename, source_provenance)
             return PaperIngestResponse(paper_id=paper_id, task_id=task_id, status="succeeded")
         except Exception:
             self.db.rollback()
             path.unlink(missing_ok=True)
             raise
+
+    def merge_existing(
+        self, paper: Paper, metadata: dict, source_provenance: str
+    ) -> Paper:
+        """Fill missing canonical metadata and attach newly observed strong identifiers."""
+        self._apply_metadata(paper, metadata, source_provenance)
+        self._register_identifiers(paper, metadata)
+        return paper
 
     def find_existing(self, metadata: dict) -> Paper | None:
         for kind, value in self._identifiers(metadata):
@@ -123,6 +130,7 @@ class IngestionService:
                 ("doi", metadata.get("doi")),
                 ("arxiv", metadata.get("arxiv_id")),
                 ("openalex", metadata.get("openalex_id")),
+                ("core", metadata.get("core_id")),
                 ("pmid", metadata.get("pmid")),
                 ("pmcid", metadata.get("pmcid")),
             )
@@ -168,8 +176,8 @@ class IngestionService:
     ) -> None:
         provenance = dict(paper.metadata_provenance or {})
         for field in (
-            "doi", "arxiv_id", "venue", "abstract", "publication_type", "language",
-            "license", "open_access", "source_url",
+            "title", "doi", "arxiv_id", "venue", "abstract", "publication_type",
+            "language", "license", "open_access", "source_url",
         ):
             current = getattr(paper, field)
             empty = current is None or (isinstance(current, str) and not current.strip())

@@ -5,6 +5,7 @@ import pytest
 
 from app.core.config import Settings
 from app.schemas.discovery import DiscoveryDownloadCandidate
+from app.services import discovery_service
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
@@ -139,6 +140,186 @@ def test_registered_provider_dispatches_search_and_resolve():
     assert resolved.external_id == "W123"
 
 
+def test_core_search_maps_metadata_candidates_and_offset_cursor():
+    session = FakeSession([FakeResponse({
+        "totalHits": 2,
+        "results": [{
+            "id": 123, "title": "CORE paper", "doi": "10.1000/core",
+            "arxivId": "2401.00001v2", "yearPublished": 2024,
+            "authors": [{"name": "Core Author"}], "license": "cc-by",
+            "downloadUrl": "https://core.ac.uk/download/123.pdf",
+        }],
+    })])
+    service = DiscoveryService(
+        Settings(app_env="test", core_api_key="core-key"), session=session
+    )
+
+    result = service.search("core", "CORE paper", page_size=1, cursor="*")
+
+    assert result.source == "core"
+    assert result.next_cursor == "1"
+    assert result.items[0].external_id == "123"
+    assert result.items[0].arxiv_id == "2401.00001"
+    assert result.items[0].download_candidates[0].provider == "core"
+    assert session.calls[0][1]["headers"]["Authorization"] == "Bearer core-key"
+
+
+def test_arxiv_atom_is_parsed_without_version_in_canonical_id():
+    xml = b'''<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
+      xmlns:arxiv="http://arxiv.org/schemas/atom">
+      <opensearch:totalResults>2</opensearch:totalResults><opensearch:startIndex>0</opensearch:startIndex>
+      <opensearch:itemsPerPage>1</opensearch:itemsPerPage><entry>
+      <id>http://arxiv.org/abs/2401.00001v3</id><title> Arxiv paper </title>
+      <summary> Abstract text </summary><published>2024-01-01T00:00:00Z</published>
+      <updated>2024-01-02T00:00:00Z</updated><author><name>Ada Author</name></author>
+      <link href="https://arxiv.org/abs/2401.00001v3" rel="alternate" type="text/html" />
+      <link href="https://arxiv.org/pdf/2401.00001v3" rel="related" type="application/pdf" />
+      <arxiv:doi>10.1000/arxiv</arxiv:doi><arxiv:primary_category term="cs.AI" />
+      </entry></feed>'''
+    service = DiscoveryService(
+        Settings(app_env="test"), session=FakeSession([FakeResponse(content=xml)])
+    )
+
+    result = service.search("arxiv", "Arxiv paper", page_size=1, cursor="*")
+
+    assert result.next_cursor == "1"
+    assert result.items[0].external_id == "2401.00001"
+    assert result.items[0].doi == "10.1000/arxiv"
+    assert result.items[0].download_candidates[0].url.endswith("2401.00001v3")
+
+
+def test_arxiv_rate_lease_covers_request_then_keeps_three_second_cooldown(monkeypatch):
+    class FakeRateClient:
+        def __init__(self):
+            self.set_calls = []
+            self.expire_calls = []
+
+        def set(self, *args, **kwargs):
+            self.set_calls.append((args, kwargs))
+            return True
+
+        def expire(self, *args):
+            self.expire_calls.append(args)
+
+    client = FakeRateClient()
+    monkeypatch.setattr(
+        discovery_service.redis.Redis,
+        "from_url",
+        lambda *_args, **_kwargs: client,
+    )
+    xml = b'''<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <opensearch:totalResults>0</opensearch:totalResults>
+      <opensearch:startIndex>0</opensearch:startIndex>
+      <opensearch:itemsPerPage>0</opensearch:itemsPerPage></feed>'''
+    service = DiscoveryService(
+        Settings(
+            app_env="development",
+            discovery_request_timeout_seconds=9,
+            discovery_search_timeout_seconds=8,
+        ),
+        session=FakeSession([FakeResponse(content=xml)]),
+    )
+    monkeypatch.setattr(service, "_record_call", lambda *_args, **_kwargs: None)
+
+    service.search("arxiv", "rate lease")
+
+    assert client.set_calls[0][1]["ex"] == 11
+    assert service.session.calls[0][1]["timeout"] == (1, 8.0)
+    assert client.expire_calls == [("discovery:rate:arxiv", 3)]
+
+
+def test_arxiv_resolve_keeps_the_longer_request_timeout(monkeypatch):
+    class FakeRateClient:
+        def __init__(self):
+            self.set_calls = []
+
+        def set(self, *args, **kwargs):
+            self.set_calls.append((args, kwargs))
+            return True
+
+        def expire(self, *_args):
+            pass
+
+    client = FakeRateClient()
+    monkeypatch.setattr(
+        discovery_service.redis.Redis,
+        "from_url",
+        lambda *_args, **_kwargs: client,
+    )
+    xml = b'''<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <opensearch:totalResults>0</opensearch:totalResults>
+      <opensearch:startIndex>0</opensearch:startIndex>
+      <opensearch:itemsPerPage>0</opensearch:itemsPerPage></feed>'''
+    service = DiscoveryService(
+        Settings(app_env="development", discovery_request_timeout_seconds=9),
+        session=FakeSession([FakeResponse(content=xml)]),
+    )
+    monkeypatch.setattr(service, "_record_call", lambda *_args, **_kwargs: None)
+
+    service._arxiv_response({"id_list": "2401.00001", "max_results": 1})
+
+    assert client.set_calls[0][1]["ex"] == 12
+    assert service.session.calls[0][1]["timeout"] == (1, 9.0)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "1706.03762",
+        "1706.03762v7",
+        "https://arxiv.org/abs/1706.03762v7",
+        "https://doi.org/10.48550/arXiv.1706.03762",
+    ],
+)
+def test_arxiv_identifier_search_uses_id_list(monkeypatch, query):
+    service = DiscoveryService(Settings(app_env="test"))
+    calls = []
+    paper = discovery_service.DiscoveryPaper(
+        source="arxiv", external_id="1706.03762", arxiv_id="1706.03762", year=2017
+    )
+
+    def response(params, **_kwargs):
+        calls.append(params)
+        return discovery_service.DiscoverySearchResponse(
+            source="arxiv", items=[paper], total=1
+        )
+
+    monkeypatch.setattr(service, "_arxiv_response", response)
+
+    result = service.search("arxiv", query, year_from=2017, year_to=2017)
+
+    assert result.items == [paper]
+    assert calls == [{"id_list": "1706.03762", "max_results": 1}]
+
+
+@pytest.mark.parametrize("query", ["W123", "https://openalex.org/W123"])
+def test_openalex_identifier_search_uses_singleton(query):
+    session = FakeSession([FakeResponse(openalex_work())])
+    service = DiscoveryService(
+        Settings(app_env="test", unpaywall_email=None), session=session
+    )
+
+    result = service.search("openalex", query)
+
+    assert result.items[0].external_id == "W123"
+    assert session.calls[0][0].endswith("/works/W123")
+
+
+def test_openalex_doi_search_uses_singleton():
+    session = FakeSession([FakeResponse(openalex_work())])
+    service = DiscoveryService(
+        Settings(app_env="test", unpaywall_email=None), session=session
+    )
+
+    result = service.search("openalex", "https://doi.org/10.1000/example")
+
+    assert result.items[0].doi == "10.1000/example"
+    assert session.calls[0][0].endswith("/works/doi:10.1000%2Fexample")
+
+
 def test_resolve_adds_unpaywall_candidate_and_deduplicates_urls():
     work = openalex_work()
     session = FakeSession(
@@ -210,7 +391,12 @@ def test_pdf_download_fake_ip_dns_requires_opt_in_and_never_allows_ip_literal(tm
         is_oa=True,
     )
     blocked = PdfDownloadService(
-        Settings(app_env="test", discovery_download_root=str(tmp_path)),
+        Settings(
+            app_env="test",
+            discovery_download_root=str(tmp_path),
+            discovery_storage_provider="local",
+            discovery_allow_fake_ip_dns=False,
+        ),
         session=FakeSession([]),
         resolver=resolver,
     )
@@ -237,7 +423,11 @@ def test_pdf_download_validates_and_stores_by_sha256(tmp_path):
         [FakeResponse(content=pdf, headers={"Content-Type": "application/pdf"})]
     )
     service = PdfDownloadService(
-        Settings(app_env="test", discovery_download_root=str(tmp_path)),
+        Settings(
+            app_env="test",
+            discovery_download_root=str(tmp_path),
+            discovery_storage_provider="local",
+        ),
         session=session,
         resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
     )

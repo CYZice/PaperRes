@@ -26,7 +26,12 @@ INDEX_VERSION = "v1"
 
 
 def normalized_identifier(value: str) -> str:
-    return re.sub(r"^https?://(?:dx\.)?doi\.org/|^arxiv:", "", value.strip().lower())
+    normalized = value.strip().lower()
+    if normalized.startswith(("doi:", "http://doi.org/", "https://doi.org/", "https://dx.doi.org/")):
+        return re.sub(r"^(?:doi:|https?://(?:dx\.)?doi\.org/)", "", normalized)
+    normalized = re.sub(r"^https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/|^arxiv:", "", normalized)
+    normalized = re.sub(r"\.pdf$", "", normalized)
+    return re.sub(r"v\d+$", "", normalized)
 
 
 def search_terms(text: str) -> str:

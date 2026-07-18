@@ -11,8 +11,12 @@ function Wait-Services {
     $deadline = (Get-Date).AddSeconds(60)
     do {
         docker compose -p $project -f $compose ps | Out-Null
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = "SilentlyContinue"
         python -c "import psycopg,redis; psycopg.connect('$postgresDsn',connect_timeout=1).close(); assert redis.Redis.from_url('$redisUrl',socket_connect_timeout=1).ping()" 2>$null
-        if ($LASTEXITCODE -eq 0) { return }
+        $ready = $LASTEXITCODE -eq 0
+        $ErrorActionPreference = $previousPreference
+        if ($ready) { return }
         Start-Sleep -Seconds 1
     } while ((Get-Date) -lt $deadline)
     throw "Local integration services did not become ready."

@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     discovery_storage_provider: str = "local"
     discovery_max_download_bytes: int = 50 * 1024 * 1024
     discovery_request_timeout_seconds: int = 30
-    discovery_search_timeout_seconds: float = 3.0
+    discovery_search_timeout_seconds: float = 8.0
     discovery_cache_fresh_seconds: int = 300
     discovery_cache_stale_seconds: int = 86400
     literature_search_session_seconds: int = 900
@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     discovery_allow_fake_ip_dns: bool = False
     discovery_contact_email: str | None = None
     openalex_api_key: str | None = None
+    core_api_key: str | None = None
     unpaywall_email: str | None = None
     cos_bucket: str | None = None
     cos_region: str | None = None

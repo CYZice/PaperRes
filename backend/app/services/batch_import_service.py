@@ -26,9 +26,13 @@ class BatchImportService:
         self.db, self.settings = db, settings
 
     def create_remote_batch(self, items: list[dict]) -> ImportBatch:
+        first_source = (
+            items[0].get("preferred_source") or items[0].get("source") or "auto"
+            if items else "auto"
+        )
         batch = ImportBatch(
             batch_id=new_id("batch"),
-            source=f"remote:{items[0]['source']}" if items else "remote",
+            source=f"remote:{first_source}" if items else "remote",
             status="processing",
             total_items=len(items),
             details={"kind": "remote_import"},
@@ -36,7 +40,7 @@ class BatchImportService:
         self.db.add(batch)
         seen = set()
         for value in items:
-            source_key = f"{value['source']}:{value['external_id']}"
+            source_key = json.dumps(value, sort_keys=True, ensure_ascii=False)
             if source_key in seen:
                 continue
             seen.add(source_key)

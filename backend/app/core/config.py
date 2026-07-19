@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     batch_active_window: int = 10
     task_orphan_grace_seconds: int = 300
     provider_event_retention_days: int = 30
+    pipeline_v2_enabled: bool = False
+    pipeline_expand_chunk_size: int = Field(default=500, ge=1, le=5000)
+    pipeline_dispatch_interval_seconds: int = Field(default=2, ge=1, le=60)
+    pipeline_delivery_lease_seconds: int = Field(default=60, ge=10, le=600)
+    pipeline_redis_buffer_multiplier: int = Field(default=3, ge=1, le=10)
+    pipeline_overdue_seconds: int = Field(default=900, ge=60)
 
     @classmethod
     def settings_customise_sources(

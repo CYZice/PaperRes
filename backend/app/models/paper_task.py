@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, String, Text, func
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -32,5 +32,27 @@ class PaperTask(Base):
     max_attempts: Mapped[int] = mapped_column(default=4, nullable=False)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     root_task_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    batch_id: Mapped[str | None] = mapped_column(
+        ForeignKey("import_batches.batch_id"), index=True
+    )
+    batch_item_id: Mapped[str | None] = mapped_column(
+        ForeignKey("import_batch_items.item_id"), index=True
+    )
+    queue_name: Mapped[str | None] = mapped_column(String(100))
+    delivery_status: Mapped[str | None] = mapped_column(String(20), index=True)
+    delivery_generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    delivery_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_action: Mapped[str | None] = mapped_column(String(20))
+    run_token: Mapped[str | None] = mapped_column(String(64), index=True)
+    run_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    worker_id: Mapped[str | None] = mapped_column(String(200))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pipeline_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    pipeline_generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(255))
+    priority: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+    input_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    output_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
     paper = relationship("Paper", back_populates="tasks")

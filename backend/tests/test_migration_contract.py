@@ -72,6 +72,23 @@ def test_operational_control_migration_adds_provider_and_attempt_tables():
         assert table in source
 
 
+def test_pipeline_v2_migration_adds_leases_claims_and_dispatch_indexes():
+    source = (
+        Path(__file__).parents[1] / "app/db/migrations/versions/0012_pipeline_v2.py"
+    ).read_text(encoding="utf-8")
+
+    for value in (
+        "delivery_lease_until",
+        "run_token",
+        "run_lease_until",
+        "pipeline_generation",
+        "ix_paper_tasks_dispatch",
+        "uq_pipeline_stage_per_root",
+        "uq_evidence_embeddings_representation_model",
+    ):
+        assert value in source
+
+
 def test_provider_channel_migration_is_replaced_by_role_consolidation():
     source = (
         Path(__file__).parents[1]

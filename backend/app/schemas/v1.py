@@ -619,6 +619,7 @@ class ImportBatchResponse(BaseModel):
     completed_items: int
     failed_items: int
     items: list["ImportBatchItemResponse"] = Field(default_factory=list)
+    next_cursor: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -632,6 +633,27 @@ class ImportBatchItemResponse(BaseModel):
     attempts: int
     error_message: str | None = None
     details: dict = Field(default_factory=dict)
+
+
+class ImportBatchCreateRequest(StrictModel):
+    source: str = Field(default="remote:auto", min_length=1, max_length=100)
+    priority: int = Field(default=50, ge=0, le=100)
+
+
+class ImportBatchAppendRequest(StrictModel):
+    items: list[LiteratureImportItem] = Field(min_length=1, max_length=5000)
+
+
+class ImportBatchAppendResponse(BaseModel):
+    batch_id: str
+    accepted_items: int
+    total_items: int
+    status: str
+
+
+class ImportBatchItemsPage(BaseModel):
+    items: list[ImportBatchItemResponse]
+    next_cursor: str | None = None
 
 
 class ImportBatchRetryResponse(BaseModel):

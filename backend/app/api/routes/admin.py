@@ -17,27 +17,36 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.ids import new_id
 from app.db.session import get_db
-from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
+from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.operational_control import (
     ConfigAuditLog,
     ExecutionAttempt,
+    OperationalAlert,
     ProviderCallEvent,
     ProviderConfig,
     ProviderCredential,
-    OperationalAlert,
 )
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
-from app.services.provider_control_service import ProviderControlService
 from app.services.operations_service import slo_summary
+from app.services.pipeline_dispatcher import PIPELINE_QUEUE_NAMES
+from app.services.pipeline_service import (
+    PIPELINE_ROOT_OPERATION,
+    PIPELINE_STAGE_ORDER,
+    PipelineInvariantError,
+    reconcile_pipeline_root,
+    request_pipeline_cancel,
+    retry_pipeline_from_stage,
+)
+from app.services.provider_control_service import ProviderControlService
 from app.services.task_queue import (
-    PROCESS_OPERATION,
     EMBEDDING_REPAIR_OPERATION,
-    REEMBED_PAPER_OPERATION,
-    REEMBED_OPERATION,
+    PROCESS_OPERATION,
     QUEUE_NAMES,
+    REEMBED_OPERATION,
+    REEMBED_PAPER_OPERATION,
     cancel_embedding_rebuild,
     cancel_process_task,
     enqueue_submitted_process,
@@ -47,6 +56,7 @@ from app.services.task_queue import (
     submit_process_task,
     watchdog,
 )
+from app.services.task_queue_constants import PIPELINE_INTAKE_PAUSE_KEY
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
 ROLES = {"embedding", "structured", "llm", "vision", "rerank"}
@@ -319,6 +329,292 @@ def overview(db: Session = Depends(get_db)):
     }
 
 
+def _pipeline_row(task: PaperTask, paper: Paper | None = None) -> dict:
+    return {
+        "task_id": task.task_id,
+        "root_task_id": task.root_task_id,
+        "paper_id": task.paper_id,
+        "title": paper.title if paper else None,
+        "batch_id": task.batch_id,
+        "batch_item_id": task.batch_item_id,
+        "operation": task.operation,
+        "status": task.status,
+        "stage": task.stage,
+        "progress": task.progress,
+        "queue_name": task.queue_name,
+        "delivery_status": task.delivery_status,
+        "delivery_generation": task.delivery_generation,
+        "next_action": task.next_action,
+        "available_at": task.available_at,
+        "delivery_lease_until": task.delivery_lease_until,
+        "run_lease_until": task.run_lease_until,
+        "worker_id": task.worker_id,
+        "heartbeat_at": task.heartbeat_at,
+        "attempt_count": task.attempt_count,
+        "max_attempts": task.max_attempts,
+        "pipeline_version": task.pipeline_version,
+        "pipeline_generation": task.pipeline_generation,
+        "priority": task.priority,
+        "error_code": task.error_code,
+        "error_domain": task.error_domain,
+        "error_message": task.error_message,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "started_at": task.started_at,
+        "finished_at": task.finished_at,
+    }
+
+
+@router.get("/pipeline/overview")
+def pipeline_overview(db: Session = Depends(get_db)):
+    settings = get_settings()
+    now = datetime.now(UTC)
+    stage_counts = {
+        operation: {}
+        for operation in PIPELINE_STAGE_ORDER
+    }
+    for operation, status_value, count in db.execute(
+        select(PaperTask.operation, PaperTask.status, func.count())
+        .where(
+            PaperTask.pipeline_version == 2,
+            PaperTask.operation.in_(PIPELINE_STAGE_ORDER),
+        )
+        .group_by(PaperTask.operation, PaperTask.status)
+    ).all():
+        stage_counts[operation][status_value] = int(count)
+    queue_backlog = {
+        queue_name: int(count)
+        for queue_name, count in db.execute(
+            select(PaperTask.queue_name, func.count())
+            .where(
+                PaperTask.pipeline_version == 2,
+                PaperTask.delivery_status == "pending",
+            )
+            .group_by(PaperTask.queue_name)
+        ).all()
+        if queue_name
+    }
+    return {
+        "enabled": settings.pipeline_v2_enabled,
+        "intake_paused": bool(
+            _connection().get(PIPELINE_INTAKE_PAUSE_KEY)
+        ),
+        "stage_counts": stage_counts,
+        "queue_backlog": queue_backlog,
+        "overdue": int(
+            db.scalar(
+                select(func.count())
+                .select_from(PaperTask)
+                .where(
+                    PaperTask.pipeline_version == 2,
+                    PaperTask.delivery_status == "pending",
+                    PaperTask.available_at
+                    < now - timedelta(seconds=settings.pipeline_overdue_seconds),
+                )
+            )
+            or 0
+        ),
+        "expired_delivery_leases": int(
+            db.scalar(
+                select(func.count())
+                .select_from(PaperTask)
+                .where(
+                    PaperTask.delivery_status == "dispatching",
+                    PaperTask.delivery_lease_until < now,
+                )
+            )
+            or 0
+        ),
+        "expired_run_leases": int(
+            db.scalar(
+                select(func.count())
+                .select_from(PaperTask)
+                .where(
+                    PaperTask.run_token.is_not(None),
+                    PaperTask.run_lease_until < now,
+                )
+            )
+            or 0
+        ),
+        "expanding_batches": int(
+            db.scalar(
+                select(func.count())
+                .select_from(ImportBatch)
+                .where(ImportBatch.expansion_status.in_(("pending", "running")))
+            )
+            or 0
+        ),
+    }
+
+
+@router.post("/pipeline/intake/pause")
+def pause_pipeline_intake(
+    request: Request, db: Session = Depends(get_db)
+):
+    _connection().set(PIPELINE_INTAKE_PAUSE_KEY, "1")
+    _audit(db, request, "pipeline.intake.pause", "pipeline", "v2")
+    db.commit()
+    return {"paused": True}
+
+
+@router.post("/pipeline/intake/resume")
+def resume_pipeline_intake(
+    request: Request, db: Session = Depends(get_db)
+):
+    _connection().delete(PIPELINE_INTAKE_PAUSE_KEY)
+    _audit(db, request, "pipeline.intake.resume", "pipeline", "v2")
+    db.commit()
+    return {"paused": False}
+
+
+@router.get("/pipelines")
+def pipelines(
+    status: str | None = None,
+    stage: str | None = None,
+    batch_id: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+    db: Session = Depends(get_db),
+):
+    size = min(max(page_size, 1), 100)
+    statement = (
+        select(PaperTask)
+        .where(
+            PaperTask.operation == PIPELINE_ROOT_OPERATION,
+            PaperTask.pipeline_version == 2,
+        )
+        .order_by(PaperTask.updated_at.desc())
+    )
+    if status:
+        statement = statement.where(PaperTask.status == status)
+    if stage:
+        statement = statement.where(PaperTask.stage == stage)
+    if batch_id:
+        statement = statement.where(PaperTask.batch_id == batch_id)
+    rows = db.scalars(
+        statement.offset((max(page, 1) - 1) * size).limit(size)
+    ).all()
+    papers = {
+        paper.paper_id: paper
+        for paper in db.scalars(
+            select(Paper).where(
+                Paper.paper_id.in_(
+                    [row.paper_id for row in rows if row.paper_id]
+                )
+            )
+        ).all()
+    } if any(row.paper_id for row in rows) else {}
+    return {
+        "items": [
+            _pipeline_row(row, papers.get(row.paper_id))
+            for row in rows
+        ],
+        "pagination": {"page": max(page, 1), "page_size": size},
+    }
+
+
+@router.get("/pipelines/{root_task_id}/stages")
+def pipeline_stages(
+    root_task_id: str, db: Session = Depends(get_db)
+):
+    root = db.get(PaperTask, root_task_id)
+    if not root or root.operation != PIPELINE_ROOT_OPERATION:
+        raise HTTPException(status_code=404, detail="Pipeline not found.")
+    rows = db.scalars(
+        select(PaperTask).where(
+            PaperTask.root_task_id == root_task_id,
+            PaperTask.operation.in_(PIPELINE_STAGE_ORDER),
+        )
+    ).all()
+    order = {stage: index for index, stage in enumerate(PIPELINE_STAGE_ORDER)}
+    rows.sort(key=lambda row: order[row.operation])
+    attempts = db.scalars(
+        select(ExecutionAttempt)
+        .where(ExecutionAttempt.owner_id.in_([row.task_id for row in rows]))
+        .order_by(ExecutionAttempt.started_at)
+    ).all() if rows else []
+    by_task: dict[str, list[dict]] = {}
+    for attempt in attempts:
+        by_task.setdefault(attempt.owner_id, []).append(
+            {
+                "attempt": attempt.attempt,
+                "status": attempt.status,
+                "stage": attempt.stage,
+                "worker_id": attempt.worker_id,
+                "error_code": attempt.error_code,
+                "error_message": attempt.error_message,
+                "next_retry_at": attempt.next_retry_at,
+                "started_at": attempt.started_at,
+                "finished_at": attempt.finished_at,
+            }
+        )
+    return {
+        "root": _pipeline_row(root, db.get(Paper, root.paper_id) if root.paper_id else None),
+        "stages": [
+            {**_pipeline_row(row), "attempts": by_task.get(row.task_id, [])}
+            for row in rows
+        ],
+    }
+
+
+@router.post("/pipeline-stages/{task_id}/retry")
+def retry_pipeline_stage(
+    task_id: str, request: Request, db: Session = Depends(get_db)
+):
+    try:
+        root = retry_pipeline_from_stage(db, task_id=task_id, priority=80)
+    except PipelineInvariantError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _audit(
+        db,
+        request,
+        "pipeline.stage.retry",
+        "task",
+        task_id,
+        {"root_task_id": root.task_id, "stage": root.stage},
+    )
+    db.commit()
+    return _pipeline_row(root)
+
+
+@router.post("/pipelines/{root_task_id}/cancel")
+def cancel_pipeline(
+    root_task_id: str, request: Request, db: Session = Depends(get_db)
+):
+    try:
+        root = request_pipeline_cancel(db, root_task_id=root_task_id)
+    except PipelineInvariantError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _audit(
+        db,
+        request,
+        "pipeline.cancel",
+        "task",
+        root_task_id,
+    )
+    db.commit()
+    return _pipeline_row(root)
+
+
+@router.post("/pipelines/{root_task_id}/reconcile")
+def reconcile_pipeline(
+    root_task_id: str, request: Request, db: Session = Depends(get_db)
+):
+    try:
+        root = reconcile_pipeline_root(db, root_task_id)
+    except PipelineInvariantError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _audit(
+        db,
+        request,
+        "pipeline.reconcile",
+        "task",
+        root_task_id,
+    )
+    db.commit()
+    return _pipeline_row(root)
+
+
 def _alert_row(row: OperationalAlert) -> dict:
     return {
         "alert_id": row.alert_id, "fingerprint": row.fingerprint, "rule": row.rule,
@@ -432,8 +728,29 @@ def processing_tasks(
 
 
 @router.get("/queues")
-def queues():
+def queues(db: Session = Depends(get_db)):
     connection = _connection()
+    database = {
+        name: {
+            "pending": int(pending or 0),
+            "dispatching": int(dispatching or 0),
+            "enqueued": int(enqueued or 0),
+            "oldest_available_at": oldest,
+        }
+        for name, pending, dispatching, enqueued, oldest in db.execute(
+            select(
+                PaperTask.queue_name,
+                func.count().filter(PaperTask.delivery_status == "pending"),
+                func.count().filter(PaperTask.delivery_status == "dispatching"),
+                func.count().filter(PaperTask.delivery_status == "enqueued"),
+                func.min(PaperTask.available_at).filter(
+                    PaperTask.delivery_status == "pending"
+                ),
+            )
+            .where(PaperTask.queue_name.in_(QUEUE_NAMES))
+            .group_by(PaperTask.queue_name)
+        ).all()
+    }
     return {
         "items": [
             {
@@ -443,6 +760,15 @@ def queues():
                 "scheduled": len(ScheduledJobRegistry(name, connection=connection).get_job_ids()),
                 "failed": len(FailedJobRegistry(name, connection=connection).get_job_ids()),
                 "paused": bool(connection.get(f"admin:queue:paused:{name}")),
+                "database": database.get(
+                    name,
+                    {
+                        "pending": 0,
+                        "dispatching": 0,
+                        "enqueued": 0,
+                        "oldest_available_at": None,
+                    },
+                ),
             }
             for name in QUEUE_NAMES
         ]
@@ -455,6 +781,8 @@ def pause_queue(name: str):
         raise HTTPException(status_code=404, detail="Unknown queue.")
     connection = _connection()
     connection.set(f"admin:queue:paused:{name}", "1")
+    if name in PIPELINE_QUEUE_NAMES:
+        return {"name": name, "paused": True, "moved": 0}
     source, target = (
         Queue(name, connection=connection),
         Queue(f"{name}-paused", connection=connection),
@@ -472,6 +800,8 @@ def resume_queue(name: str):
         raise HTTPException(status_code=404, detail="Unknown queue.")
     connection = _connection()
     connection.delete(f"admin:queue:paused:{name}")
+    if name in PIPELINE_QUEUE_NAMES:
+        return {"name": name, "paused": False, "moved": 0}
     source, target = (
         Queue(f"{name}-paused", connection=connection),
         Queue(name, connection=connection),
@@ -498,7 +828,7 @@ def batch_items(batch_id: str, page: int = 1, page_size: int = 50, db: Session =
     task_rows = (
         db.scalars(
             select(PaperTask)
-            .where(PaperTask.details["batch_item_id"].astext.in_(item_ids))
+            .where(PaperTask.batch_item_id.in_(item_ids))
             .order_by(PaperTask.created_at.desc())
         ).all()
         if item_ids
@@ -506,7 +836,7 @@ def batch_items(batch_id: str, page: int = 1, page_size: int = 50, db: Session =
     )
     tasks = {}
     for task in task_rows:
-        tasks.setdefault((task.details or {}).get("batch_item_id"), task)
+        tasks.setdefault(task.batch_item_id, task)
     return {
         "items": [
             {
@@ -517,13 +847,17 @@ def batch_items(batch_id: str, page: int = 1, page_size: int = 50, db: Session =
                 "attempts": row.attempts,
                 "error_message": row.error_message,
                 "details": row.details,
-                "task_id": tasks[row.item_id].task_id if row.item_id in tasks else None,
+                "task_id": row.pipeline_task_id
+                or (tasks[row.item_id].task_id if row.item_id in tasks else None),
                 "stage": row.status
                 if row.status in {"succeeded", "failed"}
                 else (
-                    (tasks[row.item_id].details or {}).get("stage")
-                    if row.item_id in tasks
-                    else None
+                    row.current_stage
+                    or (
+                        tasks[row.item_id].stage
+                        if row.item_id in tasks
+                        else None
+                    )
                 ),
                 "queue": (tasks[row.item_id].details or {}).get("queue")
                 if row.item_id in tasks
@@ -533,6 +867,113 @@ def batch_items(batch_id: str, page: int = 1, page_size: int = 50, db: Session =
         ],
         "pagination": {"page": page, "page_size": page_size, "total": total},
     }
+
+
+@router.post("/import-batches/{batch_id}/pause")
+def pause_import_batch(
+    batch_id: str, request: Request, db: Session = Depends(get_db)
+):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Import batch not found.")
+    if batch.status in {"completed", "completed_with_errors", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="Import batch is already terminal.")
+    batch.status = "paused"
+    _audit(db, request, "batch.pause", "import_batch", batch_id)
+    db.commit()
+    return {"batch_id": batch_id, "status": batch.status}
+
+
+@router.post("/import-batches/{batch_id}/resume")
+def resume_import_batch(
+    batch_id: str, request: Request, db: Session = Depends(get_db)
+):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Import batch not found.")
+    if batch.status != "paused":
+        raise HTTPException(status_code=409, detail="Import batch is not paused.")
+    batch.status = (
+        "expanding"
+        if batch.manifest_storage_key and not batch.intake_closed
+        else "running"
+    )
+    _audit(db, request, "batch.resume", "import_batch", batch_id)
+    db.commit()
+    return {"batch_id": batch_id, "status": batch.status}
+
+
+@router.post("/import-batches/{batch_id}/cancel")
+def cancel_import_batch(
+    batch_id: str, request: Request, db: Session = Depends(get_db)
+):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Import batch not found.")
+    batch.status = "cancelling"
+    batch.intake_closed = True
+    roots = db.scalars(
+        select(PaperTask).where(
+            PaperTask.batch_id == batch_id,
+            PaperTask.operation == PIPELINE_ROOT_OPERATION,
+            PaperTask.status.in_(
+                ("pending", "running", "waiting_external", "retrying", "cancelling")
+            ),
+        )
+    ).all()
+    for root in roots:
+        request_pipeline_cancel(db, root_task_id=root.task_id)
+    batch.status = (
+        "cancelling"
+        if any(root.status == "cancelling" for root in roots)
+        else "cancelled"
+    )
+    _audit(
+        db,
+        request,
+        "batch.cancel",
+        "import_batch",
+        batch_id,
+        {"pipelines": len(roots)},
+    )
+    db.commit()
+    return {"batch_id": batch_id, "status": batch.status, "pipelines": len(roots)}
+
+
+@router.post("/import-batches/{batch_id}/retry")
+def retry_import_batch_pipeline(
+    batch_id: str, request: Request, db: Session = Depends(get_db)
+):
+    batch = db.get(ImportBatch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Import batch not found.")
+    failed_stages = db.scalars(
+        select(PaperTask)
+        .where(
+            PaperTask.batch_id == batch_id,
+            PaperTask.operation.in_(PIPELINE_STAGE_ORDER),
+            PaperTask.status == "failed",
+        )
+        .order_by(PaperTask.created_at)
+    ).all()
+    retried = 0
+    seen_roots = set()
+    for stage in failed_stages:
+        if stage.root_task_id in seen_roots:
+            continue
+        retry_pipeline_from_stage(db, task_id=stage.task_id)
+        seen_roots.add(stage.root_task_id)
+        retried += 1
+    _audit(
+        db,
+        request,
+        "batch.retry",
+        "import_batch",
+        batch_id,
+        {"pipelines": retried},
+    )
+    db.commit()
+    return {"batch_id": batch_id, "retried": retried, "status": batch.status}
 
 
 @router.post("/tasks/{task_id}/retry")
@@ -552,6 +993,23 @@ def retry_task(task_id: str, request: Request, db: Session = Depends(get_db)):
     retry, created = submit_process_task(
         db, task.paper_id, provider="admin", details={"retry_of": task.task_id, "root_task_id": task.root_task_id or task.task_id}
     )
+    if created:
+        retry.root_task_id = task.root_task_id or task.task_id
+        retry = enqueue_submitted_process(db, retry)
+    _audit(
+        db,
+        request,
+        "task.retry_process",
+        "task",
+        retry.task_id,
+        {"retry_of": task.task_id},
+    )
+    db.commit()
+    return {
+        "task_id": retry.task_id,
+        "retry_of": task.task_id,
+        "already_active": not created,
+    }
 
 
 def _recovered_process_ids(db: Session) -> set[str]:
@@ -570,17 +1028,6 @@ def _recovered_process_ids(db: Session) -> set[str]:
 def _effective_process_status(task: PaperTask, recovered_ids: set[str]) -> str:
     recovery = (task.details or {}).get("recovery") or {}
     return "recovered" if task.task_id in recovered_ids or recovery.get("status") == "succeeded" else task.status
-    if created:
-        retry.root_task_id = task.root_task_id or task.task_id
-    if created:
-        retry = enqueue_submitted_process(db, retry)
-    _audit(db, request, "task.retry_process", "task", retry.task_id, {"retry_of": task.task_id})
-    db.commit()
-    return {
-        "task_id": retry.task_id,
-        "retry_of": task.task_id,
-        "already_active": not created,
-    }
 
 
 @router.post("/papers/{paper_id}/retry-process")

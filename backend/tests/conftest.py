@@ -2,9 +2,10 @@ import os
 
 import pytest
 
-
 # This is set while pytest imports the app; runtime configurations never permit fake providers.
 os.environ.setdefault("APP_ENV", "test")
+# Keep developer .env authentication settings from changing unauthenticated API contracts in tests.
+os.environ.setdefault("API_AUTH_TOKEN", "")
 
 
 @pytest.fixture(autouse=True)

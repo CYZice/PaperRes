@@ -200,6 +200,20 @@ class Settings(BaseSettings):
         """Validate static runtime settings; provider credentials live in the database."""
         if self.embedding_dimension != 1024:
             raise ValueError("EMBEDDING_DIMENSION must be 1024 for the current pgvector schema.")
+        if self.app_env == "production":
+            missing = [
+                name
+                for name, value in (
+                    ("API_AUTH_TOKEN", self.api_auth_token),
+                    ("ADMIN_API_TOKEN", self.admin_api_token),
+                    ("ADMIN_SECRETS_MASTER_KEY", self.admin_secrets_master_key),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    f"Production requires: {', '.join(missing)}."
+                )
 
 
 @lru_cache

@@ -124,6 +124,27 @@ def test_openalex_search_is_normalized_and_keeps_cursor():
     assert session.calls[0][1]["params"]["api_key"] == "key"
 
 
+def test_openalex_recovers_arxiv_id_from_locations():
+    work = openalex_work()
+    work["ids"].pop("arxiv")
+    work["locations"] = [
+        {
+            "landing_page_url": "http://arxiv.org/abs/1706.03762",
+            "pdf_url": "https://arxiv.org/pdf/1706.03762v5",
+        }
+    ]
+    service = DiscoveryService(
+        Settings(app_env="test"),
+        session=FakeSession(
+            [FakeResponse({"meta": {"count": 1}, "results": [work]})]
+        ),
+    )
+
+    result = service.search("openalex", "Attention Is All You Need")
+
+    assert result.items[0].arxiv_id == "1706.03762"
+
+
 def test_registered_provider_dispatches_search_and_resolve():
     session = FakeSession(
         [

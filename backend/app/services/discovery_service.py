@@ -450,10 +450,21 @@ class DiscoveryService:
         primary = value.get("primary_location") or value.get("best_oa_location") or {}
         source = primary.get("source") or {}
         candidates = self._openalex_candidates(value)
+        arxiv_id = self._identifier_value(ids.get("arxiv"), "/abs/")
+        if not arxiv_id:
+            arxiv_id = next(
+                (
+                    normalized
+                    for location in value.get("locations") or []
+                    for url in (location.get("landing_page_url"), location.get("pdf_url"))
+                    if (normalized := self._arxiv_query_id(url or ""))
+                ),
+                None,
+            )
         return DiscoveryPaper(
             external_id=str(value.get("id") or "").rsplit("/", 1)[-1],
             doi=self._normalize_doi(value.get("doi")),
-            arxiv_id=self._identifier_value(ids.get("arxiv"), "/abs/"),
+            arxiv_id=arxiv_id,
             pmid=self._identifier_value(ids.get("pmid"), "/"),
             pmcid=self._identifier_value(ids.get("pmcid"), "/"),
             title=value.get("display_name") or value.get("title"),

@@ -1,8 +1,13 @@
 import json
+from types import SimpleNamespace
 
 from app.core.config import Settings
 from app.services.mineru_service import MinerUService
-from app.services.mineru_structure_enhancer import MinerUNativeStructureEnhancer, NoopMinerUStructureEnhancer, StructureEnhancementInput
+from app.services.mineru_structure_enhancer import (
+    MinerUNativeStructureEnhancer,
+    NoopMinerUStructureEnhancer,
+    StructureEnhancementInput,
+)
 
 
 def test_nested_mineru_content_map_keeps_page_and_normalized_bbox(tmp_path):
@@ -46,9 +51,6 @@ def test_mineru_native_structure_enhancer_adds_only_anchored_metadata():
     for item in [*result.sections, *result.callouts, *result.citation_contexts, *result.references]:
         anchor = item.anchor
         assert text[anchor.char_start:anchor.char_end]
-from types import SimpleNamespace
-
-from app.services.mineru_service import MinerUService
 
 
 def test_cached_mineru_result_restores_parse_status_without_external_call(tmp_path):
@@ -67,3 +69,59 @@ def test_cached_mineru_result_restores_parse_status_without_external_call(tmp_pa
 
     assert result["skipped"] is True
     assert paper.parse_status == "succeeded"
+
+
+def test_poll_parse_once_checks_provider_only_once_without_sleep():
+    task = SimpleNamespace(
+        details={"provider": {"batch_id": "batch_1", "state": "pending"}},
+        progress=0,
+    )
+
+    class Db:
+        commits = 0
+
+        def commit(self):
+            self.commits += 1
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "code": 0,
+                "data": {
+                    "extract_result": [
+                        {
+                            "state": "running",
+                            "extract_progress": {
+                                "total_pages": 10,
+                                "extracted_pages": 3,
+                            },
+                        }
+                    ]
+                },
+            }
+
+    class Http:
+        calls = 0
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            return Response()
+
+    db = Db()
+    http = Http()
+    settings = SimpleNamespace(
+        mineru_api_token="token",
+        mineru_base_url="https://mineru.example",
+        storage_root=".",
+    )
+
+    result = MinerUService(db, settings, http).poll_parse_once(task)
+
+    assert result["state"] == "running"
+    assert http.calls == 1
+    assert db.commits == 2
+    assert task.details["provider"]["state"] == "running"
+    assert 0.2 < task.progress < 0.9

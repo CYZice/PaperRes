@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.core.config import ModelEndpointConfig, Settings
@@ -13,14 +15,24 @@ from app.services.model_gateway import ModelGateway, get_model_gateway, runtime_
 
 VECTOR_DIMENSION = 1024
 
+
 class EmbeddingIndexError(Exception):
     pass
+
 
 @dataclass(slots=True)
 class EmbeddingBuildResult:
     paper_id: str
     embedded_count: int
     skipped_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _EmbeddingTarget:
+    representation_id: str
+    text: str
+    text_hash: str
+
 
 class EmbeddingIndexService:
     def __init__(self, db: Session, settings: Settings, model_gateway: ModelGateway | None = None) -> None:
@@ -80,12 +92,22 @@ class EmbeddingIndexService:
             endpoint = endpoint.model_copy(update={"model": model_override})
         model = endpoint.model
         current = {item.representation_id: item for item in self.db.scalars(select(EvidenceEmbedding).where(EvidenceEmbedding.representation_id.in_([rep.representation_id for rep in reps]), EvidenceEmbedding.embedding_model == model)).all()}
-        targets = [rep for rep in reps if force or not self._fresh(current.get(rep.representation_id), rep)]
+        targets = [
+            _EmbeddingTarget(
+                representation_id=rep.representation_id,
+                text=rep.text,
+                text_hash=rep.text_hash,
+            )
+            for rep in reps
+            if force or not self._fresh(current.get(rep.representation_id), rep)
+        ]
         if not targets: return EmbeddingBuildResult(paper_id, 0, len(reps))
         total_batches = (len(targets) + self.settings.embedding_batch_size - 1) // self.settings.embedding_batch_size
+        self.db.commit()
         for offset in range(0, len(targets), self.settings.embedding_batch_size):
             if should_cancel:
                 should_cancel()
+                self.db.commit()
             batch = targets[offset : offset + self.settings.embedding_batch_size]
             caller = getattr(self.model_gateway, "embed_texts_for_endpoint", None)
             vectors = caller([rep.text for rep in batch], endpoint) if callable(caller) else self.model_gateway.embed_texts([rep.text for rep in batch])
@@ -94,9 +116,27 @@ class EmbeddingIndexService:
             if should_cancel:
                 should_cancel()
             for rep, vector in zip(batch, vectors, strict=True):
-                old = current.get(rep.representation_id)
-                if old: self.db.delete(old)
-                self.db.add(EvidenceEmbedding(representation_id=rep.representation_id, embedding_model=model, text_hash=rep.text_hash, embedding_dim=VECTOR_DIMENSION, status="success", embedding=vector, error_message=None))
+                values = {
+                    "representation_id": rep.representation_id,
+                    "embedding_model": model,
+                    "text_hash": rep.text_hash,
+                    "embedding_dim": VECTOR_DIMENSION,
+                    "status": "success",
+                    "embedding": vector,
+                    "error_message": None,
+                }
+                self.db.execute(
+                    insert(EvidenceEmbedding)
+                    .values(**values)
+                    .on_conflict_do_update(
+                        constraint="uq_evidence_embeddings_representation_model",
+                        set_={
+                            key: value
+                            for key, value in values.items()
+                            if key not in {"representation_id", "embedding_model"}
+                        },
+                    )
+                )
             self.db.commit()
             if on_progress:
                 on_progress(offset // self.settings.embedding_batch_size + 1, total_batches, offset + len(batch), len(targets))

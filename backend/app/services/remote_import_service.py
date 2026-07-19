@@ -135,6 +135,7 @@ class RemoteImportService:
         if existing:
             ingestion.merge_existing(existing, metadata, source)
             return RemoteImportResult(existing, True, None)
+        self.db.commit()
 
         details = dict(task.details or {})
         staging = dict(details.get("staging") or {})

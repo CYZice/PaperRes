@@ -13,6 +13,8 @@ from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
 from app.services.ingestion_service import IngestionService
+from app.services.pipeline_batch_service import PipelineBatchService
+from app.services.pipeline_service import reconcile_import_batch
 from app.services.task_queue import (
     dispatch_batch_window,
     enqueue_submitted_process,
@@ -30,6 +32,18 @@ class BatchImportService:
             items[0].get("preferred_source") or items[0].get("source") or "auto"
             if items else "auto"
         )
+        if self.settings.pipeline_v2_enabled:
+            service = PipelineBatchService(self.db)
+            batch = service.create_remote_batch(
+                source=f"remote:{first_source}" if items else "remote"
+            )
+            service.append_remote_items(batch, items)
+            batch.intake_closed = True
+            batch.expansion_status = "completed"
+            reconcile_import_batch(self.db, batch.batch_id)
+            self.db.commit()
+            return batch
+
         batch = ImportBatch(
             batch_id=new_id("batch"),
             source=f"remote:{first_source}" if items else "remote",

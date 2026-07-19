@@ -26,8 +26,11 @@ try {
     docker compose -p $project -f $compose up -d
     Wait-Services
     $env:RUN_REAL_INFRA_TESTS = "1"
+    $env:DATABASE_URL = "postgresql+psycopg://literature_test:literature_test@127.0.0.1:15433/literature_kb_test"
     Push-Location (Join-Path $root "backend")
     try {
+        python -m alembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "Alembic integration migration failed." }
         python -m pytest tests/integration/test_local_infrastructure.py -q -m integration
         if ($LASTEXITCODE -ne 0) { throw "Local integration pytest failed." }
     }
@@ -47,5 +50,6 @@ try {
 }
 finally {
     Remove-Item Env:RUN_REAL_INFRA_TESTS -ErrorAction SilentlyContinue
+    Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
     if (-not $KeepRunning) { docker compose -p $project -f $compose down -v }
 }

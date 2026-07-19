@@ -1557,6 +1557,17 @@ def ensure_maintenance_jobs() -> None:
         times=8760,
         interval=3600,
     )
+    settings = get_settings()
+    if settings.pipeline_v2_enabled:
+        from app.services.pipeline_dispatcher import dispatch_pipeline_once
+
+        _ensure_repeating_job(
+            connection,
+            "maintenance_pipeline_dispatcher",
+            dispatch_pipeline_once,
+            times=15768000,
+            interval=settings.pipeline_dispatch_interval_seconds,
+        )
 
 
 def _ensure_repeating_job(connection, job_id: str, function, *, times: int, interval: int) -> None:

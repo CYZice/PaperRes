@@ -105,12 +105,6 @@ class CoreProvider:
                     f'language.code:\"{value}\"' for value in filters["languages"]
                 ) + ")"
             )
-        if filters.get("publication_types"):
-            clauses.append(
-                "(" + " OR ".join(
-                    f'documentType:\"{value}\"' for value in filters["publication_types"]
-                ) + ")"
-            )
         limit = int(filters.get("page_size") or 25)
         payload = self.discovery._get_json(
             f"{CORE_BASE_URL}/search/works/",

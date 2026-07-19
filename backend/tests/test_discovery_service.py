@@ -154,7 +154,13 @@ def test_core_search_maps_metadata_candidates_and_offset_cursor():
         Settings(app_env="test", core_api_key="core-key"), session=session
     )
 
-    result = service.search("core", "CORE paper", page_size=1, cursor="*")
+    result = service.search(
+        "core",
+        "CORE paper",
+        page_size=1,
+        cursor="*",
+        publication_types=["article"],
+    )
 
     assert result.source == "core"
     assert result.next_cursor == "1"
@@ -162,6 +168,7 @@ def test_core_search_maps_metadata_candidates_and_offset_cursor():
     assert result.items[0].arxiv_id == "2401.00001"
     assert result.items[0].download_candidates[0].provider == "core"
     assert session.calls[0][1]["headers"]["Authorization"] == "Bearer core-key"
+    assert session.calls[0][1]["params"]["q"] == "(CORE paper)"
 
 
 def test_core_maps_oai_arxiv_id_and_rejects_insecure_candidates():

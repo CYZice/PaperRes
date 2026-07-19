@@ -164,6 +164,39 @@ def test_core_search_maps_metadata_candidates_and_offset_cursor():
     assert session.calls[0][1]["headers"]["Authorization"] == "Bearer core-key"
 
 
+def test_core_maps_oai_arxiv_id_and_rejects_insecure_candidates():
+    session = FakeSession(
+        [
+            FakeResponse(
+                {
+                    "id": 42873602,
+                    "title": "Attention Is All You Need",
+                    "identifiers": [
+                        {"identifier": "83868954", "type": "core_id"},
+                        {
+                            "identifier": "oai:arxiv.org:1706.03762",
+                            "type": "oai_id",
+                        },
+                    ],
+                    "oaiIds": ["oai:arxiv.org:1706.03762"],
+                    "downloadUrl": "https://core.ac.uk/download/83868954.pdf",
+                    "sourceFulltextUrls": ["http://arxiv.org/abs/1706.03762"],
+                }
+            )
+        ]
+    )
+    service = DiscoveryService(
+        Settings(app_env="test", core_api_key="core-key"), session=session
+    )
+
+    paper = service.resolve(source="core", external_id="42873602")
+
+    assert paper.arxiv_id == "1706.03762"
+    assert [item.url for item in paper.download_candidates] == [
+        "https://core.ac.uk/download/83868954.pdf"
+    ]
+
+
 def test_arxiv_atom_is_parsed_without_version_in_canonical_id():
     xml = b'''<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"
       xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"

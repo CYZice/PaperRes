@@ -487,6 +487,20 @@ class DiscoveryService:
     def _core_paper(self, value: dict) -> DiscoveryPaper:
         language = value.get("language")
         language_code = language.get("code") if isinstance(language, dict) else language
+        arxiv_values = [value.get("arxivId"), *(value.get("oaiIds") or [])]
+        for identifier in value.get("identifiers") or []:
+            if isinstance(identifier, dict):
+                arxiv_values.append(identifier.get("identifier"))
+        arxiv_id = None
+        for raw_value in arxiv_values:
+            if not raw_value:
+                continue
+            normalized = re.sub(
+                r"^oai:arxiv\.org:", "", str(raw_value).strip(), flags=re.IGNORECASE
+            )
+            arxiv_id = self._arxiv_query_id(normalized)
+            if arxiv_id:
+                break
         authors = []
         for author in value.get("authors") or []:
             name = author.get("name") if isinstance(author, dict) else str(author)
@@ -512,7 +526,7 @@ class DiscoveryService:
                 host_type="repository",
                 source_name="CORE",
             )
-            for url in urls if isinstance(url, str) and url.startswith(("http://", "https://"))
+            for url in urls if isinstance(url, str) and url.startswith("https://")
         ])
         publication_date = value.get("publishedDate") or value.get("datePublished")
         year = value.get("yearPublished") or value.get("year")
@@ -525,7 +539,7 @@ class DiscoveryService:
             source="core",
             external_id=str(value.get("id") or value.get("coreId") or ""),
             doi=self._normalize_doi(value.get("doi")),
-            arxiv_id=self._normalize_arxiv_id(value.get("arxivId")) if value.get("arxivId") else None,
+            arxiv_id=arxiv_id,
             title=value.get("title"),
             authors=authors,
             year=int(year) if year else None,

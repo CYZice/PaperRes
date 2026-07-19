@@ -223,7 +223,10 @@ discovery/search -> discovery/works/resolve -> discovery/downloads
 执行全进程每三秒一次的限流。`literature/imports` 接受多个 `{source, external_id}` 候选，
 未指定 `preferred_source` 时自动失败回退，指定后只尝试该来源。调用方不能提交任意下载 URL。
 远程解析与下载使用独立的 `literature-remote-import` 队列；生产环境默认两个 remote worker，
-因此慢下载不会占用 MinerU/embedding 的 ingest worker。`BATCH_ACTIVE_WINDOW` 只控制排队窗口。
+Pipeline V2 进一步把 Parse、Content、Embedding 与 Index 拆到独立队列。V2 通过
+`PIPELINE_V2_ENABLED` 灰度启用；启用后 MinerU 等待采用短轮询任务，不再长期占用 worker，
+Embedding API 变慢也不会阻塞解析或本地索引。生产默认 remote、parse、content、embedding
+各两个 worker，index 一个；`BATCH_ACTIVE_WINDOW` 只用于兼容 V1。
 
 ## 7. 开发 agent 时建议先看哪里
 

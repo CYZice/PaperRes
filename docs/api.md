@@ -2193,8 +2193,9 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 
 ### `POST /api/v1/literature/imports`
 
-提交 1–50 个 OpenAlex ID。接口不接受 PDF URL、COS key 或任意下载地址；worker 会重新解析
-来源和许可证。`confirmation_required` 的结果必须设置 `license_acknowledged=true`。
+提交 1–50 个 OpenAlex、CORE 或 arXiv 来源选项。接口不接受 PDF URL、COS key 或任意
+下载地址；worker 会重新解析来源和许可证。`confirmation_required` 的结果必须设置
+`license_acknowledged=true`。
 
 ```json
 {
@@ -2214,6 +2215,39 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 `POST /api/v1/import-batches/{batch_id}/retry-failed`。任务阶段依次为 resolve、下载、暂存、
 登记、完整处理和 ready。COS 已暂存但后续失败时，重试会直接回读 staged key；本地 PDF 已登记
 但模型失败时，重试只恢复处理，不重新下载。
+
+Pipeline V2 开启后，大型批次使用分块入口，避免单个 HTTP 请求和数据库事务承载全部项目：
+
+```text
+POST /api/v1/import-batches
+POST /api/v1/import-batches/{batch_id}/items
+POST /api/v1/import-batches/{batch_id}/finalize
+POST /api/v1/import-batches/manifests
+GET  /api/v1/import-batches/{batch_id}/items?cursor=...&limit=100
+GET  /api/v1/tasks/{task_id}/stages
+```
+
+创建批次时可设置 `source` 和 `priority`；追加接口每次接受 1–5000 个与
+`literature/imports` 相同的 item，并按规范 JSON 的 SHA-256 幂等去重。调用方可以连续追加
+多个分块，最后调用 `finalize` 关闭 intake。明细接口按 `item_id` 使用 cursor 分页，单页
+上限 500；批次摘要只内联前 100 项并通过 `next_cursor` 指示还有更多结果。
+也可以用 multipart 上传 UTF-8 `.jsonl` 或 `.csv` manifest；服务器先持久化文件，再由
+Dispatcher 每轮最多展开 `PIPELINE_EXPAND_CHUNK_SIZE` 条，因此上传请求不会创建大型数据库
+事务。JSONL 每行是一个 `LiteratureImportItem`；CSV 的 `options` 列使用 JSON 数组文本。
+无效行会作为独立 failed item 记录，不会阻断其余行。
+
+Pipeline V2 的固定阶段顺序为：
+
+```text
+remote_import → parse → evidence → resource_context → vectorize → index
+```
+
+MinerU 的 `submit/poll/finalize` 是短任务；等待外部解析时不会占用 parse worker。Embedding
+API 只在 `vectorize` 阶段调用，`index` 阶段只执行本地数据库索引。Pipeline V2 尚未启用时，
+创建大型批次返回 `PIPELINE_V2_DISABLED`，原有 1–50 项接口继续可用。
+
+管理员接口提供 `/api/v1/admin/pipeline/overview`、`/pipelines`、阶段时间线、阶段级 retry、
+cancel 和 reconcile。响应只包含运维状态，不返回 API key、签名下载 URL 或内部 run token。
 
 四层存储边界如下：
 

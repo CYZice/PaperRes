@@ -120,11 +120,16 @@ uv run python -m app.worker --role ingest
 uv run python -m app.worker --role maintenance
 uv run python -m app.worker --role remote
 uv run python -m app.worker --role remote
+uv run python -m app.worker --role parse
+uv run python -m app.worker --role content
+uv run python -m app.worker --role embedding
+uv run python -m app.worker --role index
 ```
 
 以上每条 worker 命令需要在独立窗口运行。Windows 上 worker 使用一次只处理一个 job 的
 `SimpleWorker`，所以两个 remote 进程才能并行下载两篇论文。`BATCH_ACTIVE_WINDOW`
-只控制批次中提前排队的数量，不会增加 worker 并发。
+只控制 V1 批次中提前排队的数量，不会增加 worker 并发。Pipeline V2 开启后，MinerU
+解析、Evidence/资源处理、Embedding API 和本地索引由后四个角色形成有界流水线。
 
 ## 4. 启动验证与接口发现
 

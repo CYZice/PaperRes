@@ -509,6 +509,7 @@ def complete_stage_and_schedule_successors(
             was_succeeded = item.status == "succeeded"
             item.pipeline_task_id = root.task_id
             item.current_stage = root.stage
+            item.details = {**(item.details or {}), "stage": root.stage}
             item.pipeline_version = root.pipeline_version
             item.status = "succeeded" if root.status == "succeeded" else "running"
             item.finished_at = completed_at if root.status == "succeeded" else None
@@ -649,6 +650,7 @@ def complete_stage_and_skip_remaining(
             was_succeeded = item.status == "succeeded"
             item.status = "succeeded"
             item.current_stage = "succeeded"
+            item.details = {**(item.details or {}), "stage": "succeeded"}
             item.finished_at = completed_at
             if not was_succeeded and root.batch_id:
                 reconcile_import_batch(db, root.batch_id)
@@ -785,6 +787,7 @@ def retry_pipeline_from_stage(
             was_failed = item.status == "failed"
             item.status = "pending"
             item.current_stage = target.operation
+            item.details = {**(item.details or {}), "stage": target.operation}
             item.error_message = None
             item.finished_at = None
             if was_failed and root.batch_id:
@@ -839,6 +842,7 @@ def request_pipeline_cancel(
         if item:
             item.status = root.status
             item.current_stage = root.stage
+            item.details = {**(item.details or {}), "stage": root.stage}
             item.finished_at = None if running else cancelled_at
             if root.batch_id:
                 reconcile_import_batch(db, root.batch_id)
@@ -881,6 +885,7 @@ def cancel_owned_stage_and_root(
         if item:
             item.status = "cancelled"
             item.current_stage = "cancelled"
+            item.details = {**(item.details or {}), "stage": "cancelled"}
             item.finished_at = cancelled_at
             if root.batch_id:
                 reconcile_import_batch(db, root.batch_id)
@@ -948,6 +953,7 @@ def reconcile_pipeline_root(db, root_task_id: str) -> PaperTask:
         if item:
             item.status = root.status
             item.current_stage = root.stage
+            item.details = {**(item.details or {}), "stage": root.stage}
             item.error_message = root.error_message
             item.finished_at = (
                 root.finished_at

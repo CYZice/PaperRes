@@ -129,8 +129,17 @@ def test_completing_evidence_creates_only_resource_context():
         paper_id="paper_1",
         initial_stage="evidence",
         provider="local",
+        batch_item_id="item_1",
     )
     task.run_token = "run_1"
+    item = ImportBatchItem(
+        item_id="item_1",
+        batch_id="batch_1",
+        source_key="source_1",
+        status="running",
+        current_stage="evidence",
+        details={"stage": "evidence"},
+    )
     added = []
     scalar_rows = [task, root]
 
@@ -148,6 +157,10 @@ def test_completing_evidence_creates_only_resource_context():
         def add(self, row):
             added.append(row)
 
+        @staticmethod
+        def get(_model, _key):
+            return item
+
     successors = complete_stage_and_schedule_successors(
         Db(), task_id=task.task_id, run_token="run_1"
     )
@@ -157,6 +170,8 @@ def test_completing_evidence_creates_only_resource_context():
     assert added == successors
     assert root.stage == "resource_context"
     assert root.status == "running"
+    assert item.current_stage == "resource_context"
+    assert item.details["stage"] == "resource_context"
 
 
 def test_duplicate_ready_skips_every_remaining_stage():
@@ -164,8 +179,17 @@ def test_duplicate_ready_skips_every_remaining_stage():
         paper_id="paper_1",
         initial_stage="remote_import",
         provider="core",
+        batch_item_id="item_1",
     )
     task.run_token = "run_1"
+    item = ImportBatchItem(
+        item_id="item_1",
+        batch_id="batch_1",
+        source_key="source_1",
+        status="running",
+        current_stage="remote_import",
+        details={"stage": "remote_import"},
+    )
     added = []
     scalar_rows = [task, root]
 
@@ -183,6 +207,10 @@ def test_duplicate_ready_skips_every_remaining_stage():
         def add(self, row):
             added.append(row)
 
+        @staticmethod
+        def get(_model, _key):
+            return item
+
     skipped = complete_stage_and_skip_remaining(
         Db(), task_id=task.task_id, run_token="run_1"
     )
@@ -198,6 +226,8 @@ def test_duplicate_ready_skips_every_remaining_stage():
     assert added == skipped
     assert root.status == "succeeded"
     assert root.progress == 1.0
+    assert item.current_stage == "succeeded"
+    assert item.details["stage"] == "succeeded"
 
 
 def test_retry_reuses_stage_row_with_a_new_generation():
@@ -205,8 +235,17 @@ def test_retry_reuses_stage_row_with_a_new_generation():
         paper_id=None,
         initial_stage="remote_import",
         provider="core",
+        batch_item_id="item_1",
     )
     task.status = "failed"
+    item = ImportBatchItem(
+        item_id="item_1",
+        batch_id="batch_1",
+        source_key="source_1",
+        status="failed",
+        current_stage="remote_import",
+        details={"stage": "failed"},
+    )
     scalar_rows = [task, root]
 
     class Rows:
@@ -220,6 +259,10 @@ def test_retry_reuses_stage_row_with_a_new_generation():
         def scalars(self, _statement):
             return Rows()
 
+        @staticmethod
+        def get(_model, _key):
+            return item
+
     retried = retry_pipeline_from_stage(Db(), task_id=task.task_id)
 
     assert retried.pipeline_generation == 2
@@ -227,6 +270,8 @@ def test_retry_reuses_stage_row_with_a_new_generation():
     assert task.status == "pending"
     assert task.delivery_status == "pending"
     assert task.idempotency_key.endswith(":2:remote_import")
+    assert item.current_stage == "remote_import"
+    assert item.details["stage"] == "remote_import"
 
 
 def test_cancel_pending_pipeline_does_not_wait_for_a_worker():

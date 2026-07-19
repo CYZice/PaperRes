@@ -630,6 +630,7 @@ class ImportBatchItemResponse(BaseModel):
     paper_id: str | None = None
     task_id: str | None = None
     status: str
+    current_stage: str | None = None
     attempts: int
     error_message: str | None = None
     details: dict = Field(default_factory=dict)

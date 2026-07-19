@@ -366,6 +366,7 @@ def _import_batch_item_payload(item: ImportBatchItem) -> dict:
         "paper_id": item.paper_id,
         "task_id": item.pipeline_task_id or (item.details or {}).get("task_id"),
         "status": item.status,
+        "current_stage": item.current_stage,
         "attempts": item.attempts,
         "error_message": item.error_message,
         "details": item.details or {},

@@ -572,6 +572,7 @@ def fail_stage_and_root(
             item.current_stage = task.operation
             item.error_message = error_message
             item.finished_at = failed_at
+            item.details = {**(item.details or {}), "stage": task.operation}
             if not was_failed and root.batch_id:
                 reconcile_import_batch(db, root.batch_id)
 

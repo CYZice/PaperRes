@@ -116,3 +116,5 @@ def test_pipeline_v2_batch_contract_supports_chunked_intake_and_pagination() -> 
     assert append["properties"]["items"]["maxItems"] == 5000
     response = schema["components"]["schemas"]["ImportBatchResponse"]["properties"]
     assert "next_cursor" in response
+    item = schema["components"]["schemas"]["ImportBatchItemResponse"]["properties"]
+    assert "current_stage" in item

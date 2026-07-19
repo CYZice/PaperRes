@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from app.models.import_batch import ImportBatch
+from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.services.pipeline_service import (
     PIPELINE_QUEUE_BY_STAGE,
     PipelineInvariantError,
@@ -11,6 +11,7 @@ from app.services.pipeline_service import (
     complete_stage_and_schedule_successors,
     complete_stage_and_skip_remaining,
     dependencies_satisfied,
+    fail_stage_and_root,
     new_pipeline_tasks,
     pipeline_progress,
     ready_successors,
@@ -272,6 +273,46 @@ def test_stale_pipeline_generation_cannot_commit_results():
         complete_stage_and_schedule_successors(
             Db(), task_id=task.task_id, run_token="run_1"
         )
+
+
+def test_failed_stage_updates_batch_item_stage_details():
+    root, task = new_pipeline_tasks(
+        paper_id="paper_1",
+        initial_stage="evidence",
+        provider="local",
+        batch_item_id="item_1",
+    )
+    task.run_token = "run_1"
+    item = ImportBatchItem(
+        item_id="item_1",
+        batch_id="batch_1",
+        source_key="source_1",
+        status="running",
+        current_stage="evidence",
+        details={"stage": "remote_import"},
+    )
+    scalar_rows = [task, root]
+
+    class Db:
+        def scalar(self, _statement):
+            return scalar_rows.pop(0)
+
+        @staticmethod
+        def get(_model, _key):
+            return item
+
+    fail_stage_and_root(
+        Db(),
+        task_id=task.task_id,
+        run_token="run_1",
+        error_code="CONTENT_BUILD_FAILED",
+        error_domain="internal",
+        error_message="failed",
+    )
+
+    assert item.status == "failed"
+    assert item.current_stage == "evidence"
+    assert item.details["stage"] == "evidence"
 
 
 def test_batch_reconciliation_counts_cancelled_items_without_losing_successes():

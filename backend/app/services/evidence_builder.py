@@ -470,6 +470,7 @@ class EvidenceBuilderService:
                 )
             )
         self.db.add_all(references)
+        self.db.flush()
         by_order = {item.order_index: item.reference_id for item in references}
         for item in structure.get("citation_contexts") or []:
             source_id = str(item.get("source_block_id") or "")

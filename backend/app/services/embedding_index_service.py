@@ -99,7 +99,8 @@ class EmbeddingIndexService:
                 text_hash=rep.text_hash,
             )
             for rep in reps
-            if force or not self._fresh(current.get(rep.representation_id), rep)
+            if rep.text.strip()
+            and (force or not self._fresh(current.get(rep.representation_id), rep))
         ]
         if not targets: return EmbeddingBuildResult(paper_id, 0, len(reps))
         total_batches = (len(targets) + self.settings.embedding_batch_size - 1) // self.settings.embedding_batch_size

@@ -131,6 +131,37 @@ def test_embedding_index_commits_each_completed_batch_and_reports_progress():
     assert progress == [(1, 2, 1, 2), (2, 2, 2, 2)]
 
 
+def test_embedding_index_skips_blank_representations():
+    embedded = []
+
+    class Db:
+        def scalars(self, _statement):
+            return Result()
+
+        def execute(self, _statement):
+            pass
+
+        def commit(self):
+            pass
+
+    class Gateway(ConfiguredGateway):
+        def embed_texts(self, texts):
+            embedded.extend(texts)
+            return super().embed_texts(texts)
+
+    service = EmbeddingIndexService(Db(), Settings(app_env="test"), Gateway())
+    reps = [
+        SimpleNamespace(representation_id="repr_blank", text=" \n ", text_hash="blank"),
+        SimpleNamespace(representation_id="repr_text", text="quote", text_hash="text"),
+    ]
+
+    result = service._embed(reps, "paper_1", False)
+
+    assert embedded == ["quote"]
+    assert result.embedded_count == 1
+    assert result.skipped_count == 1
+
+
 def test_dense_retrieval_filters_by_configured_embedding_model():
     class Db:
         statement = None

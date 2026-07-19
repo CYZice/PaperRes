@@ -368,7 +368,7 @@ class EvidenceBuilderService:
             text_hash=self._hash(text),
             status="success",
             is_active=True,
-            indexable=not unit.exclude_from_retrieval,
+            indexable=bool(text.strip()) and not unit.exclude_from_retrieval,
             error_message=None,
             representation_metadata={
                 "source": "mineru_content_map",

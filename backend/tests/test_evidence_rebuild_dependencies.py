@@ -67,3 +67,15 @@ def test_structure_flushes_references_before_citation_contexts():
     )
 
     assert calls == [("references", 1), ("flush", None), ("context", None)]
+
+
+def test_blank_weak_representation_is_not_indexable():
+    service = EvidenceBuilderService(SimpleNamespace(), SimpleNamespace(storage_root="."))
+    unit = SimpleNamespace(
+        evidence_id="ev_blank",
+        exclude_from_retrieval=False,
+    )
+
+    representation = service._representation(unit, " \n ")
+
+    assert representation.indexable is False

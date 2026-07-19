@@ -579,7 +579,7 @@ class DiscoveryService:
                 ARXIV_API_URL,
                 params=params,
                 headers={"User-Agent": self.settings.discovery_user_agent},
-                timeout=(min(1, timeout_seconds), timeout_seconds),
+                timeout=(min(5, timeout_seconds), timeout_seconds),
             )
         except requests.RequestException as exc:
             error = DiscoveryError(

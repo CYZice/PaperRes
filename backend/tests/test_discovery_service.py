@@ -266,7 +266,7 @@ def test_arxiv_rate_lease_covers_request_then_keeps_three_second_cooldown(monkey
     service.search("arxiv", "rate lease")
 
     assert client.set_calls[0][1]["ex"] == 11
-    assert service.session.calls[0][1]["timeout"] == (1, 8.0)
+    assert service.session.calls[0][1]["timeout"] == (5, 8.0)
     assert client.expire_calls == [("discovery:rate:arxiv", 3)]
 
 
@@ -302,7 +302,7 @@ def test_arxiv_resolve_keeps_the_longer_request_timeout(monkeypatch):
     service._arxiv_response({"id_list": "2401.00001", "max_results": 1})
 
     assert client.set_calls[0][1]["ex"] == 12
-    assert service.session.calls[0][1]["timeout"] == (1, 9.0)
+    assert service.session.calls[0][1]["timeout"] == (5, 9.0)
 
 
 @pytest.mark.parametrize(

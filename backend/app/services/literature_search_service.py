@@ -32,6 +32,7 @@ from app.services.paper_search_service import (
 )
 
 logger = logging.getLogger(__name__)
+REMOTE_FETCH_LIMITS = {"openalex": 10, "core": 2, "arxiv": 1}
 
 
 @dataclass(slots=True)
@@ -235,14 +236,17 @@ class LiteratureSearchService:
             }
         try:
             search = getattr(self.discovery, "search", None)
-            result = (search(source, request.query, page_size=min(100, request.page_size * 2), cursor=cursor,
+            remote_page_size = min(
+                REMOTE_FETCH_LIMITS.get(source, 10), request.page_size
+            )
+            result = (search(source, request.query, page_size=remote_page_size, cursor=cursor,
                 year_from=request.filters.year_from, year_to=request.filters.year_to,
                 open_access_only=request.filters.open_access_only,
                 publication_types=request.filters.publication_types or None,
                 languages=request.filters.language or None)
                 if search else self.discovery.search_openalex(
                 request.query,
-                page_size=min(100, request.page_size * 2),
+                page_size=remote_page_size,
                 cursor=cursor,
                 year_from=request.filters.year_from,
                 year_to=request.filters.year_to,

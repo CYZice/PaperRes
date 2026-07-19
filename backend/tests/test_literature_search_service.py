@@ -177,6 +177,42 @@ def test_provider_ranks_are_independent_and_exact_title_wins():
     assert hits[0].origins == [{"source": "arxiv", "id": "1706.03762"}]
 
 
+def test_remote_provider_fetch_uses_source_specific_caps():
+    class Discovery:
+        def __init__(self):
+            self.page_sizes = []
+
+        def search(self, source, *_args, **kwargs):
+            self.page_sizes.append((source, kwargs["page_size"]))
+            return DiscoverySearchResponse(source=source, items=[], total=0)
+
+    discovery = Discovery()
+    service = LiteratureSearchService(
+        FakeDb(),
+        Settings(app_env="test"),
+        discovery=discovery,
+        redis_client=FakeRedis(),
+    )
+
+    service._remote_page(
+        LiteratureSearchRequest(query="paper", sources=["core"], page_size=20),
+        "core",
+        "*",
+    )
+    service._remote_page(
+        LiteratureSearchRequest(query="paper", sources=["arxiv"], page_size=20),
+        "arxiv",
+        "*",
+    )
+    service._remote_page(
+        LiteratureSearchRequest(query="paper", sources=["openalex"], page_size=20),
+        "openalex",
+        "*",
+    )
+
+    assert discovery.page_sizes == [("core", 2), ("arxiv", 1), ("openalex", 10)]
+
+
 def test_federated_pagination_replays_cached_provider_pages_without_losing_hits():
     class Discovery:
         def search(self, source, *_args, **_kwargs):

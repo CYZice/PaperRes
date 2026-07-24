@@ -9,7 +9,7 @@ from app.services import discovery_service
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
-from app.services.remote_import_service import RemoteImportService
+from app.services.remote_fetch_service import RemoteFetchService
 
 
 class FakeResponse:
@@ -27,7 +27,7 @@ class FakeResponse:
         yield self.content
 
     def close(self):
-        pass
+        self.closed = True
 
 
 class FakeSession:
@@ -324,6 +324,41 @@ def test_arxiv_resolve_keeps_the_longer_request_timeout(monkeypatch):
 
     assert client.set_calls[0][1]["ex"] == 12
     assert service.session.calls[0][1]["timeout"] == (5, 9.0)
+
+
+def test_arxiv_resolve_falls_back_to_official_abstract_metadata(monkeypatch):
+    html = b"""<html><head>
+      <meta name="citation_title" content="Robust pretraining" />
+      <meta name="citation_author" content="Ada Author" />
+      <meta name="citation_author" content="Grace Researcher" />
+      <meta name="citation_date" content="2019/07/26" />
+      <meta name="citation_pdf_url" content="https://arxiv.org/pdf/1907.11692" />
+      <meta name="description" content="Abstract text" />
+    </head></html>"""
+    response = FakeResponse(content=html)
+    response.encoding = "utf-8"
+    service = DiscoveryService(Settings(app_env="test"), session=FakeSession([response]))
+    monkeypatch.setattr(
+        service,
+        "_arxiv_response",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            discovery_service.DiscoveryError(
+                "UPSTREAM_RATE_LIMITED", "limited", 503, retryable=True
+            )
+        ),
+    )
+
+    paper = service.resolve(source="arxiv", external_id="1907.11692")
+
+    assert paper.title == "Robust pretraining"
+    assert paper.publication_date.isoformat() == "2019-07-26"
+    assert [author["name"] for author in paper.authors] == [
+        "Ada Author",
+        "Grace Researcher",
+    ]
+    assert paper.download_candidates[0].url == "https://arxiv.org/pdf/1907.11692"
+    assert paper.warnings == ["arXiv Atom API unavailable: UPSTREAM_RATE_LIMITED"]
+    assert response.closed is True
 
 
 @pytest.mark.parametrize(
@@ -650,9 +685,9 @@ def test_import_candidates_include_unknown_and_restricted_without_acknowledgemen
     assert {candidate.access for candidate in selected} == {"unknown", "restricted"}
 
 
-def test_remote_import_does_not_persist_source_url_query_or_fragment():
+def test_remote_fetch_does_not_persist_source_url_query_or_fragment():
     assert (
-        RemoteImportService._clean_url(
+        RemoteFetchService.clean_url(
             "https://repository.example/paper?signature=secret#download"
         )
         == "https://repository.example/paper"

@@ -249,7 +249,9 @@ class MinerUService:
         document = DocumentStructureFusionService(parsed_dir).build()
         text_parts, mapping, offset = [], [], 0
         for order, block in enumerate(document.blocks):
-            text = block.content.strip()
+            # PostgreSQL text/JSON values cannot contain NUL even though MinerU
+            # may preserve it from malformed PDF font streams.
+            text = block.content.replace("\x00", "").strip()
             if not text:
                 continue
             if text_parts:

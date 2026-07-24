@@ -29,6 +29,22 @@ def test_nested_mineru_content_map_keeps_page_and_normalized_bbox(tmp_path):
     assert payload["blocks"][1]["normalized_bbox"] == [0.1, 0.2, 0.9, 0.3]
 
 
+def test_mineru_content_removes_postgres_incompatible_nul_bytes(tmp_path):
+    parsed = tmp_path / "parsed" / "paper_nul"
+    parsed.mkdir(parents=True)
+    (parsed / "sample_content_list.json").write_text(
+        json.dumps([{"type": "text", "text": "hello\u0000 world"}]),
+        encoding="utf-8",
+    )
+
+    service = MinerUService(None, Settings(storage_root=str(tmp_path)))
+    _, map_key, text = service._build_content("paper_nul", parsed)
+    payload = json.loads((tmp_path / map_key).read_text(encoding="utf-8"))
+
+    assert text == "hello world"
+    assert "\x00" not in payload["blocks"][0]["content"]
+
+
 def test_noop_structure_enhancer_preserves_canonical_anchors():
     source = StructureEnhancementInput("paper", "text", {"blocks": [{"char_start": 0, "char_end": 4, "content": "text"}]}, {}, ())
     assert NoopMinerUStructureEnhancer().enhance(source).sections == []

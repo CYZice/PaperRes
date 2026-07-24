@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Protocol
 from urllib.parse import quote, urlsplit, urlunsplit
 from xml.etree import ElementTree
@@ -28,6 +29,21 @@ OPENALEX_BASE_URL = "https://api.openalex.org"
 CORE_BASE_URL = "https://api.core.ac.uk/v3"
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 UNPAYWALL_BASE_URL = "https://api.unpaywall.org/v2"
+
+
+class _MetaTagParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.values: dict[str, list[str]] = {}
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag.lower() != "meta":
+            return
+        values = {str(key).lower(): value for key, value in attrs if value is not None}
+        name = str(values.get("name") or values.get("property") or "").lower()
+        content = str(values.get("content") or "").strip()
+        if name and content:
+            self.values.setdefault(name, []).append(content)
 
 
 class DiscoveryError(RuntimeError):
@@ -197,9 +213,15 @@ class ArxivProvider:
     def resolve(self, *, external_id: str | None = None, doi: str | None = None) -> DiscoveryPaper:
         if doi and not external_id:
             raise DiscoveryError("INVALID_IDENTIFIER", "arXiv resolve requires an arXiv ID.", 400)
-        result = self.discovery._arxiv_response(
-            {"id_list": self.discovery._normalize_arxiv_id(external_id or ""), "max_results": 1}
-        )
+        arxiv_id = self.discovery._normalize_arxiv_id(external_id or "")
+        try:
+            result = self.discovery._arxiv_response(
+                {"id_list": arxiv_id, "max_results": 1}
+            )
+        except DiscoveryError as exc:
+            if not exc.retryable:
+                raise
+            return self.discovery._resolve_arxiv_html(arxiv_id, warning=exc.code)
         if not result.items:
             raise DiscoveryError("EXTERNAL_WORK_NOT_FOUND", "arXiv work not found.", 404)
         return result.items[0]
@@ -630,6 +652,99 @@ class DiscoveryService:
             venue=text("arxiv:journal_ref") or (primary.attrib.get("term") if primary is not None else "arXiv"),
             abstract=text("atom:summary"), open_access=True, oa_status="green",
             landing_page_url=landing_url, download_candidates=candidates,
+        )
+
+    def _resolve_arxiv_html(self, arxiv_id: str, *, warning: str) -> DiscoveryPaper:
+        landing_url = f"https://arxiv.org/abs/{quote(arxiv_id, safe='.') }"
+        try:
+            response = self.session.get(
+                landing_url,
+                headers={"User-Agent": self.settings.discovery_user_agent},
+                timeout=(5, self.settings.discovery_request_timeout_seconds),
+            )
+        except requests.RequestException as exc:
+            raise DiscoveryError(
+                "UPSTREAM_UNAVAILABLE",
+                "arXiv abstract page request failed.",
+                503,
+                retryable=True,
+            ) from exc
+        status_code = response.status_code
+        encoding = getattr(response, "encoding", None) or "utf-8"
+        content = response.content
+        response.close()
+        if status_code == 404:
+            raise DiscoveryError("EXTERNAL_WORK_NOT_FOUND", "arXiv work not found.", 404)
+        if status_code >= 400:
+            raise DiscoveryError(
+                "UPSTREAM_ERROR",
+                f"arXiv abstract page returned HTTP {status_code}.",
+                502,
+                retryable=status_code >= 500 or status_code == 429,
+            )
+        parser = _MetaTagParser()
+        try:
+            parser.feed(content.decode(encoding, errors="replace"))
+        except (UnicodeError, ValueError) as exc:
+            raise DiscoveryError(
+                "UPSTREAM_INVALID_RESPONSE",
+                "arXiv abstract page returned invalid HTML.",
+                502,
+                retryable=True,
+            ) from exc
+        values = parser.values
+        title = next(iter(values.get("citation_title") or []), None)
+        pdf_url = next(iter(values.get("citation_pdf_url") or []), None)
+        if not title or not pdf_url:
+            raise DiscoveryError(
+                "UPSTREAM_INVALID_RESPONSE",
+                "arXiv abstract page is missing citation metadata.",
+                502,
+                retryable=True,
+            )
+        date_value = next(iter(values.get("citation_date") or []), None)
+        publication_date = None
+        if date_value:
+            for pattern in ("%Y/%m/%d", "%Y-%m-%d", "%Y/%m", "%Y-%m"):
+                try:
+                    parsed = datetime.strptime(date_value, pattern)
+                    publication_date = date(parsed.year, parsed.month, parsed.day)
+                    break
+                except ValueError:
+                    continue
+        doi_value = next(iter(values.get("citation_doi") or []), None)
+        return DiscoveryPaper(
+            source="arxiv",
+            external_id=arxiv_id,
+            doi=self._normalize_doi(doi_value),
+            arxiv_id=arxiv_id,
+            title=" ".join(title.split()),
+            authors=[
+                {"name": " ".join(author.split()), "orcid": None}
+                for author in values.get("citation_author") or []
+            ],
+            year=publication_date.year if publication_date else None,
+            publication_date=publication_date,
+            publication_type="preprint",
+            venue="arXiv",
+            abstract=next(iter(values.get("description") or []), None),
+            open_access=True,
+            oa_status="green",
+            landing_page_url=landing_url,
+            download_candidates=[
+                DiscoveryDownloadCandidate(
+                    provider="arxiv",
+                    url=pdf_url,
+                    landing_page_url=landing_url,
+                    version="submittedVersion",
+                    license=None,
+                    access="unknown",
+                    is_oa=True,
+                    host_type="repository",
+                    source_name="arXiv",
+                )
+            ],
+            warnings=[f"arXiv Atom API unavailable: {warning}"],
         )
 
     def _openalex_candidates(self, work: dict) -> list[DiscoveryDownloadCandidate]:

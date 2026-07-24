@@ -202,12 +202,17 @@ function App() {
         if (["queued", "running"].includes(latest.status)) latest = await api("POST", `/api/v1/tasks/${pipeline.taskId}/refresh`, { body: {} });
         if (stopped) return;
         setTask(latest);
+        if (latest.paper_id && !pipeline.paperId) {
+          setPipeline((current: any) => current ? { ...current, paperId: latest.paper_id } : current);
+          const detail = await api("GET", `/api/v1/papers/${latest.paper_id}`);
+          if (!stopped) void openPaper(detail, "pipeline");
+        }
         if (["succeeded", "completed"].includes(latest.status)) { void loadPapers(1); void refreshOverview(); }
       } catch (error) { if (!stopped) setNotice(`Pipeline monitoring failed: ${message(error)}`); }
     };
     void poll(); const id = window.setInterval(() => void poll(), 7000);
     return () => { stopped = true; window.clearInterval(id); };
-  }, [api, loadPapers, pipeline, refreshOverview]);
+  }, [api, loadPapers, openPaper, pipeline, refreshOverview]);
 
   const toggleCustom = (paperId: string) => setCustom((ids) => ids.includes(paperId) ? ids.filter((id) => id !== paperId) : [...ids, paperId]);
   const scopeIds = useMemo(() => scope === "selected" ? (paper ? [paper.paper_id] : []) : scope === "custom" ? custom : [], [custom, paper, scope]);
@@ -217,10 +222,8 @@ function App() {
       const form = new FormData(); form.set("file", file); if (title.trim()) form.set("title", title.trim());
       const ingested = await api("POST", "/api/v1/papers", { form });
       const processing = ingested.task;
-      const paperId = ingested.paper.paper_id;
-      setPipeline({ taskId: processing.task_id, paperId, operation: processing.operation }); setTask(processing); setShowUpload(false);
-      setNotice(ingested.task?.details?.result?.duplicate ? `${file.name} is already in the library.` : `Uploaded ${file.name}; automatic processing has started.`); void loadPapers(1);
-      const detail = await api("GET", `/api/v1/papers/${paperId}`); void openPaper(detail, "pipeline");
+      setPipeline({ taskId: processing.task_id, batchId: ingested.batch_id, itemId: ingested.item_id, operation: processing.operation }); setTask(processing); setShowUpload(false);
+      setNotice(`Uploaded ${file.name}; registration and processing have started.`);
     } catch (error) { setNotice(`Upload failed: ${message(error)}`); }
     finally { setBusy(""); }
   };

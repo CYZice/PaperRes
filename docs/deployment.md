@@ -27,30 +27,28 @@ docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 ```
 
 `docker context show` 应输出 `rootless`。启动时 API 会自动执行数据库迁移；各角色 worker
-会等 API 健康后再启动，`worker-remote` 默认启动两个副本；Pipeline V2 另有 parse、
-content、embedding、index 四个独立 worker。首次发布 V2 骨架时保持
-`PIPELINE_V2_ENABLED=false`，确认迁移、worker 和 dispatcher 健康后再灰度打开。
+会等 API 健康后再启动，`worker-remote` 默认启动两个副本；Pipeline 另有 ingest、parse、
+content、embedding、index 五类独立 worker。部署前保持 `PIPELINE_ENABLED=false`，
+确认迁移、worker 和 dispatcher 健康后再打开。
 初始副本数为 remote、parse、content、embedding 各 2 个，interactive、maintenance、
-index 各 1 个；ingest 在 V1 兼容期保留 1 个。
+index 和 ingest 各 1 个。
 
-切换开关前，在 API 容器中预览遗留 V1 `process` 任务：
-
-```bash
-docker compose -f docker-compose.prod.yml exec api \
-  python scripts/migrate_pipeline_v1.py
-```
-
-先让 V1 running、远程导入和共享多个 batch item 的旧任务自然 drain。确认预览只剩可转换的
-queued/retrying 任务后，在停机窗口执行：
+升级到 Import Pipeline V3 前，先暂停新导入并确认旧版活动任务已经排空：
 
 ```bash
-docker compose -f docker-compose.prod.yml exec api \
-  python scripts/migrate_pipeline_v1.py --apply
+docker compose -f docker-compose.prod.yml exec db \
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
+  "select task_id, operation, status from paper_tasks where pipeline_version = 2 and status in ('queued','running','retrying');"
 ```
 
-只有明确决定中断仍在运行的 V1 任务时才附加 `--interrupt-running`。迁移命令默认只读；
-`--apply` 会把旧任务标记为 superseded（或 interrupted），并从最后一个已持久化阶段创建 V2
-root/stage。执行后再设置 `PIPELINE_V2_ENABLED=true` 并重建启动服务。
+查询结果为空后，在停机窗口执行迁移并打开新 Pipeline：
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm api alembic upgrade head
+```
+
+迁移 `0015_import_pipeline_v3` 会拒绝在存在活动 V2 Import task 时执行，避免跨版本任务被
+静默接管。执行后设置 `PIPELINE_ENABLED=true` 并重建启动服务。
 
 ## 验证与日常更新
 
@@ -75,9 +73,9 @@ docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 `down` 命令禁止附加 `-v`，否则会删除 PostgreSQL 和 Redis 数据卷。启动后再次执行
 `ps` 和日志命令，确认没有旧全队列 `worker` 容器，并且 interactive、ingest、maintenance、
 index 各一个，remote、parse、content、embedding 各两个。健康检查或 smoke
-失败时，先设置 `PIPELINE_V2_ENABLED=false` 并停止 V2 dispatch，再执行不带 `-v` 的
-`down`，切回理解 `0012_pipeline_v2` 的上一兼容发布，使用相同的
-`up -d --build --remove-orphans` 命令恢复。迁移只增加字段、索引和约束，不删除论文数据。
+失败时，先设置 `PIPELINE_ENABLED=false` 停止新调度，再执行不带 `-v` 的 `down`，
+修复后使用相同的 `up -d --build --remove-orphans` 命令恢复。不要在已经执行 0015 后直接
+切回只理解旧 Import stage 的版本；迁移不删除论文数据，但阶段契约已经硬切换。
 
 不要提交 `.env`、`storage/`、`backend/storage/` 或 Docker 数据卷，也不要将端口改为
 `0.0.0.0`、`80`、`443`。

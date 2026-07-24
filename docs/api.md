@@ -2216,7 +2216,7 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 登记、完整处理和 ready。COS 已暂存但后续失败时，重试会直接回读 staged key；本地 PDF 已登记
 但模型失败时，重试只恢复处理，不重新下载。
 
-Pipeline V2 开启后，大型批次使用分块入口，避免单个 HTTP 请求和数据库事务承载全部项目：
+Pipeline 开启后，大型批次使用分块入口，避免单个 HTTP 请求和数据库事务承载全部项目：
 
 ```text
 POST /api/v1/import-batches
@@ -2236,15 +2236,15 @@ Dispatcher 每轮最多展开 `PIPELINE_EXPAND_CHUNK_SIZE` 条，因此上传请
 事务。JSONL 每行是一个 `LiteratureImportItem`；CSV 的 `options` 列使用 JSON 数组文本。
 无效行会作为独立 failed item 记录，不会阻断其余行。
 
-Pipeline V2 的固定阶段顺序为：
+当前 Pipeline 的固定阶段顺序为：
 
 ```text
-remote_import → parse → evidence → resource_context → vectorize → index
+remote_fetch → register → parse → evidence → resource_context → vectorize → index
 ```
 
 MinerU 的 `submit/poll/finalize` 是短任务；等待外部解析时不会占用 parse worker。Embedding
-API 只在 `vectorize` 阶段调用，`index` 阶段只执行本地数据库索引。Pipeline V2 尚未启用时，
-创建大型批次返回 `PIPELINE_V2_DISABLED`，原有 1–50 项接口继续可用。
+API 只在 `vectorize` 阶段调用，`index` 阶段只执行本地数据库索引。Pipeline 未启用时，
+所有新导入入口返回 `PIPELINE_DISABLED`；历史版本批次只读。
 
 管理员接口提供 `/api/v1/admin/pipeline/overview`、`/pipelines`、阶段时间线、阶段级 retry、
 cancel 和 reconcile。响应只包含运维状态，不返回 API key、签名下载 URL 或内部 run token。
@@ -2302,14 +2302,14 @@ completed_with_errors | cancelled | failed`。活动任务按返回的
 才调用 Content API。服务不会使用 settings 中的单 Key 执行 Content 下载，Content 必须来自
 管理员密钥池，以便执行免费额度预留。
 
-暂存入库需要 `PIPELINE_V2_ENABLED=true`：
+暂存入库需要 `PIPELINE_ENABLED=true`：
 
 ```json
 {"selection": "all_staged", "item_ids": []}
 ```
 
 也可设置 `selection=items` 并传入最多 5000 个 `item_ids`。接口创建现有
-`ImportBatch`、`ImportBatchItem`、Pipeline root 与 `staged_import` task，并在同一
+`ImportBatch`、`ImportBatchItem`、Pipeline root 与 `register` task，并在同一
 数据库事务中把 task 标为 `delivery_status=pending`。API 不直接投递 Redis；
 Pipeline Dispatcher 负责投递、租约恢复和 missing-job recovery。`literature-ingest`
 Worker 从暂存存储读取 PDF，幂等注册 `Paper`，然后进入

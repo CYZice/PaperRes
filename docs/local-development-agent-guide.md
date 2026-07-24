@@ -127,8 +127,7 @@ uv run python -m app.worker --role index
 ```
 
 以上每条 worker 命令需要在独立窗口运行。Windows 上 worker 使用一次只处理一个 job 的
-`SimpleWorker`，所以两个 remote 进程才能并行下载两篇论文。`BATCH_ACTIVE_WINDOW`
-只控制 V1 批次中提前排队的数量，不会增加 worker 并发。Pipeline V2 开启后，MinerU
+`SimpleWorker`，所以两个 remote 进程才能并行下载两篇论文。Pipeline 开启后，MinerU
 解析、Evidence/资源处理、Embedding API 和本地索引由后四个角色形成有界流水线。
 
 ## 4. 启动验证与接口发现
@@ -369,7 +368,7 @@ $Token = $env:LITERATURE_KB_TOKEN
 
 ```dotenv
 HARVEST_ENABLED=true
-PIPELINE_V2_ENABLED=true
+PIPELINE_ENABLED=true
 HARVEST_EXPAND_BUFFER_ITEMS=500
 HARVEST_CLI_ENABLED=true
 HARVEST_CLI_WORKERS=20

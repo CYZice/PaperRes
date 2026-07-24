@@ -220,7 +220,7 @@ discovery/search -> discovery/works/resolve -> discovery/downloads
 
 ```text
 taxonomy/search -> jobs/estimate -> harvest/jobs -> staged PDF
-  -> harvest/jobs/{id}/imports -> staged_import -> Pipeline V2
+  -> harvest/jobs/{id}/imports -> register -> Pipeline
 ```
 
 启用 `HARVEST_ENABLED=true` 后，左侧“批量采集”可按 OpenAlex
@@ -243,8 +243,8 @@ corpus/openalex/{work_id}/metadata.json
 生产环境使用独立 `worker-harvest`，CLI 固定为 `openalex-official==0.3.3`，Key 只通过
 `OPENALEX_API_KEY` 环境变量传入。
 
-暂存批量入库不会由 API 直接创建 RQ 作业；API 在单个事务中创建 Pipeline V2
-`staged_import` pending task，由 Dispatcher 统一处理 Redis 故障与 Worker 租约恢复。
+暂存批量入库不会由 API 直接创建 RQ 作业；API 在单个事务中创建 `register`
+pending task，由 Dispatcher 统一处理 Redis 故障与 Worker 租约恢复。
 Harvest 的 `registered` 只表示 Paper 已注册，解析、内容构建、向量化和索引状态以关联
 Pipeline 为准。模型 API 并发按每把 Key 独立配置，默认每把 5，总容量为所有健康 Key
 容量之和。
@@ -255,9 +255,9 @@ Pipeline 为准。模型 API 并发按每把 Key 独立配置，默认每把 5�
 `partial=true`，不会丢弃其他来源结果。CORE 需要配置 `CORE_API_KEY`；arXiv 查询由 Redis
 执行全进程每三秒一次的限流。`literature/imports` 接受多个 `{source, external_id}` 候选，
 未指定 `preferred_source` 时自动失败回退，指定后只尝试该来源。调用方不能提交任意下载 URL。
-远程解析与下载使用独立的 `literature-remote-import` 队列；生产环境默认两个 remote worker，
-Pipeline V2 进一步把 Parse、Content、Embedding 与 Index 拆到独立队列。V2 通过
-`PIPELINE_V2_ENABLED` 灰度启用；启用后 MinerU 等待采用短轮询任务，不再长期占用 worker，
+远程解析与下载使用独立的 `literature-remote-fetch` 队列；下载完成后生成通用暂存 Artifact，
+再由 `register` 阶段注册 Paper。Pipeline 把 Parse、Content、Embedding 与 Index 拆到独立队列，
+通过 `PIPELINE_ENABLED` 启用；启用后 MinerU 等待采用短轮询任务，不再长期占用 worker，
 Embedding API 变慢也不会阻塞解析或本地索引。生产默认 remote、parse、content、embedding
 各两个 worker，index 一个；`BATCH_ACTIVE_WINDOW` 只用于兼容 V1。
 

@@ -245,7 +245,7 @@ export default function HarvestView({ base, token }: Props) {
         selection,
         item_ids: selection === "items" ? selectedItems : [],
       });
-      setNotice(`已创建 Pipeline V2 导入批次 ${result.batch_id}，共 ${result.total_items} 篇。`);
+      setNotice(`已创建导入批次 ${result.batch_id}，共 ${result.total_items} 篇。`);
       setItemStatus("registering");
       await loadItems(activeJob.job_id, "registering");
     } catch (error: any) { setNotice(error.message); }
@@ -366,7 +366,7 @@ function pipelineStage(stage: string, status?: string) {
   if (status === "failed") return "处理失败";
   if (status === "succeeded" || stage === "succeeded") return "ready";
   return ({
-    staged_import: "注册 Paper",
+    register: "注册 Paper",
     parse: "解析中",
     evidence: "内容构建",
     resource_context: "资源上下文",

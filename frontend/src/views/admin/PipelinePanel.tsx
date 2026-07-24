@@ -9,8 +9,8 @@ type Props = {
 };
 
 const STAGES = [
-  "remote_import",
-  "staged_import",
+  "remote_fetch",
+  "register",
   "parse",
   "evidence",
   "resource_context",
@@ -136,7 +136,7 @@ export default function PipelinePanel({
               <span className={`pipeline-state ${item.status}`}>{statusLabel(item.status)}</span>
             </button>
           ))}
-          {!pipelines.length && <p className="empty">尚无 Pipeline V2 任务。</p>}
+        {!pipelines.length && <p className="empty">尚无 Pipeline 任务。</p>}
         </section>
 
         <section className={`pipeline-detail ${selected ? "visible" : ""}`}>
@@ -236,8 +236,8 @@ function sum(values: Record<string, number> | undefined) {
 
 function stageLabel(value: string | undefined) {
   return ({
-    remote_import: "远程导入",
-    staged_import: "暂存注册",
+    remote_fetch: "远程下载",
+    register: "注册 Paper",
     parse: "MinerU 解析",
     evidence: "Evidence",
     resource_context: "资源上下文",

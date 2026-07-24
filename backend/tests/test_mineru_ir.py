@@ -1,8 +1,15 @@
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from app.core.config import Settings
-from app.services.mineru_service import MinerUService
-from app.services.mineru_structure_enhancer import MinerUNativeStructureEnhancer, NoopMinerUStructureEnhancer, StructureEnhancementInput
+from app.services.mineru_service import MinerUError, MinerUService
+from app.services.mineru_structure_enhancer import (
+    MinerUNativeStructureEnhancer,
+    NoopMinerUStructureEnhancer,
+    StructureEnhancementInput,
+)
 
 
 def test_nested_mineru_content_map_keeps_page_and_normalized_bbox(tmp_path):
@@ -20,6 +27,22 @@ def test_nested_mineru_content_map_keeps_page_and_normalized_bbox(tmp_path):
     assert payload["version"] == 2
     assert [item["page"] for item in payload["blocks"]] == [1, 2]
     assert payload["blocks"][1]["normalized_bbox"] == [0.1, 0.2, 0.9, 0.3]
+
+
+def test_mineru_content_removes_postgres_incompatible_nul_bytes(tmp_path):
+    parsed = tmp_path / "parsed" / "paper_nul"
+    parsed.mkdir(parents=True)
+    (parsed / "sample_content_list.json").write_text(
+        json.dumps([{"type": "text", "text": "hello\u0000 world"}]),
+        encoding="utf-8",
+    )
+
+    service = MinerUService(None, Settings(storage_root=str(tmp_path)))
+    _, map_key, text = service._build_content("paper_nul", parsed)
+    payload = json.loads((tmp_path / map_key).read_text(encoding="utf-8"))
+
+    assert text == "hello world"
+    assert "\x00" not in payload["blocks"][0]["content"]
 
 
 def test_noop_structure_enhancer_preserves_canonical_anchors():
@@ -46,9 +69,6 @@ def test_mineru_native_structure_enhancer_adds_only_anchored_metadata():
     for item in [*result.sections, *result.callouts, *result.citation_contexts, *result.references]:
         anchor = item.anchor
         assert text[anchor.char_start:anchor.char_end]
-from types import SimpleNamespace
-
-from app.services.mineru_service import MinerUService
 
 
 def test_cached_mineru_result_restores_parse_status_without_external_call(tmp_path):
@@ -67,3 +87,122 @@ def test_cached_mineru_result_restores_parse_status_without_external_call(tmp_pa
 
     assert result["skipped"] is True
     assert paper.parse_status == "succeeded"
+
+
+def test_poll_parse_once_checks_provider_only_once_without_sleep():
+    task = SimpleNamespace(
+        details={"provider": {"batch_id": "batch_1", "state": "pending"}},
+        progress=0,
+    )
+
+    class Db:
+        commits = 0
+
+        def commit(self):
+            self.commits += 1
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "code": 0,
+                "data": {
+                    "extract_result": [
+                        {
+                            "state": "running",
+                            "extract_progress": {
+                                "total_pages": 10,
+                                "extracted_pages": 3,
+                            },
+                        }
+                    ]
+                },
+            }
+
+    class Http:
+        calls = 0
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            return Response()
+
+    db = Db()
+    http = Http()
+    settings = SimpleNamespace(
+        mineru_api_token="token",
+        mineru_base_url="https://mineru.example",
+        storage_root=".",
+    )
+
+    result = MinerUService(db, settings, http).poll_parse_once(task)
+
+    assert result["state"] == "running"
+    assert http.calls == 1
+    assert db.commits == 2
+    assert task.details["provider"]["state"] == "running"
+    assert 0.2 < task.progress < 0.9
+
+
+def test_upload_failure_clears_batch_id_so_parse_retry_reuploads(tmp_path):
+    (tmp_path / "pdfs").mkdir()
+    (tmp_path / "pdfs" / "paper_1.pdf").write_bytes(b"pdf")
+    task = SimpleNamespace(details={}, progress=0)
+
+    class Db:
+        def commit(self):
+            pass
+
+    class Response:
+        def __init__(self, body=None, status_code=200):
+            self.body = body
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    class Http:
+        posts = 0
+        uploads = 0
+
+        def post(self, *_args, **_kwargs):
+            self.posts += 1
+            return Response(
+                {
+                    "code": 0,
+                    "data": {
+                        "batch_id": f"batch_{self.posts}",
+                        "file_urls": ["https://upload.example"],
+                    },
+                }
+            )
+
+        def put(self, *_args, **_kwargs):
+            self.uploads += 1
+            return Response(status_code=500 if self.uploads == 1 else 200)
+
+    paper = SimpleNamespace(paper_id="paper_1", pdf_storage_key="pdfs/paper_1.pdf")
+    settings = SimpleNamespace(
+        mineru_api_token="token",
+        mineru_base_url="https://mineru.example",
+        storage_root=str(tmp_path),
+        mineru_model_version="vlm",
+        mineru_language="ch",
+        mineru_enable_table=True,
+        mineru_enable_formula=True,
+        mineru_is_ocr=False,
+    )
+    http = Http()
+    service = MinerUService(Db(), settings, http)
+
+    with pytest.raises(MinerUError, match="upload failed"):
+        service.submit_parse(paper, task)
+
+    assert task.details["provider"] == {"name": "mineru", "state": "upload_failed"}
+    assert service.submit_parse(paper, task) == "batch_2"
+    assert http.posts == 2
+    assert task.details["provider"]["state"] == "pending"

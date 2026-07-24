@@ -103,7 +103,11 @@ class DiscoveryResolveRequest(StrictDiscoveryModel):
 
 
 class DiscoveryDownloadRequest(DiscoveryResolveRequest):
-    allow_unknown_license: bool = False
+    allow_unknown_license: bool = Field(
+        default=False,
+        deprecated=True,
+        description="Retained for compatibility; license metadata does not gate downloads.",
+    )
 
 
 class DiscoveryDownloadResponse(BaseModel):

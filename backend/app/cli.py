@@ -4,7 +4,7 @@ import argparse
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
-from app.services.batch_import_service import BatchImportService
+from app.services.directory_import_service import DirectoryImportService
 
 
 def main() -> None:
@@ -14,7 +14,9 @@ def main() -> None:
     args = parser.parse_args()
     db = SessionLocal()
     try:
-        batch = BatchImportService(db, get_settings()).import_directory(args.source, args.manifest)
+        batch = DirectoryImportService(db, get_settings()).import_directory(
+            args.source, args.manifest
+        )
         print(batch.batch_id)
     finally:
         db.close()

@@ -10,11 +10,13 @@ from app.models import (  # noqa: F401
     evidence_embedding,
     evidence_representation,
     evidence_unit,
-    paper_task,
+    harvest,
     paper,
     paper_content,
     paper_reference,
+    paper_task,
     resource_asset,
+    staged_artifact,
 )
 
 config = context.config

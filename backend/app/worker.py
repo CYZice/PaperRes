@@ -1,21 +1,42 @@
 import argparse
 import os
 
-from rq import SimpleWorker, Worker
 import redis
+from rq import SimpleWorker, Worker
 
 from app.core.config import get_settings
-from app.services.task_queue import (
+from app.services.task_queue import ensure_maintenance_jobs
+from app.services.task_queue_constants import (
+    CONTENT_QUEUE,
+    EMBEDDING_QUEUE,
+    HARVEST_DOWNLOAD_QUEUE,
+    HARVEST_EXPAND_QUEUE,
+    INDEX_QUEUE,
     INGEST_QUEUE,
     INTERACTIVE_QUEUE,
     MAINTENANCE_QUEUE,
-    ensure_maintenance_jobs,
+    PARSE_QUEUE,
+    REMOTE_FETCH_QUEUE,
 )
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--role", choices=("interactive", "ingest", "maintenance", "all"), default="all")
+    parser.add_argument(
+        "--role",
+        choices=(
+            "interactive",
+            "ingest",
+            "maintenance",
+            "remote",
+            "parse",
+            "content",
+            "embedding",
+            "index",
+            "harvest",
+            "all",
+        ),
+        default="all",
+    )
     args = parser.parse_args()
     settings = get_settings()
     settings.validate_runtime_config()
@@ -25,7 +46,24 @@ if __name__ == "__main__":
         "interactive": [INTERACTIVE_QUEUE],
         "ingest": [INGEST_QUEUE],
         "maintenance": [MAINTENANCE_QUEUE],
-        "all": [INTERACTIVE_QUEUE, INGEST_QUEUE, MAINTENANCE_QUEUE],
+        "remote": [REMOTE_FETCH_QUEUE],
+        "parse": [PARSE_QUEUE],
+        "content": [CONTENT_QUEUE],
+        "embedding": [EMBEDDING_QUEUE],
+        "index": [INDEX_QUEUE],
+        "harvest": [HARVEST_EXPAND_QUEUE, HARVEST_DOWNLOAD_QUEUE],
+        "all": [
+            INTERACTIVE_QUEUE,
+            INGEST_QUEUE,
+            MAINTENANCE_QUEUE,
+            REMOTE_FETCH_QUEUE,
+            PARSE_QUEUE,
+            CONTENT_QUEUE,
+            EMBEDDING_QUEUE,
+            INDEX_QUEUE,
+            HARVEST_EXPAND_QUEUE,
+            HARVEST_DOWNLOAD_QUEUE,
+        ],
     }[args.role]
     if args.role in {"maintenance", "all"}:
         ensure_maintenance_jobs()

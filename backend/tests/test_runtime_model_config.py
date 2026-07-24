@@ -1,11 +1,13 @@
 from types import SimpleNamespace
 
-from app.core.config import Settings
-from app.core.config import ModelEndpointConfig
+from app.core.config import ModelEndpointConfig, Settings
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
 from app.schemas.v1 import EvidenceSearchRequest
-from app.services.embedding_index_service import EmbeddingIndexService, VECTOR_DIMENSION
+from app.services.embedding_index_service import (
+    VECTOR_DIMENSION,
+    EmbeddingIndexService,
+)
 from app.services.retrieval_service import RetrievalService
 from app.services.workflow_service import EvidencePackWorkflow
 
@@ -49,11 +51,8 @@ def test_embedding_index_records_configured_embedding_model():
         def scalars(self, _statement):
             return Result()
 
-        def add(self, item):
-            added.append(item)
-
-        def delete(self, _item):
-            pass
+        def execute(self, statement):
+            added.append(statement)
 
         def commit(self):
             pass
@@ -65,7 +64,7 @@ def test_embedding_index_records_configured_embedding_model():
 
     service._embed([rep], "paper_1", False)
 
-    assert added[0].embedding_model == "admin-embed-model"
+    assert added[0].compile().params["embedding_model"] == "admin-embed-model"
 
 
 def test_embedding_index_uses_one_endpoint_snapshot_for_all_batches():
@@ -75,11 +74,8 @@ def test_embedding_index_uses_one_endpoint_snapshot_for_all_batches():
         def scalars(self, _statement):
             return Result()
 
-        def add(self, item):
-            added.append(item)
-
-        def delete(self, _item):
-            pass
+        def execute(self, statement):
+            added.append(statement)
 
         def commit(self):
             pass
@@ -102,7 +98,7 @@ def test_embedding_index_uses_one_endpoint_snapshot_for_all_batches():
     service._embed(reps, "paper_1", False)
 
     assert endpoints == ["text-embedding-3-small", "text-embedding-3-small"]
-    assert [item.embedding_model for item in added] == endpoints
+    assert [item.compile().params["embedding_model"] for item in added] == endpoints
 
 
 def test_embedding_index_commits_each_completed_batch_and_reports_progress():
@@ -114,10 +110,7 @@ def test_embedding_index_commits_each_completed_batch_and_reports_progress():
         def scalars(self, _statement):
             return Result()
 
-        def add(self, _item):
-            pass
-
-        def delete(self, _item):
+        def execute(self, _statement):
             pass
 
         def commit(self):
@@ -134,8 +127,39 @@ def test_embedding_index_commits_each_completed_batch_and_reports_progress():
 
     service._embed(reps, "paper_1", False, on_progress=lambda *value: progress.append(value))
 
-    assert db.commits == 2
+    assert db.commits == 3
     assert progress == [(1, 2, 1, 2), (2, 2, 2, 2)]
+
+
+def test_embedding_index_skips_blank_representations():
+    embedded = []
+
+    class Db:
+        def scalars(self, _statement):
+            return Result()
+
+        def execute(self, _statement):
+            pass
+
+        def commit(self):
+            pass
+
+    class Gateway(ConfiguredGateway):
+        def embed_texts(self, texts):
+            embedded.extend(texts)
+            return super().embed_texts(texts)
+
+    service = EmbeddingIndexService(Db(), Settings(app_env="test"), Gateway())
+    reps = [
+        SimpleNamespace(representation_id="repr_blank", text=" \n ", text_hash="blank"),
+        SimpleNamespace(representation_id="repr_text", text="quote", text_hash="text"),
+    ]
+
+    result = service._embed(reps, "paper_1", False)
+
+    assert embedded == ["quote"]
+    assert result.embedded_count == 1
+    assert result.skipped_count == 1
 
 
 def test_dense_retrieval_filters_by_configured_embedding_model():

@@ -80,7 +80,8 @@ class DiscoveryDownloadStorage:
         try:
             pdf_path = self.root / storage_key.removeprefix("downloads/")
             metadata_path = self.root / metadata_key.removeprefix("downloads/")
-            self.root.mkdir(parents=True, exist_ok=True)
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            metadata_path.parent.mkdir(parents=True, exist_ok=True)
             duplicate = pdf_path.exists()
             if not duplicate:
                 temporary_path.replace(pdf_path)

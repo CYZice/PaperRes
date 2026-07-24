@@ -26,7 +26,12 @@ INDEX_VERSION = "v1"
 
 
 def normalized_identifier(value: str) -> str:
-    return re.sub(r"^https?://(?:dx\.)?doi\.org/|^arxiv:", "", value.strip().lower())
+    normalized = value.strip().lower()
+    if normalized.startswith(("doi:", "http://doi.org/", "https://doi.org/", "https://dx.doi.org/")):
+        return re.sub(r"^(?:doi:|https?://(?:dx\.)?doi\.org/)", "", normalized)
+    normalized = re.sub(r"^https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/|^arxiv:", "", normalized)
+    normalized = re.sub(r"\.pdf$", "", normalized)
+    return re.sub(r"v\d+$", "", normalized)
 
 
 def search_terms(text: str) -> str:
@@ -102,21 +107,44 @@ class PaperSearchIndexService:
             self.db.add(document)
         self._sync_identifiers(paper)
         self.db.flush()
-        if include_embedding and raw:
-            try:
-                gateway = get_model_gateway(self.settings)
-                vector = gateway.embed_texts(
-                    ["\n".join((paper.title or "", paper.abstract or "", keywords))]
-                )[0]
-                if len(vector) == 1024:
-                    model = runtime_model_name(gateway, "embedding", self.settings.embedding_model)
-                    document.embedding, document.embedding_model = (
-                        vector,
-                        model,
-                    )
-            except (ModelGatewayError, IndexError, ValueError):
-                pass
         self.db.commit()
+        if include_embedding:
+            self.embed_for_paper(paper, suppress_errors=True)
+
+    def embed_for_paper(
+        self, paper: Paper, *, suppress_errors: bool = False
+    ) -> bool:
+        keywords = " ".join(paper.keywords or [])
+        text = "\n".join(
+            value
+            for value in (paper.title or "", paper.abstract or "", keywords)
+            if value
+        )
+        if not text:
+            return False
+        self.db.commit()
+        try:
+            gateway = get_model_gateway(self.settings)
+            vector = gateway.embed_texts([text])[0]
+            if len(vector) != 1024:
+                raise ValueError("Paper embedding has an invalid dimension.")
+            model = runtime_model_name(
+                gateway, "embedding", self.settings.embedding_model
+            )
+        except (ModelGatewayError, IndexError, ValueError):
+            if suppress_errors:
+                return False
+            raise
+        document = self.db.get(PaperSearchDocument, paper.paper_id)
+        if not document:
+            self.build_for_paper(paper, include_embedding=False)
+            document = self.db.get(PaperSearchDocument, paper.paper_id)
+        if not document:
+            raise RuntimeError("Paper search document could not be created.")
+        document.embedding = vector
+        document.embedding_model = model
+        self.db.commit()
+        return True
 
     def _sync_identifiers(self, paper: Paper) -> None:
         for kind, value in (("doi", paper.doi), ("arxiv", paper.arxiv_id)):

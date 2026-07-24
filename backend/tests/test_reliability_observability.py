@@ -68,7 +68,8 @@ def test_model_gateway_classifies_quota_403_separately_from_auth():
 
     class Control:
         error = None
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, _endpoint, error): self.error = error
         def record_event(self, *_args): pass
@@ -488,7 +489,7 @@ def test_orphan_workflow_gets_a_new_delivery_job_id():
     assert run.details["queue"]["error_code"] == "ORPHAN_WORKFLOW_RECOVERED"
 
 
-def test_cancelled_batch_task_releases_its_window(monkeypatch):
+def test_cancelled_legacy_process_task_does_not_dispatch_more_imports():
     item = SimpleNamespace(batch_id="batch_1", status="retrying", error_message=None)
     batch = SimpleNamespace(
         batch_id="batch_1", failed_items=0, completed_items=0, status="processing"
@@ -508,11 +509,9 @@ def test_cancelled_batch_task_releases_its_window(monkeypatch):
         def scalar(self, _statement):
             return None
 
-    monkeypatch.setattr(task_queue, "dispatch_batch_window", lambda *_args: ["task_next"])
-
     next_ids = task_queue.cancel_process_task(Db(), task)
 
-    assert next_ids == ["task_next"]
+    assert next_ids == []
     assert task.status == "cancelled"
     assert item.status == "cancelled"
     assert batch.failed_items == 1
@@ -520,7 +519,7 @@ def test_cancelled_batch_task_releases_its_window(monkeypatch):
     assert "next_enqueue_at" not in task.details["queue"]
 
 
-def test_one_processing_task_completes_all_attached_batch_items(monkeypatch):
+def test_one_legacy_processing_task_completes_all_attached_batch_items():
     items = {
         "item_1": SimpleNamespace(
             batch_id="batch_1", status="running", error_message=None, details={}
@@ -549,15 +548,9 @@ def test_one_processing_task_completes_all_attached_batch_items(monkeypatch):
         def scalar(self, _statement):
             return None
 
-    monkeypatch.setattr(
-        task_queue,
-        "dispatch_batch_window",
-        lambda _db, batch_id: [f"next:{batch_id}"],
-    )
-
     next_ids = task_queue._finish_batch_item(Db(), task, "succeeded")
 
-    assert set(next_ids) == {"next:batch_1", "next:batch_2"}
+    assert next_ids == []
     assert all(item.status == "succeeded" for item in items.values())
     assert all(item.details["stage"] == "ready" for item in items.values())
     assert all(batch.status == "succeeded" for batch in batches.values())
@@ -671,7 +664,8 @@ def test_controlled_provider_retry_rotates_away_from_rate_limited_key(monkeypatc
 
     class Control:
         def resolve_endpoint(self, _role, _exclude): return second
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, *_args): pass
         def record_event(self, *_args): pass
@@ -694,7 +688,8 @@ def test_online_rerank_can_disable_gateway_retries():
     gateway = DashScopeModelGateway(Settings(app_env="test", model_retry_max_attempts=3), http)
 
     class Control:
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, *_args): pass
         def record_event(self, *_args): pass

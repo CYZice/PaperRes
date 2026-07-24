@@ -1,5 +1,5 @@
-import hmac
 import hashlib
+import hmac
 import logging
 import uuid
 from time import perf_counter, time
@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.routes import admin, discovery, health, v1
+from app.api.routes import admin, discovery, harvest, health, v1
 from app.core.config import get_settings
 from app.schemas.v1 import ErrorResponse
 from app.services.operations_service import record_api_request
@@ -137,6 +137,10 @@ def create_app() -> FastAPI:
             {
                 "name": "External Discovery",
                 "description": "Discover open literature and stage licensed PDFs locally.",
+            },
+            {
+                "name": "Corpus Harvest",
+                "description": "Enumerate OpenAlex topics and stage large PDF corpora.",
             },
             {"name": "System", "description": "Service health and dependency readiness."},
         ],
@@ -456,6 +460,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(v1.router)
     app.include_router(discovery.router)
+    app.include_router(harvest.router)
     app.include_router(admin.router)
 
     return app

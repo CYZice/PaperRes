@@ -8,6 +8,7 @@ dependencies = [
   "cryptography>=44.0",
   "cos-python-sdk-v5>=1.9.37",
   "fastapi>=0.115",
+  "openalex-official==0.3.3",
   "pgvector>=0.3",
   "psycopg[binary]>=3.2",
   "pydantic-settings>=2.6",

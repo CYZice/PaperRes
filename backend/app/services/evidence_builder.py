@@ -368,7 +368,7 @@ class EvidenceBuilderService:
             text_hash=self._hash(text),
             status="success",
             is_active=True,
-            indexable=not unit.exclude_from_retrieval,
+            indexable=bool(text.strip()) and not unit.exclude_from_retrieval,
             error_message=None,
             representation_metadata={
                 "source": "mineru_content_map",
@@ -470,6 +470,7 @@ class EvidenceBuilderService:
                 )
             )
         self.db.add_all(references)
+        self.db.flush()
         by_order = {item.order_index: item.reference_id for item in references}
         for item in structure.get("citation_contexts") or []:
             source_id = str(item.get("source_block_id") or "")

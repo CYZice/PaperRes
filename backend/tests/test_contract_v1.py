@@ -95,3 +95,26 @@ def test_federated_search_and_remote_import_contracts_are_explicit() -> None:
     assert "storage_key" not in import_item
     batch = schema["components"]["schemas"]["ImportBatchResponse"]["properties"]
     assert "items" in batch
+
+
+def test_pipeline_v2_batch_contract_supports_chunked_intake_and_pagination() -> None:
+    schema = app.openapi()
+    paths = schema["paths"]
+
+    assert paths["/api/v1/import-batches"]["post"]["responses"]["202"]
+    assert paths["/api/v1/import-batches/manifests"]["post"]["responses"]["202"]
+    assert "/api/v1/import-batches/{batch_id}/items" in paths
+    assert "/api/v1/import-batches/{batch_id}/finalize" in paths
+    assert "/api/v1/tasks/{task_id}/stages" in paths
+    assert "/api/v1/admin/pipeline/overview" in paths
+    assert "/api/v1/admin/pipeline/intake/pause" in paths
+    assert "/api/v1/admin/pipeline/intake/resume" in paths
+    assert "/api/v1/admin/pipelines" in paths
+    assert "/api/v1/admin/pipelines/{root_task_id}/stages" in paths
+    assert "/api/v1/admin/pipeline-stages/{task_id}/retry" in paths
+    append = schema["components"]["schemas"]["ImportBatchAppendRequest"]
+    assert append["properties"]["items"]["maxItems"] == 5000
+    response = schema["components"]["schemas"]["ImportBatchResponse"]["properties"]
+    assert "next_cursor" in response
+    item = schema["components"]["schemas"]["ImportBatchItemResponse"]["properties"]
+    assert "current_stage" in item

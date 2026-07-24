@@ -117,7 +117,6 @@ class ProviderControlService:
                 model=config.model,
                 enabled=config.enabled,
                 timeout_seconds=config.timeout_seconds,
-                max_concurrency=config.max_concurrency,
                 rpm_limit=config.rpm_limit,
                 tpm_limit=config.tpm_limit,
                 breaker_threshold=config.breaker_threshold,
@@ -155,7 +154,6 @@ class ProviderControlService:
                 model=config.model,
                 enabled=config.enabled,
                 timeout_seconds=config.timeout_seconds,
-                max_concurrency=config.max_concurrency,
                 rpm_limit=config.rpm_limit,
                 tpm_limit=config.tpm_limit,
                 breaker_threshold=config.breaker_threshold,
@@ -173,22 +171,34 @@ class ProviderControlService:
                 )
             ).all()
             now = datetime.now(UTC)
-            eligible = [
-                credential
-                for credential in credentials
-                if credential.credential_id not in (exclude or set())
-                and not (credential.cooldown_until and credential.cooldown_until > now)
-            ]
+            eligible = []
+            active_leases: dict[str, int] = {}
+            now_ms = int(time.time() * 1000)
+            for credential in credentials:
+                if credential.credential_id in (exclude or set()) or (
+                    credential.cooldown_until
+                    and credential.cooldown_until > now
+                ):
+                    continue
+                lease_key = f"provider:key-leases:{credential.credential_id}"
+                self.redis.zremrangebyscore(lease_key, "-inf", now_ms)
+                active = int(self.redis.zcard(lease_key))
+                active_leases[credential.credential_id] = active
+                if active < credential.max_concurrency:
+                    eligible.append(credential)
             if eligible:
                 credential = min(
                     eligible,
                     key=lambda item: (
-                        self.redis.zcard(f"provider:key-leases:{item.credential_id}") / item.weight,
+                        active_leases[item.credential_id]
+                        / max(1, item.max_concurrency),
+                        active_leases[item.credential_id] / item.weight,
                         item.last_success_at or datetime.min.replace(tzinfo=UTC),
                     ),
                 )
                 endpoint.api_key = self.cipher.decrypt(credential.encrypted_api_key)
                 endpoint.credential_id = credential.credential_id
+                endpoint.max_concurrency = credential.max_concurrency
                 return endpoint
             raise ProviderError(
                 f"No healthy credential is available for {role}.",
@@ -223,12 +233,25 @@ class ProviderControlService:
                 retry_after=float(self.redis.ttl(f"provider:breaker:{endpoint.role}") or 60),
             )
         token = uuid.uuid4().hex
-        key = f"provider:leases:{endpoint.role}:{endpoint.provider}"
+        if not endpoint.credential_id:
+            raise ProviderError(
+                f"Provider credential is required for {endpoint.role}.",
+                role=endpoint.role,
+                provider=endpoint.provider,
+                error_code="PROVIDER_CONFIGURATION_REQUIRED",
+                retryable=False,
+            )
         credential_key = f"provider:key-leases:{endpoint.credential_id}"
         now_ms = int(time.time() * 1000)
         expires_ms = now_ms + max(30, endpoint.timeout_seconds + 30) * 1000
         acquired = self.redis.eval(
-            self.ACQUIRE_SCRIPT, 1, key, now_ms, expires_ms, endpoint.max_concurrency, token
+            self.ACQUIRE_SCRIPT,
+            1,
+            credential_key,
+            now_ms,
+            expires_ms,
+            endpoint.max_concurrency,
+            token,
         )
         if not acquired:
             raise ProviderError(
@@ -239,9 +262,6 @@ class ProviderControlService:
                 error_code="PROVIDER_CAPACITY_WAIT",
                 retry_after=1,
             )
-        self.redis.zremrangebyscore(credential_key, "-inf", now_ms)
-        self.redis.zadd(credential_key, {token: expires_ms})
-        self.redis.expire(credential_key, max(35, endpoint.timeout_seconds + 35))
         minute = int(time.time() // 60)
         rpm_ok = not endpoint.rpm_limit or self.redis.eval(
             self.BUDGET_SCRIPT, 1, f"provider:rpm:{endpoint.role}:{minute}", 1, endpoint.rpm_limit
@@ -254,7 +274,6 @@ class ProviderControlService:
             endpoint.tpm_limit,
         )
         if not rpm_ok or not tpm_ok:
-            self.redis.zrem(key, token)
             self.redis.zrem(credential_key, token)
             raise ProviderError(
                 f"Provider minute budget is exhausted for {endpoint.role}.",
@@ -267,8 +286,41 @@ class ProviderControlService:
         try:
             yield
         finally:
-            self.redis.zrem(key, token)
             self.redis.zrem(credential_key, token)
+
+    @contextmanager
+    def lease_endpoint(
+        self,
+        role: str,
+        *,
+        estimated_tokens: int = 0,
+        preferred: ModelEndpointConfig | None = None,
+        exclude: set[str] | None = None,
+    ):
+        """Lease one healthy credential, trying another key after a capacity race."""
+        attempted = set(exclude or set())
+        candidate = (
+            preferred
+            if preferred
+            and preferred.credential_id
+            and preferred.credential_id not in attempted
+            else None
+        )
+        while True:
+            if candidate is None:
+                candidate = self.resolve_endpoint(role, attempted)
+            acquired = False
+            try:
+                with self.lease(candidate, estimated_tokens):
+                    acquired = True
+                    yield candidate
+                return
+            except ProviderError as exc:
+                if acquired or exc.error_code != "PROVIDER_CAPACITY_WAIT":
+                    raise
+                if candidate.credential_id:
+                    attempted.add(candidate.credential_id)
+                candidate = None
 
     def report_success(self, endpoint: ModelEndpointConfig) -> None:
         self.redis.delete(f"provider:failures:{endpoint.role}")

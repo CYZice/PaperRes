@@ -355,7 +355,7 @@ class LiteratureSearchRequest(StrictModel):
     query: str = Field(min_length=1, max_length=500)
     search_mode: Literal["lexical", "semantic", "hybrid"] = "hybrid"
     sources: list[str] = Field(
-        default_factory=lambda: ["local", "openalex"], min_length=1, max_length=2
+        default_factory=lambda: ["local", "openalex"], min_length=1, max_length=10
     )
     filters: LiteratureSearchFilters = Field(default_factory=LiteratureSearchFilters)
     page_size: int = Field(default=20, ge=1, le=100)
@@ -389,6 +389,8 @@ class LiteratureRemoteInfo(BaseModel):
     downloadable: bool
     license: str | None = None
     license_policy: Literal["allowed", "confirmation_required", "blocked"]
+    version: str | None = None
+    priority: int = 0
     landing_page_url: str | None = None
 
 
@@ -398,6 +400,7 @@ class LiteratureSearchHit(BaseModel):
     origins: list[LiteratureOrigin]
     local_paper: PaperSummary | None = None
     remote: LiteratureRemoteInfo | None = None
+    remote_options: list[LiteratureRemoteInfo] = Field(default_factory=list)
     availability: Literal[
         "local_ready", "local_processing", "remote_downloadable", "metadata_only"
     ]
@@ -430,10 +433,35 @@ class LiteratureSearchResponse(BaseModel):
     source_status: list[LiteratureSourceStatus]
 
 
-class LiteratureImportItem(StrictModel):
-    source: str = "openalex"
+class LiteratureImportOption(StrictModel):
+    source: str = Field(min_length=1, max_length=50)
     external_id: str = Field(min_length=1, max_length=255)
-    license_acknowledged: bool = False
+
+
+class LiteratureImportItem(StrictModel):
+    source: str | None = None
+    external_id: str | None = Field(default=None, min_length=1, max_length=255)
+    options: list[LiteratureImportOption] = Field(default_factory=list, max_length=10)
+    preferred_source: str | None = Field(default=None, min_length=1, max_length=50)
+    license_acknowledged: bool = Field(
+        default=False,
+        deprecated=True,
+        description="Retained for compatibility; license metadata does not gate downloads.",
+    )
+
+    @model_validator(mode="after")
+    def validate_sources(self):
+        if self.external_id:
+            self.source = self.source or "openalex"
+            if self.options:
+                raise ValueError("Use either source/external_id or options, not both")
+            return self
+        if not self.options:
+            raise ValueError("source/external_id or options is required")
+        sources = {item.source for item in self.options}
+        if self.preferred_source and self.preferred_source not in sources:
+            raise ValueError("preferred_source must identify one of the options")
+        return self
 
 
 class LiteratureImportRequest(StrictModel):
@@ -441,7 +469,8 @@ class LiteratureImportRequest(StrictModel):
 
 
 class IngestPaperResponse(BaseModel):
-    paper: PaperSummary
+    batch_id: str
+    item_id: str
     task: TaskResponse
 
 
@@ -595,6 +624,7 @@ class ImportBatchResponse(BaseModel):
     completed_items: int
     failed_items: int
     items: list["ImportBatchItemResponse"] = Field(default_factory=list)
+    next_cursor: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -603,11 +633,34 @@ class ImportBatchItemResponse(BaseModel):
     item_id: str
     source_key: str
     paper_id: str | None = None
+    staged_artifact_id: str | None = None
     task_id: str | None = None
     status: str
+    current_stage: str | None = None
     attempts: int
     error_message: str | None = None
     details: dict = Field(default_factory=dict)
+
+
+class ImportBatchCreateRequest(StrictModel):
+    source: str = Field(default="remote:auto", min_length=1, max_length=100)
+    priority: int = Field(default=50, ge=0, le=100)
+
+
+class ImportBatchAppendRequest(StrictModel):
+    items: list[LiteratureImportItem] = Field(min_length=1, max_length=5000)
+
+
+class ImportBatchAppendResponse(BaseModel):
+    batch_id: str
+    accepted_items: int
+    total_items: int
+    status: str
+
+
+class ImportBatchItemsPage(BaseModel):
+    items: list[ImportBatchItemResponse]
+    next_cursor: str | None = None
 
 
 class ImportBatchRetryResponse(BaseModel):

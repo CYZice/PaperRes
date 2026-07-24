@@ -14,7 +14,10 @@ from app.models.paper import Paper
 from app.models.paper_content import PaperContent
 from app.models.paper_task import PaperTask
 from app.services.document_structure_fusion import DocumentStructureFusionService
-from app.services.mineru_structure_enhancer import MinerUNativeStructureEnhancer, StructureEnhancementInput
+from app.services.mineru_structure_enhancer import (
+    MinerUNativeStructureEnhancer,
+    StructureEnhancementInput,
+)
 
 
 class MinerUError(Exception):
@@ -31,6 +34,26 @@ class MinerUService:
         self.root = Path(settings.storage_root).resolve()
 
     def run_task(self, paper: Paper, task: PaperTask, force: bool = False) -> dict:
+        cached = self.cached_result(paper, task, force=force)
+        if cached is not None:
+            return cached
+        batch_id = self.submit_parse(paper, task)
+        deadline = time.monotonic() + 20 * 60
+        while time.monotonic() < deadline:
+            parsed = self.poll_parse_once(task, batch_id)
+            if parsed.get("state") in self.pending_states:
+                time.sleep(5)
+                continue
+            return self.finalize_parse(paper, task, parsed)
+        error = MinerUError(
+            "MinerU parse timed out after 20 minutes; the remote batch will be resumed."
+        )
+        error.error_code, error.retryable = "PROVIDER_TIMEOUT", True
+        raise error
+
+    def cached_result(
+        self, paper: Paper, task: PaperTask, *, force: bool = False
+    ) -> dict | None:
         if not self.settings.mineru_api_token:
             raise MinerUError("MINERU_API_TOKEN is not configured.")
         if not paper.pdf_storage_key:
@@ -42,13 +65,35 @@ class MinerUService:
         details = dict(task.details or {})
         provider = dict(details.get("provider") or {})
         result = dict(details.get("result") or {})
-        if not force and provider.get("state") == "done" and self.db.get(PaperContent, paper.paper_id):
+        existing_content = self.db.get(PaperContent, paper.paper_id)
+        if (
+            not force
+            and existing_content
+            and (
+                provider.get("state") == "done"
+                or paper.parse_status == "succeeded"
+            )
+        ):
             result.update({"skipped": True})
             details["result"] = result
             task.details = details
             paper.parse_status = "succeeded"
             return result
+        return None
 
+    def submit_parse(self, paper: Paper, task: PaperTask) -> str:
+        if not self.settings.mineru_api_token:
+            raise MinerUError("MINERU_API_TOKEN is not configured.")
+        if not paper.pdf_storage_key:
+            raise MinerUError("Paper has no PDF storage key.")
+        pdf_path = self._path(paper.pdf_storage_key)
+        if not pdf_path.is_file():
+            raise MinerUError("Paper PDF file does not exist.")
+        details = dict(task.details or {})
+        provider = dict(details.get("provider") or {})
+        batch_id = provider.get("batch_id")
+        if batch_id:
+            return str(batch_id)
         token = self.settings.mineru_api_token
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         base = self.settings.mineru_base_url.rstrip("/")
@@ -61,62 +106,105 @@ class MinerUService:
             "enable_formula": self.settings.mineru_enable_formula,
             "is_ocr": self.settings.mineru_is_ocr,
         }
-        batch_id = provider.get("batch_id")
-        if not batch_id:
-            body = self._json(self.http.post(f"{base}/api/v4/file-urls/batch", headers=headers, json=payload, timeout=30))
-            batch_id = body["data"]["batch_id"]
-            upload_url = body["data"]["file_urls"][0]
-            provider.update({"name": "mineru", "batch_id": batch_id, "state": "uploading"})
-            details["provider"] = provider
-            task.details = details
-            self.db.commit()
+        self.db.commit()
+        body = self._json(
+            self.http.post(
+                f"{base}/api/v4/file-urls/batch",
+                headers=headers,
+                json=payload,
+                timeout=30,
+            )
+        )
+        batch_id = body["data"]["batch_id"]
+        upload_url = body["data"]["file_urls"][0]
+        provider.update({"name": "mineru", "batch_id": batch_id, "state": "uploading"})
+        details["provider"] = provider
+        task.details = details
+        self.db.commit()
 
+        try:
             with pdf_path.open("rb") as stream:
                 upload = self.http.put(upload_url, data=stream, timeout=180)
             if upload.status_code not in {200, 201, 204}:
                 error = MinerUError(f"MinerU upload failed: {upload.status_code}")
                 error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
                 raise error
+        except (requests.RequestException, MinerUError):
+            provider.pop("batch_id", None)
+            provider["state"] = "upload_failed"
+            task.details = {**dict(task.details or {}), "provider": provider}
+            self.db.commit()
+            raise
+        provider["state"] = "pending"
+        task.details = {**dict(task.details or {}), "provider": provider}
+        self.db.commit()
+        return str(batch_id)
 
-        deadline = time.monotonic() + 20 * 60
-        while time.monotonic() < deadline:
-            body = self._json(self.http.get(f"{base}/api/v4/extract-results/batch/{batch_id}", headers=headers, timeout=30))
-            parsed = self._result(body)
-            state = parsed.get("state")
-            provider["state"] = state
+    def poll_parse_once(self, task: PaperTask, batch_id: str | None = None) -> dict:
+        details = dict(task.details or {})
+        provider = dict(details.get("provider") or {})
+        resolved_batch_id = batch_id or provider.get("batch_id")
+        if not resolved_batch_id:
+            raise MinerUError("MinerU provider batch ID is missing.")
+        token = self.settings.mineru_api_token
+        if not token:
+            raise MinerUError("MINERU_API_TOKEN is not configured.")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        base = self.settings.mineru_base_url.rstrip("/")
+        self.db.commit()
+        body = self._json(
+            self.http.get(
+                f"{base}/api/v4/extract-results/batch/{resolved_batch_id}",
+                headers=headers,
+                timeout=30,
+            )
+        )
+        parsed = self._result(body)
+        provider["state"] = parsed.get("state")
+        details["provider"] = provider
+        task.details = details
+        if parsed.get("state") in self.pending_states:
+            task.progress = self._progress(parsed)
+        self.db.commit()
+        return parsed
+
+    def finalize_parse(self, paper: Paper, task: PaperTask, parsed: dict) -> dict:
+        details = dict(task.details or {})
+        provider = dict(details.get("provider") or {})
+        state = parsed.get("state")
+        if state != "done":
+            provider.pop("batch_id", None)
             details["provider"] = provider
             task.details = details
-            if state in self.pending_states:
-                task.progress = self._progress(parsed)
-                self.db.commit()
-                time.sleep(5)
-                continue
-            if state != "done":
-                provider.pop("batch_id", None)
-                details["provider"] = provider
-                task.details = details
-                self.db.commit()
-                error = MinerUError(parsed.get("err_msg") or f"MinerU parse ended with {state!r}.")
-                error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
-                raise error
-            zip_url = parsed.get("full_zip_url")
-            if not zip_url:
-                raise MinerUError("MinerU completed without full_zip_url.")
-            parsed_dir = self._download(paper.paper_id, zip_url)
-            content_key, content_map_key, text = self._build_content(paper.paper_id, parsed_dir)
-            self._upsert_content(paper.paper_id, text)
-            provider["state"] = "done"
-            details["provider"] = provider
-            details["artifacts"] = {"parsed_root_key": f"parsed/{paper.paper_id}", "content_key": content_key, "content_map_key": content_map_key}
-            details["result"] = {"chars": len(text), "skipped": False}
-            task.details, task.progress = details, 1.0
-            paper.parse_status = "succeeded"
-            paper.parse_version = self.settings.mineru_model_version
             self.db.commit()
-            return details["result"]
-        error = MinerUError("MinerU parse timed out after 20 minutes; the remote batch will be resumed.")
-        error.error_code, error.retryable = "PROVIDER_TIMEOUT", True
-        raise error
+            error = MinerUError(
+                parsed.get("err_msg") or f"MinerU parse ended with {state!r}."
+            )
+            error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
+            raise error
+        zip_url = parsed.get("full_zip_url")
+        if not zip_url:
+            raise MinerUError("MinerU completed without full_zip_url.")
+        paper_id = paper.paper_id
+        self.db.commit()
+        parsed_dir = self._download(paper_id, zip_url)
+        content_key, content_map_key, text = self._build_content(
+            paper_id, parsed_dir
+        )
+        self._upsert_content(paper_id, text)
+        provider["state"] = "done"
+        details["provider"] = provider
+        details["artifacts"] = {
+            "parsed_root_key": f"parsed/{paper_id}",
+            "content_key": content_key,
+            "content_map_key": content_map_key,
+        }
+        details["result"] = {"chars": len(text), "skipped": False}
+        task.details, task.progress = details, 1.0
+        paper.parse_status = "succeeded"
+        paper.parse_version = self.settings.mineru_model_version
+        self.db.commit()
+        return details["result"]
 
     def _path(self, key: str) -> Path:
         path = (self.root / key).resolve()
@@ -161,7 +249,9 @@ class MinerUService:
         document = DocumentStructureFusionService(parsed_dir).build()
         text_parts, mapping, offset = [], [], 0
         for order, block in enumerate(document.blocks):
-            text = block.content.strip()
+            # PostgreSQL text/JSON values cannot contain NUL even though MinerU
+            # may preserve it from malformed PDF font streams.
+            text = block.content.replace("\x00", "").strip()
             if not text:
                 continue
             if text_parts:

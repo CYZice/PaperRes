@@ -1,7 +1,16 @@
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -9,6 +18,13 @@ from app.db.base import Base
 
 class EvidenceEmbedding(Base):
     __tablename__ = "evidence_embeddings"
+    __table_args__ = (
+        UniqueConstraint(
+            "representation_id",
+            "embedding_model",
+            name="uq_evidence_embeddings_representation_model",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     representation_id: Mapped[str] = mapped_column(

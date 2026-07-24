@@ -34,6 +34,7 @@ class Paper(Base):
     evidence_status: Mapped[str] = mapped_column(String(50), default="not_started", index=True)
     embedding_status: Mapped[str] = mapped_column(String(50), default="not_started", index=True)
     multimodal_status: Mapped[str] = mapped_column(String(50), default="not_started", index=True)
+    index_status: Mapped[str] = mapped_column(String(50), default="not_started", index=True)
     paper_quality_score: Mapped[float | None] = mapped_column(Float)
     paper_quality_signals: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     metadata_provenance: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

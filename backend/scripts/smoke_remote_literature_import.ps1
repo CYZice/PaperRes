@@ -3,6 +3,8 @@ param(
     [string]$ApiToken = "",
     [string]$Query = "retrieval augmented generation",
     [string]$ExternalId = "",
+    [string]$ExternalSource = "openalex",
+    [string[]]$Sources = @("openalex", "arxiv"),
     [int]$TimeoutMinutes = 30,
     [switch]$AllowLocalStaging,
     [switch]$PreflightOnly
@@ -65,7 +67,8 @@ Write-Host "[2/6] Select an allowed remote paper"
 $selected = $null
 if ($ExternalId) {
     $selected = [pscustomobject]@{
-        remote = [pscustomobject]@{ external_id = $ExternalId; license_policy = "allowed" }
+        remote = [pscustomobject]@{ source = $ExternalSource; external_id = $ExternalId; license_policy = "allowed" }
+        remote_options = @([pscustomobject]@{ source = $ExternalSource; external_id = $ExternalId; license_policy = "allowed"; downloadable = $true })
         metadata = [pscustomobject]@{ title = $ExternalId; doi = $null }
     }
 } else {
@@ -73,17 +76,18 @@ if ($ExternalId) {
     $search = Invoke-Api POST "/api/v1/literature/search" @{
         query = $Query
         search_mode = "lexical"
-        sources = @("local", "openalex")
+        sources = @("local") + $Sources
         filters = @{ open_access_only = $true }
         page_size = 50
         cursor = $null
     }
     $watch.Stop()
-    $remoteStatus = $search.source_status | Where-Object source -eq "openalex"
-    Write-Host "  OpenAlex=$($remoteStatus.status), latency=$($remoteStatus.latency_ms)ms, total=$($watch.ElapsedMilliseconds)ms"
+    foreach ($remoteStatus in $search.source_status | Where-Object source -ne "local") {
+        Write-Host "  $($remoteStatus.source)=$($remoteStatus.status), latency=$($remoteStatus.latency_ms)ms"
+    }
+    Write-Host "  total=$($watch.ElapsedMilliseconds)ms"
     $selected = $search.items | Where-Object {
-        $_.remote.downloadable -and
-        $_.remote.license_policy -eq "allowed" -and
+        @($_.remote_options | Where-Object license_policy -eq "allowed").Count -gt 0 -and
         -not $_.local_paper
     } | Select-Object -First 1
     if (-not $selected) {
@@ -92,14 +96,18 @@ if ($ExternalId) {
 }
 $externalId = $selected.remote.external_id
 Write-Host "  $externalId | $($selected.metadata.doi) | $($selected.metadata.title)"
+$options = @($selected.remote_options | ForEach-Object {
+    @{ source = $_.source; external_id = $_.external_id }
+})
+$importItem = @{
+    options = $options
+    preferred_source = $null
+    license_acknowledged = $false
+}
 
 Write-Host "[3/6] Import and wait for complete processing"
 $submission = Invoke-Api POST "/api/v1/literature/imports" @{
-    items = @(@{
-        source = "openalex"
-        external_id = $externalId
-        license_acknowledged = $false
-    })
+    items = @($importItem)
 }
 $batch = Wait-Import $submission.batch_id
 $item = $batch.items | Select-Object -First 1
@@ -109,6 +117,15 @@ if ($batch.status -ne "succeeded" -or -not $item.paper_id) {
 $paperId = $item.paper_id
 if (-not $item.details.staged_storage_key) {
     throw "Import succeeded without a staged storage key; COS recovery was not exercised."
+}
+if (-not $item.details.selected_source -or -not @($item.details.source_attempts).Count) {
+    throw "Import succeeded without selected_source/source_attempts diagnostics."
+}
+$selectedAttempt = $item.details.source_attempts | Where-Object {
+    $_.source -eq $item.details.selected_source -and $_.status -eq "succeeded"
+} | Select-Object -First 1
+if (-not $selectedAttempt) {
+    throw "selected_source '$($item.details.selected_source)' has no successful source_attempt."
 }
 
 Write-Host "[4/6] Verify Paper, Evidence, Embedding and PDF source"
@@ -134,11 +151,7 @@ if ($paperId -notin @($local.items.paper_id)) {
 
 Write-Host "[6/6] Verify idempotent re-import"
 $repeatSubmission = Invoke-Api POST "/api/v1/literature/imports" @{
-    items = @(@{
-        source = "openalex"
-        external_id = $externalId
-        license_acknowledged = $false
-    })
+    items = @($importItem)
 }
 $repeat = Wait-Import $repeatSubmission.batch_id
 $repeatItem = $repeat.items | Select-Object -First 1
@@ -147,4 +160,4 @@ if ($repeat.status -ne "succeeded" -or $repeatItem.paper_id -ne $paperId) {
 }
 
 Write-Host "PASS: remote literature import is searchable, traceable and idempotent."
-Write-Host "paper_id=$paperId external_id=$externalId staged_key=$($item.details.staged_storage_key)"
+Write-Host "paper_id=$paperId source=$($item.details.selected_source) external_id=$externalId staged_key=$($item.details.staged_storage_key)"

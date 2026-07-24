@@ -9,6 +9,7 @@ WORKDIR /app
 COPY alembic.ini ./
 COPY pyproject.toml ./
 COPY app ./app
+COPY scripts ./scripts
 RUN pip install .
 
 EXPOSE 8000

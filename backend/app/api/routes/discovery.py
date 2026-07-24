@@ -61,9 +61,15 @@ def sources(request: Request):
                 {
                     "source": source,
                     "role": "search_and_resolve",
-                    "configured": bool(settings.openalex_api_key) if source == "openalex" else True,
-                    "requires_key": False,
-                    "notes": "A free API key is recommended for usable daily limits." if source == "openalex" else "",
+                    "configured": bool(settings.core_api_key) if source == "core" else True,
+                    "requires_key": source == "core",
+                    "notes": (
+                        "CORE_API_KEY is required."
+                        if source == "core"
+                        else "Requests are globally limited to one every three seconds."
+                        if source == "arxiv"
+                        else "A free API key is recommended for usable daily limits."
+                    ),
                 }
                 for source in discovery.providers
             ] + [
@@ -121,16 +127,20 @@ def download(body: DiscoveryDownloadRequest, request: Request):
         paper = discovery.resolve(
             source=body.source, external_id=body.external_id, openalex_id=body.openalex_id, doi=body.doi
         )
-        candidate = discovery.choose_download_candidate(
-            paper, allow_unknown_license=body.allow_unknown_license
-        )
-        result = PdfDownloadService(settings).download(
-            paper.external_id,
-            candidate,
-            doi=paper.doi,
-            title=paper.title,
-            allow_unknown_license=body.allow_unknown_license,
-        )
-        return _json(result, request, status.HTTP_201_CREATED)
+        last_download_error = None
+        for candidate in discovery.import_candidates(paper):
+            try:
+                result = PdfDownloadService(settings).download(
+                    paper.external_id,
+                    candidate,
+                    doi=paper.doi,
+                    title=paper.title,
+                )
+                return _json(result, request, status.HTTP_201_CREATED)
+            except PdfDownloadError as exc:
+                last_download_error = exc
+        if last_download_error:
+            raise last_download_error
+        raise DiscoveryError("NO_DOWNLOAD_CANDIDATE", "No PDF download candidate is available.", 404)
     except (DiscoveryError, PdfDownloadError) as exc:
         return _error(request, exc.code, str(exc), exc.status_code)

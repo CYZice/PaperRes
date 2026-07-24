@@ -13,7 +13,8 @@ class ModelEndpointConfig(BaseModel):
     enabled: bool = True
     timeout_seconds: int = 60
     credential_id: str | None = None
-    max_concurrency: int = 1
+    # Selected credential capacity. ProviderConfig has no global concurrency cap.
+    max_concurrency: int = 5
     rpm_limit: int | None = None
     tpm_limit: int | None = None
     breaker_threshold: int = 5
@@ -41,7 +42,7 @@ class Settings(BaseSettings):
     discovery_storage_provider: str = "local"
     discovery_max_download_bytes: int = 50 * 1024 * 1024
     discovery_request_timeout_seconds: int = 30
-    discovery_search_timeout_seconds: float = 3.0
+    discovery_search_timeout_seconds: float = 8.0
     discovery_cache_fresh_seconds: int = 300
     discovery_cache_stale_seconds: int = 86400
     literature_search_session_seconds: int = 900
@@ -49,6 +50,7 @@ class Settings(BaseSettings):
     discovery_allow_fake_ip_dns: bool = False
     discovery_contact_email: str | None = None
     openalex_api_key: str | None = None
+    core_api_key: str | None = None
     unpaywall_email: str | None = None
     cos_bucket: str | None = None
     cos_region: str | None = None
@@ -97,9 +99,23 @@ class Settings(BaseSettings):
     rerank_enabled: bool = False
     rerank_timeout_seconds: int = 60
     embedding_batch_size: int = 32
+    embedding_max_input_chars: int = Field(default=12000, ge=1000, le=100000)
+    embedding_batch_max_chars: int = Field(default=24000, ge=1000, le=500000)
     batch_active_window: int = 10
     task_orphan_grace_seconds: int = 300
     provider_event_retention_days: int = 30
+    pipeline_enabled: bool = False
+    pipeline_expand_chunk_size: int = Field(default=500, ge=1, le=5000)
+    pipeline_dispatch_interval_seconds: int = Field(default=2, ge=1, le=60)
+    pipeline_delivery_lease_seconds: int = Field(default=60, ge=10, le=600)
+    pipeline_redis_buffer_multiplier: int = Field(default=3, ge=1, le=10)
+    pipeline_overdue_seconds: int = Field(default=900, ge=60)
+    harvest_enabled: bool = False
+    harvest_expand_buffer_items: int = Field(default=500, ge=100, le=10000)
+    harvest_dispatch_interval_seconds: int = Field(default=10, ge=2, le=300)
+    harvest_max_attempts: int = Field(default=3, ge=1, le=10)
+    harvest_cli_enabled: bool = True
+    harvest_cli_workers: int = Field(default=20, ge=1, le=200)
 
     @classmethod
     def settings_customise_sources(
@@ -193,6 +209,20 @@ class Settings(BaseSettings):
         """Validate static runtime settings; provider credentials live in the database."""
         if self.embedding_dimension != 1024:
             raise ValueError("EMBEDDING_DIMENSION must be 1024 for the current pgvector schema.")
+        if self.app_env == "production":
+            missing = [
+                name
+                for name, value in (
+                    ("API_AUTH_TOKEN", self.api_auth_token),
+                    ("ADMIN_API_TOKEN", self.admin_api_token),
+                    ("ADMIN_SECRETS_MASTER_KEY", self.admin_secrets_master_key),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    f"Production requires: {', '.join(missing)}."
+                )
 
 
 @lru_cache

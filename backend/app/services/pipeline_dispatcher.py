@@ -21,18 +21,19 @@ from app.models.operational_control import (
 )
 from app.models.paper_task import PaperTask
 from app.services.pipeline_batch_service import PipelineBatchService
+from app.services.pipeline_service import PIPELINE_VERSION
 from app.services.task_queue_constants import (
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,
     INDEX_QUEUE,
     INGEST_QUEUE,
     PARSE_QUEUE,
-    REMOTE_IMPORT_QUEUE,
+    REMOTE_FETCH_QUEUE,
 )
 
 PIPELINE_QUEUE_NAMES = (
     INGEST_QUEUE,
-    REMOTE_IMPORT_QUEUE,
+    REMOTE_FETCH_QUEUE,
     PARSE_QUEUE,
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,
@@ -67,6 +68,7 @@ def reserve_due_deliveries(
     claimed_at = now or datetime.now(UTC)
     overdue_before = claimed_at - timedelta(seconds=overdue_seconds)
     base_filters = (
+            PaperTask.pipeline_version == PIPELINE_VERSION,
             PaperTask.queue_name == queue_name,
             PaperTask.delivery_status == "pending",
             PaperTask.available_at <= claimed_at,
@@ -245,6 +247,7 @@ def release_expired_delivery_leases(
             select(PaperTask.task_id)
             .where(
                 PaperTask.delivery_status == "dispatching",
+                PaperTask.pipeline_version == PIPELINE_VERSION,
                 PaperTask.delivery_lease_until < released_at,
             )
             .with_for_update(skip_locked=True)
@@ -267,7 +270,10 @@ def recover_missing_enqueued_deliveries(
             PaperTask.task_id,
             PaperTask.delivery_generation,
         )
-        .where(PaperTask.delivery_status == "enqueued")
+        .where(
+            PaperTask.delivery_status == "enqueued",
+            PaperTask.pipeline_version == PIPELINE_VERSION,
+        )
         .order_by(PaperTask.updated_at)
         .limit(limit)
         .with_for_update(skip_locked=True)
@@ -314,6 +320,7 @@ def release_expired_run_leases(
         )
         .where(
             PaperTask.run_token.is_not(None),
+            PaperTask.pipeline_version == PIPELINE_VERSION,
             PaperTask.run_lease_until < released_at,
             PaperTask.status.in_(("running", "waiting_external")),
         )
@@ -431,7 +438,7 @@ def embedding_delivery_capacity(connection, db) -> int:
 
 def dispatch_pipeline_once(connection=None) -> dict:
     settings = get_settings()
-    if not settings.pipeline_v2_enabled:
+    if not settings.pipeline_enabled:
         return {"status": "disabled", "reserved": 0, "enqueued": 0, "failed": 0}
 
     redis_connection = connection or redis.Redis.from_url(settings.redis_url)

@@ -263,29 +263,6 @@ def test_enqueue_task_reuses_an_active_duplicate_job(monkeypatch):
     assert captured["kwargs"]["job_timeout"] == 7200
 
 
-def test_remote_import_is_routed_to_dedicated_queue(monkeypatch):
-    captured = {}
-
-    class Db:
-        def get(self, _model, _task_id):
-            return SimpleNamespace(operation=task_queue.REMOTE_IMPORT_OPERATION)
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(task_queue, "SessionLocal", Db)
-    monkeypatch.setattr(
-        task_queue,
-        "_enqueue_unique",
-        lambda queue_name, *_args, **_kwargs: captured.setdefault("queue", queue_name),
-    )
-
-    task_queue.enqueue_task("task_remote")
-
-    assert captured["queue"] == task_queue.REMOTE_IMPORT_QUEUE
-    assert task_queue.REMOTE_IMPORT_QUEUE in task_queue.QUEUE_NAMES
-
-
 def test_enqueue_task_rejects_a_terminal_duplicate_job(monkeypatch):
     class Db:
         def get(self, _model, _task_id):
@@ -512,7 +489,7 @@ def test_orphan_workflow_gets_a_new_delivery_job_id():
     assert run.details["queue"]["error_code"] == "ORPHAN_WORKFLOW_RECOVERED"
 
 
-def test_cancelled_batch_task_releases_its_window(monkeypatch):
+def test_cancelled_legacy_process_task_does_not_dispatch_more_imports():
     item = SimpleNamespace(batch_id="batch_1", status="retrying", error_message=None)
     batch = SimpleNamespace(
         batch_id="batch_1", failed_items=0, completed_items=0, status="processing"
@@ -532,11 +509,9 @@ def test_cancelled_batch_task_releases_its_window(monkeypatch):
         def scalar(self, _statement):
             return None
 
-    monkeypatch.setattr(task_queue, "dispatch_batch_window", lambda *_args: ["task_next"])
-
     next_ids = task_queue.cancel_process_task(Db(), task)
 
-    assert next_ids == ["task_next"]
+    assert next_ids == []
     assert task.status == "cancelled"
     assert item.status == "cancelled"
     assert batch.failed_items == 1
@@ -544,7 +519,7 @@ def test_cancelled_batch_task_releases_its_window(monkeypatch):
     assert "next_enqueue_at" not in task.details["queue"]
 
 
-def test_one_processing_task_completes_all_attached_batch_items(monkeypatch):
+def test_one_legacy_processing_task_completes_all_attached_batch_items():
     items = {
         "item_1": SimpleNamespace(
             batch_id="batch_1", status="running", error_message=None, details={}
@@ -573,15 +548,9 @@ def test_one_processing_task_completes_all_attached_batch_items(monkeypatch):
         def scalar(self, _statement):
             return None
 
-    monkeypatch.setattr(
-        task_queue,
-        "dispatch_batch_window",
-        lambda _db, batch_id: [f"next:{batch_id}"],
-    )
-
     next_ids = task_queue._finish_batch_item(Db(), task, "succeeded")
 
-    assert set(next_ids) == {"next:batch_1", "next:batch_2"}
+    assert next_ids == []
     assert all(item.status == "succeeded" for item in items.values())
     assert all(item.details["stage"] == "ready" for item in items.values())
     assert all(batch.status == "succeeded" for batch in batches.values())

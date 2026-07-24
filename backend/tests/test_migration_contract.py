@@ -87,6 +87,7 @@ def test_pipeline_v2_migration_adds_leases_claims_and_dispatch_indexes():
         "uq_evidence_embeddings_representation_model",
     ):
         assert value in source
+    assert "':pdf'" not in source
 
 
 def test_provider_channel_migration_is_replaced_by_role_consolidation():
@@ -133,6 +134,23 @@ def test_staged_import_migration_hard_renames_and_backfills_pipeline():
         "max_concurrency",
         "staged_import",
         "literature-ingest",
+        "uq_pipeline_stage_per_root",
+    ):
+        assert value in source
+
+
+def test_import_pipeline_v3_migration_adds_generic_staged_artifacts():
+    source = (
+        Path(__file__).parents[1]
+        / "app/db/migrations/versions/0015_import_pipeline_v3.py"
+    ).read_text(encoding="utf-8")
+
+    for value in (
+        "staged_artifacts",
+        "staged_artifact_id",
+        "remote_fetch",
+        "register",
+        "Pipeline V2 import tasks must be drained",
         "uq_pipeline_stage_per_root",
     ):
         assert value in source

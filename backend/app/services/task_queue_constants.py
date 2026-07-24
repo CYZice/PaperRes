@@ -1,7 +1,7 @@
 INTERACTIVE_QUEUE = "literature-interactive"
 INGEST_QUEUE = "literature-ingest"
 MAINTENANCE_QUEUE = "literature-maintenance"
-REMOTE_IMPORT_QUEUE = "literature-remote-import"
+REMOTE_FETCH_QUEUE = "literature-remote-fetch"
 PARSE_QUEUE = "literature-parse"
 CONTENT_QUEUE = "literature-content"
 EMBEDDING_QUEUE = "literature-embedding"
@@ -13,7 +13,7 @@ QUEUE_NAMES = [
     INTERACTIVE_QUEUE,
     INGEST_QUEUE,
     MAINTENANCE_QUEUE,
-    REMOTE_IMPORT_QUEUE,
+    REMOTE_FETCH_QUEUE,
     PARSE_QUEUE,
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,

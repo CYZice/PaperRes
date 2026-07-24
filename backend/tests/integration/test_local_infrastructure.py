@@ -43,7 +43,7 @@ def test_real_postgres_redis_and_rq_round_trip():
     assert job.return_value() == "ready"
 
 
-def test_pipeline_v2_schema_is_migrated():
+def test_current_pipeline_schema_is_migrated():
     with psycopg.connect(POSTGRES_DSN) as database:
         columns = {
             row[0]
@@ -65,6 +65,26 @@ def test_pipeline_v2_schema_is_migrated():
                 """
             )
         }
+        staged_artifact_columns = {
+            row[0]
+            for row in database.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'staged_artifacts'
+                """
+            )
+        }
+        import_item_columns = {
+            row[0]
+            for row in database.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'import_batch_items'
+                """
+            )
+        }
 
     assert {
         "queue_name",
@@ -80,6 +100,10 @@ def test_pipeline_v2_schema_is_migrated():
         "uq_pipeline_stage_per_root",
         "uq_paper_tasks_idempotency",
     }.issubset(indexes)
+    assert {"artifact_id", "storage_key", "sha256", "paper_id"}.issubset(
+        staged_artifact_columns
+    )
+    assert "staged_artifact_id" in import_item_columns
 
 
 def test_pipeline_dispatch_and_claim_are_durable(monkeypatch):
@@ -90,7 +114,7 @@ def test_pipeline_dispatch_and_claim_are_durable(monkeypatch):
     from app.services.pipeline_batch_service import PipelineBatchService
     from app.services.pipeline_service import claim_stage_task
 
-    monkeypatch.setenv("PIPELINE_V2_ENABLED", "true")
+    monkeypatch.setenv("PIPELINE_ENABLED", "true")
     get_settings.cache_clear()
     connection = redis.Redis.from_url(REDIS_URL)
     connection.flushdb()
@@ -115,7 +139,7 @@ def test_pipeline_dispatch_and_claim_are_durable(monkeypatch):
         stage = db.scalar(
             select(PaperTask).where(
                 PaperTask.batch_id == batch.batch_id,
-                PaperTask.operation == "remote_import",
+                PaperTask.operation == "remote_fetch",
             )
         )
         assert stage is not None

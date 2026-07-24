@@ -261,10 +261,10 @@ def import_staged(
 ):
     _enabled()
     settings = get_settings()
-    if not settings.pipeline_v2_enabled:
+    if not settings.pipeline_enabled:
         raise HTTPException(
             status_code=503,
-            detail="Pipeline V2 is required for staged corpus imports.",
+            detail="The import pipeline is disabled.",
         )
     job = db.get(HarvestJob, job_id)
     if not job:

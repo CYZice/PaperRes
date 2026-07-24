@@ -16,6 +16,7 @@ from app.core.ids import new_id
 from app.db.session import SessionLocal
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
+from app.models.harvest import CorpusDocument, HarvestJob, HarvestJobItem
 from app.models.import_batch import ImportBatchItem
 from app.models.operational_control import ExecutionAttempt
 from app.models.paper import Paper
@@ -26,7 +27,6 @@ from app.services.embedding_index_service import EmbeddingIndexService
 from app.services.enrichment_service import EnrichmentService
 from app.services.evidence_builder import EvidenceBuilderService
 from app.services.external_errors import classify_external_error
-from app.services.harvest_service import HarvestService
 from app.services.metadata_enrichment_service import MetadataEnrichmentService
 from app.services.mineru_service import MinerUService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchIndexService
@@ -36,16 +36,16 @@ from app.services.pipeline_service import (
     cancel_owned_stage_and_root,
     claim_stage_task,
     complete_stage_and_schedule_successors,
-    complete_stage_and_skip_remaining,
     fail_stage_and_root,
     release_stage_run,
     renew_stage_run,
 )
-from app.services.remote_import_service import RemoteImportService
+from app.services.remote_fetch_service import RemoteFetchService
+from app.services.staged_artifact_service import ImportRegistrationService
 
 RUN_LEASE_SECONDS = {
-    "remote_import": 300,
-    "staged_import": 300,
+    "remote_fetch": 300,
+    "register": 300,
     "parse": 300,
     "evidence": 1800,
     "resource_context": 1800,
@@ -134,8 +134,8 @@ def execute_pipeline_stage(task_id: str, delivery_generation: int) -> None:
             RUN_LEASE_SECONDS[task.operation],
         ):
             {
-                "remote_import": _run_remote_import,
-                "staged_import": _run_staged_import,
+                "remote_fetch": _run_remote_fetch,
+                "register": _run_register,
                 "parse": _run_parse,
                 "evidence": _run_evidence,
                 "resource_context": _run_resource_context,
@@ -149,92 +149,45 @@ def execute_pipeline_stage(task_id: str, delivery_generation: int) -> None:
         db.close()
 
 
-def _run_remote_import(db, task_id: str, run_token: str, attempt_id: str) -> None:
+def _run_remote_fetch(db, task_id: str, run_token: str, attempt_id: str) -> None:
     task = _owned_task(db, task_id, run_token)
-    remote = dict((task.details or {}).get("remote") or {})
     db.commit()
-    result = RemoteImportService(db, get_settings()).run(
-        task,
-        source=remote.get("source"),
-        external_id=remote.get("external_id"),
-        options=remote.get("options") or None,
-        preferred_source=remote.get("preferred_source"),
-        license_acknowledged=bool(remote.get("license_acknowledged")),
-    )
+    result = RemoteFetchService(db, get_settings()).run(task)
     task = _owned_task(db, task_id, run_token)
     root = db.get(PaperTask, task.root_task_id)
     if not root:
         raise PipelineInvariantError("Pipeline root task was not found.")
-    task.paper_id = result.paper.paper_id
-    root.paper_id = result.paper.paper_id
-    task.details = {
-        **dict(task.details or {}),
-        "result": {
-            "paper_id": result.paper.paper_id,
-            "duplicate": result.duplicate,
-            "staged_storage_key": result.staged_storage_key,
-        },
+    if result.paper:
+        task.paper_id = result.paper.paper_id
+        root.paper_id = result.paper.paper_id
+    fetch_result = {
+        "paper_id": result.paper.paper_id if result.paper else None,
+        "staged_artifact_id": (
+            result.artifact.artifact_id if result.artifact else None
+        ),
+        "duplicate": result.duplicate,
+        "selected_source": result.selected_source,
     }
+    task.details = {**dict(task.details or {}), "result": fetch_result}
     root.details = {
         **dict(root.details or {}),
-        "result": dict(task.details["result"]),
+        "fetch_result": fetch_result,
         "source_attempts": (task.details or {}).get("source_attempts", []),
         "selected_source": (task.details or {}).get("selected_source"),
     }
-    if task.batch_item_id:
-        item = db.get(ImportBatchItem, task.batch_item_id)
-        if item:
-            item.paper_id = result.paper.paper_id
-            item.duplicate_of_paper_id = (
-                result.paper.paper_id if result.duplicate else None
-            )
-            item.details = {
-                **dict(item.details or {}),
-                "duplicate": result.duplicate,
-                "source_attempts": (task.details or {}).get("source_attempts", []),
-                "selected_source": (task.details or {}).get("selected_source"),
-            }
-    ready = (
-        result.duplicate
-        and result.paper.parse_status == "succeeded"
-        and result.paper.evidence_status == "ready"
-        and result.paper.embedding_status == "ready"
-        and (
-            result.paper.index_status == "ready"
-            or db.get(PaperSearchDocument, result.paper.paper_id) is not None
-        )
-    )
-    if ready:
-        attempt = db.get(ExecutionAttempt, attempt_id)
-        output_fingerprint = _stage_fingerprint(db, task, output=True)
-        if attempt:
-            attempt.status = "succeeded"
-            attempt.stage = "succeeded"
-            attempt.output_fingerprint = output_fingerprint
-            attempt.finished_at = datetime.now(UTC)
-        complete_stage_and_skip_remaining(
-            db,
-            task_id=task_id,
-            run_token=run_token,
-            output_fingerprint=output_fingerprint,
-        )
-        db.commit()
-        return
     _complete(db, task_id, run_token, attempt_id)
 
 
-def _run_staged_import(
-    db, task_id: str, run_token: str, attempt_id: str
-) -> None:
+def _run_register(db, task_id: str, run_token: str, attempt_id: str) -> None:
     task = _owned_task(db, task_id, run_token)
-    harvest_item_id = str((task.details or {}).get("harvest_item_id") or "")
-    if not harvest_item_id or not task.batch_item_id:
-        raise PipelineInvariantError(
-            "Staged import task is missing its Harvest item association."
-        )
-    paper, duplicate, completed_stages = HarvestService(
-        db, get_settings()
-    ).register_staged_item(harvest_item_id, task.batch_item_id)
+    if not task.batch_item_id:
+        raise PipelineInvariantError("Register task is missing its batch item.")
+    registration = ImportRegistrationService(db, get_settings()).register(
+        task.batch_item_id
+    )
+    paper = registration.paper
+    duplicate = registration.duplicate
+    completed_stages = registration.completed_stages
     task = _owned_task(db, task_id, run_token)
     root = db.get(PaperTask, task.root_task_id)
     if not root:
@@ -255,6 +208,22 @@ def _run_staged_import(
             | completed_stages
         ),
     }
+    harvest_item = db.scalar(
+        select(HarvestJobItem).where(
+            HarvestJobItem.import_batch_item_id == task.batch_item_id
+        )
+    )
+    if harvest_item:
+        harvest_item.status = "registered"
+        harvest_item.registered_paper_id = paper.paper_id
+        document = db.get(CorpusDocument, harvest_item.document_id)
+        if document:
+            document.registered_paper_id = paper.paper_id
+        from app.services.harvest_service import HarvestService
+
+        HarvestService(db, get_settings()).reconcile_job(
+            db.get(HarvestJob, harvest_item.job_id)
+        )
     _complete(db, task_id, run_token, attempt_id)
 
 
@@ -339,15 +308,32 @@ def _run_vectorize(db, task_id: str, run_token: str, attempt_id: str) -> None:
     task = _owned_task(db, task_id, run_token)
     paper = _paper_for_task(db, task)
     options = dict((task.details or {}).get("options") or {})
+
+    def record_progress(
+        completed_batches: int,
+        total_batches: int,
+        embedded_count: int,
+        target_count: int,
+    ) -> None:
+        owned = _owned_task(db, task_id, run_token)
+        owned.details = {
+            **dict(owned.details or {}),
+            "vectorize_progress": {
+                "completed_batches": completed_batches,
+                "total_batches": total_batches,
+                "embedded_count": embedded_count,
+                "target_count": target_count,
+            },
+        }
+        _check_cancel_and_renew(db, task_id, run_token)
+
     result = EmbeddingIndexService(db, get_settings()).build_for_paper(
         paper,
         force_rebuild=bool(options.get("force")),
         should_cancel=lambda: _check_cancel_and_renew(
             db, task_id, run_token
         ),
-        on_progress=lambda *_: _check_cancel_and_renew(
-            db, task_id, run_token
-        ),
+        on_progress=record_progress,
     )
     paper_index = PaperSearchIndexService(db, get_settings())
     paper_index.build_for_paper(paper, include_embedding=False)
@@ -463,7 +449,19 @@ def _handle_stage_failure(
             details.get("backpressure_count", 0)
         ) + 1
     else:
-        failures += 1
+        progress = int(
+            dict(details.get("vectorize_progress") or {}).get(
+                "embedded_count", 0
+            )
+        )
+        previous_failure_progress = int(
+            details.get("last_failure_progress", 0)
+        )
+        if task.operation == "vectorize" and progress > previous_failure_progress:
+            failures = 1
+            details["last_failure_progress"] = progress
+        else:
+            failures += 1
         details["failure_count"] = failures
     task.details = details
     task.error_code = classified.code
@@ -667,12 +665,9 @@ def _stage_fingerprint(db, task: PaperTask, *, output: bool) -> str:
         "operation": task.operation,
         "paper_id": task.paper_id,
     }
-    if task.operation in {"remote_import", "staged_import"}:
+    if task.operation in {"remote_fetch", "register"}:
         payload["remote"] = (task.details or {}).get("remote")
-        payload["harvest_item_id"] = (task.details or {}).get("harvest_item_id")
-        payload["corpus_document_id"] = (task.details or {}).get(
-            "corpus_document_id"
-        )
+        payload["batch_item_id"] = task.batch_item_id
         if output:
             payload["result"] = (task.details or {}).get("result")
     if task.paper_id:

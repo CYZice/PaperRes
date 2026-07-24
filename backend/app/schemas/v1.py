@@ -469,7 +469,8 @@ class LiteratureImportRequest(StrictModel):
 
 
 class IngestPaperResponse(BaseModel):
-    paper: PaperSummary
+    batch_id: str
+    item_id: str
     task: TaskResponse
 
 
@@ -632,6 +633,7 @@ class ImportBatchItemResponse(BaseModel):
     item_id: str
     source_key: str
     paper_id: str | None = None
+    staged_artifact_id: str | None = None
     task_id: str | None = None
     status: str
     current_stage: str | None = None

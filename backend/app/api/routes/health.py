@@ -5,6 +5,7 @@ from time import perf_counter
 import redis
 import requests
 from fastapi import APIRouter
+from rq.registry import ScheduledJobRegistry
 from sqlalchemy import func, select, text
 
 from app.core.config import get_settings
@@ -15,7 +16,6 @@ from app.models.operational_control import (
     ProviderCredential,
 )
 from app.schemas.v1 import HealthResponse, SystemHealthResponse
-from rq.registry import ScheduledJobRegistry
 from app.services.task_queue import QUEUE_NAMES
 
 router = APIRouter(tags=["System"])
@@ -214,7 +214,7 @@ def system_health() -> dict:
         "capabilities": [
             "paper_catalog",
             "literature_federation",
-            "remote_import",
+            "remote_fetch",
             "agent_api",
             "pipeline",
         ],

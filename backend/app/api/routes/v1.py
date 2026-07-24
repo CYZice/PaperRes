@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+import tempfile
 import uuid
 from hashlib import sha256
 from math import ceil
@@ -71,22 +72,17 @@ from app.schemas.v1 import (
     WorkflowRunResponse,
     WorkflowSubmissionResponse,
 )
-from app.services.batch_import_service import BatchImportService
-from app.services.ingestion_service import IngestionService
 from app.services.literature_search_service import LiteratureSearchService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
 from app.services.pipeline_batch_service import PipelineBatchService
 from app.services.pipeline_service import (
     PIPELINE_STAGE_ORDER,
+    PIPELINE_VERSION,
     reconcile_import_batch,
-    submit_pipeline_for_paper,
 )
 from app.services.retrieval_service import RetrievalError, RetrievalService
-from app.services.task_queue import (
-    enqueue_submitted_process,
-    enqueue_submitted_workflow,
-    submit_process_task,
-)
+from app.services.staged_artifact_service import StagedArtifactService
+from app.services.task_queue import enqueue_submitted_workflow
 from app.services.task_queue_constants import PIPELINE_INTAKE_PAUSE_KEY
 from app.services.trace import trace_operation
 
@@ -129,7 +125,7 @@ def _error(
 
 def _pipeline_intake_paused() -> bool:
     settings = get_settings()
-    if not settings.pipeline_v2_enabled:
+    if not settings.pipeline_enabled:
         return False
     try:
         return bool(
@@ -328,18 +324,18 @@ def _summary(db: Session, paper: Paper) -> PaperSummary:
 
 
 def _import_batch_payload(db: Session, batch: ImportBatch) -> dict:
-    pipeline_v2 = (batch.details or {}).get("pipeline_version") == 2
+    current_pipeline = (batch.details or {}).get("pipeline_version") == PIPELINE_VERSION
     statement = select(ImportBatchItem).where(
         ImportBatchItem.batch_id == batch.batch_id
     )
     statement = statement.order_by(
         ImportBatchItem.item_id
-        if pipeline_v2
+        if current_pipeline
         else ImportBatchItem.created_at,
         ImportBatchItem.item_id,
     )
-    items = db.scalars(statement.limit(101) if pipeline_v2 else statement).all()
-    next_cursor = items[99].item_id if pipeline_v2 and len(items) > 100 else None
+    items = db.scalars(statement.limit(101) if current_pipeline else statement).all()
+    next_cursor = items[99].item_id if current_pipeline and len(items) > 100 else None
     if next_cursor:
         items = items[:100]
     return {
@@ -364,6 +360,7 @@ def _import_batch_item_payload(item: ImportBatchItem) -> dict:
         "item_id": item.item_id,
         "source_key": item.source_key,
         "paper_id": item.paper_id,
+        "staged_artifact_id": item.staged_artifact_id,
         "task_id": item.pipeline_task_id or (item.details or {}).get("task_id"),
         "status": item.status,
         "current_stage": item.current_stage,
@@ -641,16 +638,22 @@ def search_literature(
 def import_literature(
     body: LiteratureImportRequest, request: Request, db: Session = Depends(get_db)
 ):
+    if not get_settings().pipeline_enabled:
+        return _error(request, "PIPELINE_DISABLED", "The import pipeline is disabled.", 503)
     if _pipeline_intake_paused():
         return _error(
             request,
             "PIPELINE_INTAKE_PAUSED",
-            "Pipeline V2 is not accepting new imports.",
+            "The import pipeline is not accepting new imports.",
             503,
         )
-    batch = BatchImportService(db, get_settings()).create_remote_batch(
-        [item.model_dump() for item in body.items]
-    )
+    service = PipelineBatchService(db)
+    batch = service.create_remote_batch(source="remote:auto")
+    service.append_remote_items(batch, [item.model_dump() for item in body.items])
+    batch.intake_closed = True
+    batch.expansion_status = "completed"
+    reconcile_import_batch(db, batch.batch_id)
+    db.commit()
     return _json(_import_batch_payload(db, batch), request, status.HTTP_202_ACCEPTED)
 
 
@@ -665,18 +668,18 @@ def create_import_batch(
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
-    if not settings.pipeline_v2_enabled:
+    if not settings.pipeline_enabled:
         return _error(
             request,
-            "PIPELINE_V2_DISABLED",
-            "Large import batches require Pipeline V2.",
+            "PIPELINE_DISABLED",
+            "The import pipeline is disabled.",
             503,
         )
     if _pipeline_intake_paused():
         return _error(
             request,
             "PIPELINE_INTAKE_PAUSED",
-            "Pipeline V2 is not accepting new import batches.",
+            "The import pipeline is not accepting new import batches.",
             503,
         )
     batch = PipelineBatchService(db).create_remote_batch(
@@ -703,18 +706,18 @@ def create_manifest_import_batch(
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
-    if not settings.pipeline_v2_enabled:
+    if not settings.pipeline_enabled:
         return _error(
             request,
-            "PIPELINE_V2_DISABLED",
-            "Manifest import requires Pipeline V2.",
+            "PIPELINE_DISABLED",
+            "The import pipeline is disabled.",
             503,
         )
     if _pipeline_intake_paused():
         return _error(
             request,
             "PIPELINE_INTAKE_PAUSED",
-            "Pipeline V2 is not accepting new manifests.",
+            "The import pipeline is not accepting new manifests.",
             503,
         )
     suffix = Path(file.filename or "").suffix.lower()
@@ -771,11 +774,13 @@ def append_import_batch_items(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    if not get_settings().pipeline_enabled:
+        return _error(request, "PIPELINE_DISABLED", "The import pipeline is disabled.", 503)
     if _pipeline_intake_paused():
         return _error(
             request,
             "PIPELINE_INTAKE_PAUSED",
-            "Pipeline V2 is not accepting new batch items.",
+            "The import pipeline is not accepting new batch items.",
             503,
         )
     batch = db.get(ImportBatch, batch_id)
@@ -787,7 +792,7 @@ def append_import_batch_items(
             404,
             batch_id=batch_id,
         )
-    if (batch.details or {}).get("pipeline_version") != 2:
+    if (batch.details or {}).get("pipeline_version") != PIPELINE_VERSION:
         return _error(
             request,
             "IMPORT_BATCH_NOT_APPENDABLE",
@@ -832,11 +837,11 @@ def finalize_import_batch(
             404,
             batch_id=batch_id,
         )
-    if (batch.details or {}).get("pipeline_version") != 2:
+    if (batch.details or {}).get("pipeline_version") != PIPELINE_VERSION:
         return _error(
             request,
             "IMPORT_BATCH_NOT_FINALIZABLE",
-            "This import batch does not use Pipeline V2.",
+            "This historical import batch is read-only.",
             409,
         )
     batch.intake_closed = True
@@ -899,77 +904,100 @@ def get_import_batch_items(
 
 @router.post("/import-batches/{batch_id}/retry-failed", response_model=ImportBatchRetryResponse)
 def retry_import_batch(batch_id: str, request: Request, db: Session = Depends(get_db)):
+    if not get_settings().pipeline_enabled:
+        return _error(request, "PIPELINE_DISABLED", "The import pipeline is disabled.", 503)
     batch = db.get(ImportBatch, batch_id)
     if not batch:
         return _error(
             request, "IMPORT_BATCH_NOT_FOUND", "Import batch not found.", 404, batch_id=batch_id
         )
-    retried = BatchImportService(db, get_settings()).retry_failed(batch)
+    if (batch.details or {}).get("pipeline_version") != PIPELINE_VERSION:
+        return _error(
+            request,
+            "IMPORT_BATCH_READ_ONLY",
+            "This historical import batch is read-only.",
+            409,
+        )
+    retried = PipelineBatchService(db).retry_failed_items(batch)
+    db.commit()
     return _json(
         {"batch_id": batch.batch_id, "retried_items": retried, "status": batch.status}, request
     )
 
 
-@router.post("/papers", status_code=status.HTTP_201_CREATED, response_model=IngestPaperResponse)
+@router.post(
+    "/papers",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=IngestPaperResponse,
+)
 def ingest_paper(
     request: Request,
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     db: Session = Depends(get_db),
 ):
+    settings = get_settings()
+    if not settings.pipeline_enabled:
+        return _error(request, "PIPELINE_DISABLED", "The import pipeline is disabled.", 503)
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        return _error(request, "INVALID_ARGUMENT", "Uploaded file must be a PDF.", 400)
+    temporary_path = None
     try:
-        settings = get_settings()
-        result = IngestionService(
-            db, settings.storage_root, settings.max_upload_bytes
-        ).ingest_uploaded_pdf(file, title)
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as output:
+            temporary_path = Path(output.name)
+            size = 0
+            while chunk := file.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > settings.max_upload_bytes:
+                    raise ValueError("Uploaded PDF exceeds the configured limit.")
+                output.write(chunk)
+        if not size:
+            raise ValueError("Uploaded PDF file is empty.")
+        metadata = {"title": title} if title else {}
+        artifact = StagedArtifactService(db, settings).stage_local_file(
+            temporary_path,
+            source_type="user_upload",
+            source_external_id=file.filename,
+            metadata_payload=metadata,
+        )
+        pipeline = PipelineBatchService(db)
+        batch = pipeline.create_staged_batch(source="user_upload", priority=100)
+        pipeline.append_staged_artifacts(
+            batch,
+            [
+                {
+                    "artifact": artifact,
+                    "source_key": file.filename,
+                    "metadata_payload": metadata,
+                }
+            ],
+        )
+        batch.intake_closed = True
+        batch.expansion_status = "completed"
+        reconcile_import_batch(db, batch.batch_id)
+        db.commit()
+        item = db.scalar(
+            select(ImportBatchItem).where(
+                ImportBatchItem.batch_id == batch.batch_id
+            )
+        )
+        task = db.get(PaperTask, item.pipeline_task_id) if item else None
+        if not item or not task:
+            raise RuntimeError("Upload Pipeline was not created.")
     except ValueError as exc:
+        db.rollback()
         return _error(request, "INVALID_ARGUMENT", str(exc), 400)
-    paper, ingest_task = db.get(Paper, result.paper_id), db.get(PaperTask, result.task_id)
-    if not paper or not ingest_task:
-        return _error(
-            request,
-            "INGEST_CONFLICT",
-            "Ingestion completed without a canonical paper or task.",
-            409,
-        )
-    if result.status == "duplicate":
-        ready = (
-            paper.parse_status == "succeeded"
-            and paper.evidence_status == "ready"
-            and paper.embedding_status == "ready"
-        )
-        if settings.pipeline_v2_enabled and not ready:
-            task, _ = submit_pipeline_for_paper(
-                db, paper.paper_id, provider="upload", priority=100
-            )
-            db.commit()
-        else:
-            operation = "pipeline" if settings.pipeline_v2_enabled else "process"
-            task = db.scalar(
-                select(PaperTask)
-                .where(
-                    PaperTask.paper_id == paper.paper_id,
-                    PaperTask.operation == operation,
-                )
-                .order_by(PaperTask.created_at.desc())
-                .limit(1)
-            ) or ingest_task
-    else:
-        if settings.pipeline_v2_enabled:
-            task, _ = submit_pipeline_for_paper(
-                db, paper.paper_id, provider="upload", priority=100
-            )
-            db.commit()
-        else:
-            task, created = submit_process_task(
-                db, paper.paper_id, provider="upload"
-            )
-            if created:
-                task = enqueue_submitted_process(db, task)
+    finally:
+        if temporary_path:
+            temporary_path.unlink(missing_ok=True)
     return _json(
-        {"paper": _summary(db, paper).model_dump(), "task": _task(task).model_dump()},
+        {
+            "batch_id": batch.batch_id,
+            "item_id": item.item_id,
+            "task": _task(task).model_dump(),
+        },
         request,
-        200 if result.status == "duplicate" else 201,
+        status.HTTP_202_ACCEPTED,
     )
 
 
@@ -1447,7 +1475,7 @@ def _task(task: PaperTask) -> TaskResponse:
         for key in ("stage", "provider", "result", "queue")
         if key in details
     }
-    if task.pipeline_version == 2:
+    if task.pipeline_version == PIPELINE_VERSION:
         safe_details["pipeline"] = {
             "root_task_id": task.root_task_id,
             "stage": task.stage,

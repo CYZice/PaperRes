@@ -99,10 +99,12 @@ class Settings(BaseSettings):
     rerank_enabled: bool = False
     rerank_timeout_seconds: int = 60
     embedding_batch_size: int = 32
+    embedding_max_input_chars: int = Field(default=12000, ge=1000, le=100000)
+    embedding_batch_max_chars: int = Field(default=24000, ge=1000, le=500000)
     batch_active_window: int = 10
     task_orphan_grace_seconds: int = 300
     provider_event_retention_days: int = 30
-    pipeline_v2_enabled: bool = False
+    pipeline_enabled: bool = False
     pipeline_expand_chunk_size: int = Field(default=500, ge=1, le=5000)
     pipeline_dispatch_interval_seconds: int = Field(default=2, ge=1, le=60)
     pipeline_delivery_lease_seconds: int = Field(default=60, ge=10, le=600)

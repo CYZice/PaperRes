@@ -21,15 +21,15 @@ from app.models.harvest import (
     HarvestJobItem,
 )
 from app.models.import_batch import ImportBatch, ImportBatchItem
-from app.models.paper import Paper
+from app.models.staged_artifact import StagedArtifact
 from app.schemas.discovery import DiscoveryDownloadCandidate
 from app.schemas.harvest import HarvestCreateRequest, HarvestEstimateRequest
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryError, DiscoveryService
-from app.services.ingestion_service import IngestionService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
-from app.services.pipeline_service import new_pipeline_tasks
+from app.services.pipeline_batch_service import PipelineBatchService
 from app.services.provider_control_service import SecretCipher
+from app.services.staged_artifact_service import StagedArtifactService
 
 OPENALEX_API_URL = "https://api.openalex.org"
 OPENALEX_CONTENT_URL = "https://content.openalex.org/works"
@@ -568,129 +568,58 @@ class HarvestService:
         items = self.db.scalars(statement).all()
         if not items:
             raise HarvestError("NO_STAGED_ITEMS", "No staged documents were selected.", 409)
-        batch = ImportBatch(
-            batch_id=new_id("batch"),
-            source="harvest",
-            status="running",
-            total_items=len(items),
-            priority=50,
-            intake_closed=True,
-            expansion_status="completed",
-            details={"pipeline_version": 2, "harvest_job_id": job.job_id},
-        )
-        self.db.add(batch)
+        pipeline = PipelineBatchService(self.db)
+        batch = pipeline.create_staged_batch(source="harvest", priority=50)
+        batch.details = {
+            **dict(batch.details or {}),
+            "harvest_job_id": job.job_id,
+        }
+        self.db.flush()
+        entries = []
+        for item in items:
+            document = self.db.get(CorpusDocument, item.document_id)
+            artifact = (
+                self.db.get(StagedArtifact, document.staged_artifact_id)
+                if document and document.staged_artifact_id
+                else None
+            )
+            if not document or not artifact:
+                raise HarvestError(
+                    "STAGED_ARTIFACT_NOT_FOUND",
+                    "The staged Harvest PDF is missing its artifact record.",
+                    409,
+                )
+            entries.append(
+                {
+                    "artifact": artifact,
+                    "source_key": f"harvest:{document.external_id}",
+                    "metadata_payload": document.metadata_payload,
+                }
+            )
+        pipeline.append_staged_artifacts(batch, entries)
+        batch.intake_closed = True
+        batch.expansion_status = "completed"
         self.db.flush()
         for item in items:
             document = self.db.get(CorpusDocument, item.document_id)
-            batch_item = ImportBatchItem(
-                item_id=new_id("batchitem"),
-                batch_id=batch.batch_id,
-                source_key=f"harvest:{document.external_id}",
-                status="pending",
-                metadata_payload={"corpus_document_id": document.document_id},
-                pipeline_version=2,
-                idempotency_key=f"harvest:{document.document_id}",
-                details={"stage": "staged_import"},
+            batch_item = self.db.scalar(
+                select(ImportBatchItem).where(
+                    ImportBatchItem.batch_id == batch.batch_id,
+                    ImportBatchItem.source_key == f"harvest:{document.external_id}",
+                )
             )
-            self.db.add(batch_item)
-            root, first_stage = new_pipeline_tasks(
-                paper_id=None,
-                initial_stage="staged_import",
-                provider="openalex_harvest",
-                batch_id=batch.batch_id,
-                batch_item_id=batch_item.item_id,
-                details={
-                    "harvest_item_id": item.item_id,
-                    "corpus_document_id": document.document_id,
-                },
-            )
-            self.db.add_all((root, first_stage))
-            batch_item.pipeline_task_id = root.task_id
-            batch_item.current_stage = "staged_import"
+            if not batch_item:
+                raise HarvestError(
+                    "IMPORT_BATCH_ITEM_NOT_CREATED",
+                    "The Harvest import item could not be created.",
+                    500,
+                    retryable=True,
+                )
             item.import_batch_id = batch.batch_id
             item.import_batch_item_id = batch_item.item_id
             item.status = "registering"
         self.db.commit()
         return batch
-
-    def register_staged_item(
-        self, item_id: str, import_batch_item_id: str
-    ) -> tuple[Paper, bool, set[str]]:
-        item = self.db.get(HarvestJobItem, item_id)
-        document = self.db.get(CorpusDocument, item.document_id) if item else None
-        batch_item = self.db.get(ImportBatchItem, import_batch_item_id)
-        if (
-            not item
-            or not document
-            or not document.pdf_storage_key
-            or not batch_item
-            or item.import_batch_item_id != batch_item.item_id
-        ):
-            raise HarvestError("STAGED_DOCUMENT_NOT_FOUND", "Staged document not found.", 404)
-        if document.registered_paper_id:
-            paper = self.db.get(Paper, document.registered_paper_id)
-            if not paper:
-                raise HarvestError(
-                    "REGISTERED_PAPER_NOT_FOUND",
-                    "The registered Paper no longer exists.",
-                    409,
-                )
-            item.status = "registered"
-            item.registered_paper_id = paper.paper_id
-            batch_item.paper_id = paper.paper_id
-            batch_item.duplicate_of_paper_id = paper.paper_id
-            self.reconcile_job(self.db.get(HarvestJob, item.job_id))
-            return paper, True, self._completed_paper_stages(paper)
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as output:
-                temporary_path = Path(output.name)
-            DiscoveryDownloadStorage(self.settings).download_to_path(
-                document.pdf_storage_key, temporary_path
-            )
-            with temporary_path.open("rb") as stream:
-                if stream.read(5) != b"%PDF-":
-                    raise HarvestError(
-                        "INVALID_PDF",
-                        "The staged document is not a valid PDF.",
-                        422,
-                    )
-            metadata = self._ingestion_metadata(document.metadata_payload)
-            with temporary_path.open("rb") as stream:
-                result = IngestionService(
-                    self.db, self.settings.storage_root, self.settings.max_upload_bytes
-                ).ingest_pdf_stream(
-                    stream,
-                    f"{document.external_id}.pdf",
-                    title=document.title,
-                    metadata=metadata,
-                    source_provenance="openalex_harvest",
-                )
-            paper = self.db.get(Paper, result.paper_id)
-            if not paper:
-                raise HarvestError(
-                    "PAPER_REGISTRATION_FAILED",
-                    "The staged document did not produce a Paper.",
-                    500,
-                    retryable=True,
-                )
-            duplicate = result.status == "duplicate"
-            document.registered_paper_id = result.paper_id
-            item.registered_paper_id = result.paper_id
-            item.status = "registered"
-            item.error_code = None
-            item.error_message = None
-            batch_item.paper_id = result.paper_id
-            batch_item.duplicate_of_paper_id = result.paper_id if duplicate else None
-            batch_item.details = {
-                **dict(batch_item.details or {}),
-                "duplicate": duplicate,
-            }
-            self.reconcile_job(self.db.get(HarvestJob, item.job_id))
-            return paper, duplicate, self._completed_paper_stages(paper)
-        finally:
-            if temporary_path:
-                temporary_path.unlink(missing_ok=True)
 
     def reconcile_job(self, job: HarvestJob | None) -> None:
         if not job:
@@ -720,24 +649,6 @@ class HarvestService:
         elif job.status not in {"paused", "waiting_quota", "cancelled", "failed"}:
             job.status = "downloading" if job.enumeration_complete else "enumerating"
 
-    @staticmethod
-    def _completed_paper_stages(paper: Paper) -> set[str]:
-        completed: set[str] = set()
-        if paper.parse_status != "succeeded":
-            return completed
-        completed.add("parse")
-        if paper.evidence_status != "ready":
-            return completed
-        completed.add("evidence")
-        if paper.multimodal_status != "ready":
-            return completed
-        completed.add("resource_context")
-        if paper.embedding_status != "ready":
-            return completed
-        completed.add("vectorize")
-        if paper.index_status == "ready":
-            completed.add("index")
-        return completed
 
     def _openalex_get(self, path: str, params: dict, *, operation: str) -> dict:
         credential, api_key, _ = self.credentials.lease(self.db, operation)
@@ -863,19 +774,11 @@ class HarvestService:
         for document in documents:
             if document.external_id in results:
                 continue
-            fallback_key = api_key
-            if binary:
-                try:
-                    _, fallback_key, _ = self.credentials.lease(
-                        self.db, "content"
-                    )
-                except HarvestError:
-                    continue
             candidate = DiscoveryDownloadCandidate(
                 provider="openalex_content",
                 url=(
                     f"{OPENALEX_CONTENT_URL}/{document.external_id}.pdf"
-                    f"?api_key={fallback_key}"
+                    f"?api_key={api_key}"
                 ),
                 access="unknown",
                 is_oa=False,
@@ -941,6 +844,12 @@ class HarvestService:
         return result
 
     def _mark_staged(self, item, document, result, source: str) -> None:
+        artifact = StagedArtifactService(self.db, self.settings).from_download(
+            result,
+            source_type="openalex_harvest",
+            source_external_id=document.external_id,
+            metadata_payload=document.metadata_payload,
+        )
         document.pdf_storage_key = result.storage_key
         document.metadata_storage_key = result.metadata_key
         document.pdf_sha256 = result.sha256
@@ -948,6 +857,7 @@ class HarvestService:
         document.download_source = source
         document.source_url = result.source_url
         document.staged_at = datetime.now(UTC)
+        document.staged_artifact_id = artifact.artifact_id
         item.status = "staged"
         item.selected_source = source
         item.error_code = None

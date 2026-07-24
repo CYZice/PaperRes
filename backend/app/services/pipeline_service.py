@@ -15,14 +15,14 @@ from app.services.task_queue_constants import (
     INDEX_QUEUE,
     INGEST_QUEUE,
     PARSE_QUEUE,
-    REMOTE_IMPORT_QUEUE,
+    REMOTE_FETCH_QUEUE,
 )
 
-PIPELINE_VERSION = 2
+PIPELINE_VERSION = 3
 PIPELINE_ROOT_OPERATION = "pipeline"
 PIPELINE_STAGE_ORDER = (
-    "remote_import",
-    "staged_import",
+    "remote_fetch",
+    "register",
     "parse",
     "evidence",
     "resource_context",
@@ -30,17 +30,17 @@ PIPELINE_STAGE_ORDER = (
     "index",
 )
 PIPELINE_DEPENDENCIES = {
-    "remote_import": frozenset(),
-    "staged_import": frozenset(),
-    "parse": frozenset(),
+    "remote_fetch": frozenset(),
+    "register": frozenset({"remote_fetch"}),
+    "parse": frozenset({"register"}),
     "evidence": frozenset({"parse"}),
     "resource_context": frozenset({"evidence"}),
     "vectorize": frozenset({"evidence", "resource_context"}),
     "index": frozenset({"vectorize"}),
 }
 PIPELINE_STAGE_WEIGHTS = {
-    "remote_import": 0.15,
-    "staged_import": 0.15,
+    "remote_fetch": 0.10,
+    "register": 0.05,
     "parse": 0.35,
     "evidence": 0.15,
     "resource_context": 0.10,
@@ -48,8 +48,8 @@ PIPELINE_STAGE_WEIGHTS = {
     "index": 0.05,
 }
 PIPELINE_QUEUE_BY_STAGE = {
-    "remote_import": REMOTE_IMPORT_QUEUE,
-    "staged_import": INGEST_QUEUE,
+    "remote_fetch": REMOTE_FETCH_QUEUE,
+    "register": INGEST_QUEUE,
     "parse": PARSE_QUEUE,
     "evidence": CONTENT_QUEUE,
     "resource_context": CONTENT_QUEUE,
@@ -77,8 +77,6 @@ def validate_stage(stage: str) -> None:
 
 def dependencies_satisfied(stage: str, completed: Collection[str]) -> bool:
     validate_stage(stage)
-    if stage == "parse":
-        return bool({"remote_import", "staged_import"} & set(completed))
     return PIPELINE_DEPENDENCIES[stage].issubset(completed)
 
 
@@ -88,32 +86,21 @@ def ready_successors(completed_stage: str, completed: Collection[str]) -> tuple[
     completed_set.add(completed_stage)
     return tuple(
         stage
-        for stage in PIPELINE_STAGE_ORDER
-        if stage not in {"remote_import", "staged_import"}
-        and stage not in completed_set
+        for stage in PIPELINE_STAGE_ORDER[
+            PIPELINE_STAGE_ORDER.index(completed_stage) + 1 :
+        ]
+        if stage not in completed_set
         and dependencies_satisfied(stage, completed_set)
     )[:1]
 
 
 def pipeline_progress(completed: Collection[str]) -> float:
     completed_set = set(completed)
-    intake_progress = (
-        PIPELINE_STAGE_WEIGHTS["remote_import"]
-        if {"remote_import", "staged_import"} & completed_set
-        else 0.0
-    )
     return min(
         1.0,
-        intake_progress
-        + sum(
+        sum(
             PIPELINE_STAGE_WEIGHTS[stage]
-            for stage in (
-                "parse",
-                "evidence",
-                "resource_context",
-                "vectorize",
-                "index",
-            )
+            for stage in PIPELINE_STAGE_ORDER
             if stage in completed_set
         ),
     )
@@ -181,19 +168,9 @@ def new_pipeline_tasks(
     validate_stage(initial_stage)
     created_at = now or datetime.now(UTC)
     root_id = new_id("task")
-    if initial_stage == "remote_import":
-        skipped_stages = ["staged_import"]
-    elif initial_stage == "staged_import":
-        skipped_stages = ["remote_import"]
-    else:
-        skipped_stages = [
-            "remote_import",
-            "staged_import",
-            *PIPELINE_STAGE_ORDER[
-                PIPELINE_STAGE_ORDER.index("parse") :
-                PIPELINE_STAGE_ORDER.index(initial_stage)
-            ],
-        ]
+    skipped_stages = list(
+        PIPELINE_STAGE_ORDER[: PIPELINE_STAGE_ORDER.index(initial_stage)]
+    )
     pipeline_details = {
         **(details or {}),
         "pipeline_version": PIPELINE_VERSION,
@@ -804,7 +781,8 @@ def retry_pipeline_from_stage(
                 ("index_status", "not_started"),
             )
             first_field = {
-                "remote_import": 0,
+                "remote_fetch": 0,
+                "register": 0,
                 "parse": 0,
                 "evidence": 1,
                 "resource_context": 2,
@@ -969,6 +947,9 @@ def reconcile_pipeline_root(db, root_task_id: str) -> PaperTask:
         root.status = "succeeded"
         root.stage = "succeeded"
         root.progress = 1.0
+        root.error_code = None
+        root.error_domain = None
+        root.error_message = None
     elif current:
         root.stage = current.operation
         root.status = (
@@ -980,6 +961,9 @@ def reconcile_pipeline_root(db, root_task_id: str) -> PaperTask:
             if current.status == "retry_wait"
             else "pending"
         )
+        root.error_code = None
+        root.error_domain = None
+        root.error_message = None
     if root.batch_item_id:
         item = db.get(ImportBatchItem, root.batch_item_id)
         if item:

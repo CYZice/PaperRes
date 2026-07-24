@@ -29,6 +29,7 @@ from app.models.paper_reference import PaperReference
 from app.models.paper_search_document import PaperSearchDocument
 from app.models.paper_task import PaperTask
 from app.models.resource_asset import ResourceAsset
+from app.models.staged_artifact import StagedArtifact
 from app.models.workflow_run import WorkflowRun
 
 __all__ = [
@@ -49,6 +50,7 @@ __all__ = [
     "PaperSearchDocument",
     "PaperTask",
     "ResourceAsset",
+    "StagedArtifact",
     "WorkflowRun",
     "ConfigAuditLog",
     "EvidenceJudgement",

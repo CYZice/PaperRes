@@ -14,11 +14,14 @@ from app.core.config import get_settings
 from app.core.ids import new_id
 from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.paper_task import PaperTask
+from app.models.staged_artifact import StagedArtifact
 from app.schemas.v1 import LiteratureImportItem
 from app.services.pipeline_service import (
+    PIPELINE_STAGE_ORDER,
     PIPELINE_VERSION,
     new_pipeline_tasks,
     reconcile_import_batch,
+    retry_pipeline_from_stage,
 )
 
 
@@ -60,7 +63,7 @@ class PipelineBatchService:
             manifest_storage_key=manifest_storage_key,
             expanded_items=0,
             expansion_status="pending" if manifest_storage_key else None,
-            details={"kind": "remote_import", "pipeline_version": PIPELINE_VERSION},
+            details={"kind": "remote_fetch", "pipeline_version": PIPELINE_VERSION},
         )
         self.db.add(batch)
         return batch
@@ -83,9 +86,9 @@ class PipelineBatchService:
                 "status": "pending",
                 "attempts": 0,
                 "metadata_payload": item.payload,
-                "details": {"stage": "remote_import"},
+                "details": {"stage": "remote_fetch"},
                 "pipeline_task_id": item.root.task_id,
-                "current_stage": "remote_import",
+                "current_stage": "remote_fetch",
                 "pipeline_version": PIPELINE_VERSION,
                 "idempotency_key": item.idempotency_key,
             }
@@ -179,6 +182,137 @@ class PipelineBatchService:
             batch.intake_closed = True
             reconcile_import_batch(self.db, batch.batch_id)
         return batch
+
+    def create_staged_batch(
+        self,
+        *,
+        source: str,
+        priority: int = 50,
+    ) -> ImportBatch:
+        batch = ImportBatch(
+            batch_id=new_id("batch"),
+            source=source,
+            status="draft",
+            total_items=0,
+            completed_items=0,
+            failed_items=0,
+            priority=priority,
+            intake_closed=False,
+            expanded_items=0,
+            details={"kind": "staged", "pipeline_version": PIPELINE_VERSION},
+        )
+        self.db.add(batch)
+        return batch
+
+    def append_staged_artifacts(
+        self,
+        batch: ImportBatch,
+        entries: list[dict],
+    ) -> list[str]:
+        if not entries:
+            return []
+        self.db.flush()
+        accepted = []
+        seen = set()
+        for entry in entries:
+            artifact: StagedArtifact = entry["artifact"]
+            source_key = str(entry.get("source_key") or artifact.storage_key)
+            idempotency_key = sha256(
+                f"staged:{artifact.artifact_id}".encode("utf-8")
+            ).hexdigest()
+            if source_key in seen:
+                continue
+            seen.add(source_key)
+            existing = self.db.scalar(
+                select(ImportBatchItem).where(
+                    ImportBatchItem.batch_id == batch.batch_id,
+                    ImportBatchItem.source_key == source_key,
+                )
+            )
+            if existing:
+                continue
+            item_id = new_id("batchitem")
+            root, first_stage = new_pipeline_tasks(
+                paper_id=artifact.paper_id,
+                initial_stage="register",
+                provider=artifact.source_type,
+                batch_id=batch.batch_id,
+                batch_item_id=item_id,
+                priority=batch.priority,
+                details={"staged_artifact_id": artifact.artifact_id},
+            )
+            item = ImportBatchItem(
+                item_id=item_id,
+                batch_id=batch.batch_id,
+                source_key=source_key,
+                paper_id=artifact.paper_id,
+                staged_artifact_id=artifact.artifact_id,
+                status="pending",
+                metadata_payload=(
+                    entry.get("metadata_payload")
+                    or artifact.metadata_payload
+                    or {}
+                ),
+                details={
+                    "stage": "register",
+                    "staged_artifact_id": artifact.artifact_id,
+                },
+                pipeline_task_id=root.task_id,
+                current_stage="register",
+                pipeline_version=PIPELINE_VERSION,
+                idempotency_key=idempotency_key,
+            )
+            self.db.add_all((item, root, first_stage))
+            accepted.append(root.task_id)
+        batch.total_items += len(accepted)
+        batch.expanded_items += len(accepted)
+        if accepted:
+            batch.status = "running"
+            batch.expansion_status = "running"
+        return accepted
+
+    def retry_failed_items(self, batch: ImportBatch) -> int:
+        rows = self.db.scalars(
+            select(ImportBatchItem)
+            .where(
+                ImportBatchItem.batch_id == batch.batch_id,
+                ImportBatchItem.status == "failed",
+                ImportBatchItem.pipeline_version == PIPELINE_VERSION,
+            )
+            .order_by(ImportBatchItem.created_at)
+            .with_for_update(skip_locked=True)
+        ).all()
+        retried = 0
+        for item in rows:
+            root = (
+                self.db.get(PaperTask, item.pipeline_task_id)
+                if item.pipeline_task_id
+                else None
+            )
+            if not root:
+                continue
+            failed_stage = self.db.scalar(
+                select(PaperTask)
+                .where(
+                    PaperTask.root_task_id == root.task_id,
+                    PaperTask.pipeline_version == PIPELINE_VERSION,
+                    PaperTask.pipeline_generation == root.pipeline_generation,
+                    PaperTask.operation.in_(PIPELINE_STAGE_ORDER),
+                    PaperTask.status == "failed",
+                )
+                .order_by(PaperTask.finished_at.desc().nullslast())
+                .limit(1)
+            )
+            if not failed_stage:
+                continue
+            retry_pipeline_from_stage(
+                self.db, task_id=failed_stage.task_id, priority=batch.priority
+            )
+            retried += 1
+        if retried:
+            batch.status = "running"
+            reconcile_import_batch(self.db, batch.batch_id)
+        return retried
 
     @staticmethod
     def _manifest_chunk(
@@ -295,7 +429,7 @@ class PipelineBatchService:
             )
             root, first_stage = new_pipeline_tasks(
                 paper_id=None,
-                initial_stage="remote_import",
+                initial_stage="remote_fetch",
                 provider=provider,
                 batch_id=batch.batch_id,
                 batch_item_id=item_id,

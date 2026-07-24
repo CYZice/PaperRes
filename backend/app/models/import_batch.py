@@ -46,6 +46,9 @@ class ImportBatchItem(Base):
     batch_id: Mapped[str] = mapped_column(ForeignKey("import_batches.batch_id"), index=True)
     source_key: Mapped[str] = mapped_column(Text, nullable=False)
     paper_id: Mapped[str | None] = mapped_column(ForeignKey("papers.paper_id"), index=True)
+    staged_artifact_id: Mapped[str | None] = mapped_column(
+        ForeignKey("staged_artifacts.artifact_id"), index=True
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_message: Mapped[str | None] = mapped_column(Text)

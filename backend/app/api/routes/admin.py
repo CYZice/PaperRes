@@ -42,6 +42,7 @@ from app.services.pipeline_dispatcher import PIPELINE_QUEUE_NAMES
 from app.services.pipeline_service import (
     PIPELINE_ROOT_OPERATION,
     PIPELINE_STAGE_ORDER,
+    PIPELINE_VERSION,
     PipelineInvariantError,
     reconcile_pipeline_root,
     request_pipeline_cancel,
@@ -392,7 +393,7 @@ def pipeline_overview(db: Session = Depends(get_db)):
     for operation, status_value, count in db.execute(
         select(PaperTask.operation, PaperTask.status, func.count())
         .where(
-            PaperTask.pipeline_version == 2,
+            PaperTask.pipeline_version == PIPELINE_VERSION,
             PaperTask.operation.in_(PIPELINE_STAGE_ORDER),
         )
         .group_by(PaperTask.operation, PaperTask.status)
@@ -403,7 +404,7 @@ def pipeline_overview(db: Session = Depends(get_db)):
         for queue_name, count in db.execute(
             select(PaperTask.queue_name, func.count())
             .where(
-                PaperTask.pipeline_version == 2,
+                PaperTask.pipeline_version == PIPELINE_VERSION,
                 PaperTask.delivery_status == "pending",
             )
             .group_by(PaperTask.queue_name)
@@ -411,7 +412,7 @@ def pipeline_overview(db: Session = Depends(get_db)):
         if queue_name
     }
     return {
-        "enabled": settings.pipeline_v2_enabled,
+        "enabled": settings.pipeline_enabled,
         "intake_paused": bool(
             _connection().get(PIPELINE_INTAKE_PAUSE_KEY)
         ),
@@ -422,7 +423,7 @@ def pipeline_overview(db: Session = Depends(get_db)):
                 select(func.count())
                 .select_from(PaperTask)
                 .where(
-                    PaperTask.pipeline_version == 2,
+                    PaperTask.pipeline_version == PIPELINE_VERSION,
                     PaperTask.delivery_status == "pending",
                     PaperTask.available_at
                     < now - timedelta(seconds=settings.pipeline_overdue_seconds),
@@ -468,7 +469,7 @@ def pause_pipeline_intake(
     request: Request, db: Session = Depends(get_db)
 ):
     _connection().set(PIPELINE_INTAKE_PAUSE_KEY, "1")
-    _audit(db, request, "pipeline.intake.pause", "pipeline", "v2")
+    _audit(db, request, "pipeline.intake.pause", "pipeline", str(PIPELINE_VERSION))
     db.commit()
     return {"paused": True}
 
@@ -478,7 +479,7 @@ def resume_pipeline_intake(
     request: Request, db: Session = Depends(get_db)
 ):
     _connection().delete(PIPELINE_INTAKE_PAUSE_KEY)
-    _audit(db, request, "pipeline.intake.resume", "pipeline", "v2")
+    _audit(db, request, "pipeline.intake.resume", "pipeline", str(PIPELINE_VERSION))
     db.commit()
     return {"paused": False}
 
@@ -497,7 +498,7 @@ def pipelines(
         select(PaperTask)
         .where(
             PaperTask.operation == PIPELINE_ROOT_OPERATION,
-            PaperTask.pipeline_version == 2,
+            PaperTask.pipeline_version == PIPELINE_VERSION,
         )
         .order_by(PaperTask.updated_at.desc())
     )

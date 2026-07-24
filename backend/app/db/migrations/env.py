@@ -16,6 +16,7 @@ from app.models import (  # noqa: F401
     paper_reference,
     paper_task,
     resource_asset,
+    staged_artifact,
 )
 
 config = context.config

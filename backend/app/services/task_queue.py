@@ -32,13 +32,11 @@ from app.services.mineru_service import MinerUService
 from app.services.operations_service import evaluate_alerts, flush_api_metrics
 from app.services.paper_search_service import PaperSearchIndexService
 from app.services.provider_control_service import aggregate_provider_metrics
-from app.services.remote_import_service import RemoteImportService
 from app.services.task_queue_constants import (
     INGEST_QUEUE,
     INTERACTIVE_QUEUE,
     MAINTENANCE_QUEUE,
     QUEUE_NAMES,
-    REMOTE_IMPORT_QUEUE,
 )
 from app.services.workflow_service import CitationGroundingWorkflow, EvidencePackWorkflow
 
@@ -46,7 +44,6 @@ RQ_RETRY_INTERVALS = [120, 600, 1800]
 QUEUE_ENQUEUE_RETRY_INTERVALS = [60, 300]
 QUEUE_ENQUEUE_MAX_FAILURES = 3
 PROCESS_OPERATION = "process"
-REMOTE_IMPORT_OPERATION = "remote_import"
 REEMBED_OPERATION = "reembed_all"
 REEMBED_PAPER_OPERATION = "reembed_paper"
 EMBEDDING_REPAIR_OPERATION = "embedding_repair"
@@ -243,9 +240,7 @@ def enqueue_task(task_id: str, job_id: str | None = None) -> str:
     try:
         task = db.get(PaperTask, task_id)
         queue_name = (
-            REMOTE_IMPORT_QUEUE
-            if task and task.operation == REMOTE_IMPORT_OPERATION
-            else MAINTENANCE_QUEUE
+            MAINTENANCE_QUEUE
             if task and task.operation in {"index", "repair_representations", REEMBED_OPERATION, REEMBED_PAPER_OPERATION, EMBEDDING_REPAIR_OPERATION}
             else INGEST_QUEUE
         )
@@ -455,9 +450,6 @@ def execute_task(task_id: str) -> None:
             return
         if task.operation == EMBEDDING_REPAIR_OPERATION:
             _execute_embedding_repair(db, task, job)
-            return
-        if task.operation == REMOTE_IMPORT_OPERATION:
-            _execute_remote_import(db, task, job)
             return
         if task.operation != PROCESS_OPERATION:
             task.status = "stale"
@@ -724,77 +716,6 @@ def _execute_embedding_rebuild(db, task: PaperTask, job) -> None:
         _finish_embedding_rebuild(db, task)
 
 
-def _execute_remote_import(db, task: PaperTask, job) -> None:
-    details = dict(task.details or {})
-    queue = dict(details.get("queue") or {})
-    queue["attempt"] = int(queue.get("attempt", 0)) + 1
-    queue["max_attempts"] = queue["attempt"] + int(getattr(job, "retries_left", 0) or 0)
-    queue["delivery_status"] = "started"
-    for key in ("next_retry_at", "next_enqueue_at", "last_error", "error_code"):
-        queue.pop(key, None)
-    task.status, task.started_at, task.error_message = "running", datetime.now(UTC), None
-    task.details = {**details, "stage": "resolving", "queue": queue}
-    _mark_batch_item(db, task, "running")
-    db.commit()
-    attempt = _start_attempt(
-        db, "task", task.task_id, queue["attempt"], "resolving", task.provider
-    )
-    remote = dict((task.details or {}).get("remote") or {})
-    result = RemoteImportService(db, get_settings()).run(
-        task,
-        source=remote.get("source"),
-        external_id=remote.get("external_id"),
-        options=remote.get("options") or None,
-        preferred_source=remote.get("preferred_source"),
-        license_acknowledged=bool(remote.get("license_acknowledged")),
-    )
-    task.paper_id = result.paper.paper_id
-    task.status, task.progress, task.finished_at, task.error_message = (
-        "succeeded",
-        1.0,
-        datetime.now(UTC),
-        None,
-    )
-    task.details = {
-        **dict(task.details or {}),
-        "stage": "succeeded",
-        "result": {
-            "paper_id": result.paper.paper_id,
-            "duplicate": result.duplicate,
-            "staged_storage_key": result.staged_storage_key,
-        },
-    }
-    _finish_attempt(attempt, "succeeded", "succeeded")
-    item = db.get(ImportBatchItem, (task.details or {}).get("batch_item_id"))
-    next_tasks = []
-    ready = (
-        result.paper.parse_status == "succeeded"
-        and result.paper.evidence_status == "ready"
-        and result.paper.embedding_status == "ready"
-    )
-    if item:
-        item.paper_id = result.paper.paper_id
-        item.details = {
-            **dict(item.details or {}),
-            "stage": "ready" if ready else "processing",
-            "import_task_id": task.task_id,
-            "duplicate": result.duplicate,
-            "staged_storage_key": result.staged_storage_key,
-            "source_attempts": (task.details or {}).get("source_attempts", []),
-            "selected_source": (task.details or {}).get("selected_source"),
-        }
-        if ready:
-            next_tasks = _finish_batch_item(db, task, "succeeded")
-        else:
-            item.status = "pending"
-            next_tasks = dispatch_batch_window(db, item.batch_id)
-    db.commit()
-    for next_task_id in next_tasks:
-        next_task = db.get(PaperTask, next_task_id)
-        if next_task:
-            enqueue_submitted_process(db, next_task)
-
-
 def _execute_embedding_rebuild_paper(db, task: PaperTask, job) -> None:
     details = dict(task.details or {})
     queue = dict(details.get("queue") or {})
@@ -980,7 +901,6 @@ def _finish_batch_item(
                 if batch.failed_items
                 else "succeeded"
             )
-        next_tasks.extend(dispatch_batch_window(db, batch_id))
     return next_tasks
 
 
@@ -1238,93 +1158,6 @@ def _refresh_and_assert_current_job(db, owner) -> None:
         raise StaleJobError(f"RQ job {job.id} no longer owns this database task.")
 
 
-def dispatch_batch_window(db, batch_id: str) -> list[str]:
-    db.flush()
-    batch = db.get(ImportBatch, batch_id)
-    active = int(
-        db.scalar(
-            select(func.count())
-            .select_from(ImportBatchItem)
-            .where(
-                ImportBatchItem.batch_id == batch_id,
-                ImportBatchItem.status.in_(("queued", "running", "retrying")),
-            )
-        )
-        or 0
-    )
-    capacity = max(0, get_settings().batch_active_window - active)
-    items = db.scalars(
-        select(ImportBatchItem)
-        .where(
-            ImportBatchItem.batch_id == batch_id,
-            ImportBatchItem.status == "pending",
-        )
-        .order_by(ImportBatchItem.created_at)
-        .limit(capacity)
-    ).all()
-    task_ids = []
-    for item in items:
-        if item.paper_id:
-            task, created = submit_process_task(
-                db,
-                item.paper_id,
-                provider="batch",
-                details={"batch_id": batch_id, "batch_item_id": item.item_id},
-            )
-        elif batch and batch.source.startswith("remote:"):
-            task_id = new_id("task")
-            payload = dict(item.metadata_payload or {})
-            task = PaperTask(
-                task_id=task_id,
-                paper_id=None,
-                operation=REMOTE_IMPORT_OPERATION,
-                provider=str(payload.get("preferred_source") or payload.get("source") or "auto"),
-                status="queued",
-                progress=0.0,
-                details={
-                    "batch_id": batch_id,
-                    "batch_item_id": item.item_id,
-                    "stage": "queued",
-                    "remote": payload,
-                    "queue": {
-                        "attempt": 0,
-                        "max_attempts": 4,
-                        "job_id": task_id,
-                        "delivery_status": "pending",
-                        "enqueue_attempt": 0,
-                    },
-                },
-            )
-            db.add(task)
-            created = True
-        else:
-            continue
-        if created:
-            item.status, item.attempts = "queued", item.attempts + 1
-            item.details = {
-                **dict(item.details or {}),
-                "stage": "queued",
-                "task_id": task.task_id,
-            }
-            task_ids.append(task.task_id)
-        else:
-            task_details = dict(task.details or {})
-            batch_item_ids = list(task_details.get("batch_item_ids") or [])
-            existing_item_id = task_details.get("batch_item_id")
-            if existing_item_id and existing_item_id not in batch_item_ids:
-                batch_item_ids.append(existing_item_id)
-            if item.item_id not in batch_item_ids:
-                batch_item_ids.append(item.item_id)
-            task.details = {**task_details, "batch_item_ids": batch_item_ids}
-            item.status = "queued" if task.status == "paused" else task.status
-            item.details = {
-                **dict(item.details or {}),
-                "stage": "processing",
-                "task_id": task.task_id,
-            }
-    return task_ids
-
-
 def watchdog() -> dict:
     settings = get_settings()
     connection = redis.Redis.from_url(settings.redis_url)
@@ -1361,7 +1194,11 @@ def _watchdog_once(connection, settings) -> dict:
         enqueue_retry_ids.extend(release_waiting_embedding_repairs(db))
         for task in db.scalars(
             select(PaperTask)
-            .where(PaperTask.status == "running", PaperTask.updated_at < cutoff)
+            .where(
+                PaperTask.pipeline_version == 1,
+                PaperTask.status == "running",
+                PaperTask.updated_at < cutoff,
+            )
             .with_for_update(skip_locked=True)
         ).all():
             details = dict(task.details or {})
@@ -1372,7 +1209,10 @@ def _watchdog_once(connection, settings) -> dict:
             recovered_ids.append(task.task_id)
         now = datetime.now(UTC)
         for task in db.scalars(
-            select(PaperTask).where(PaperTask.status.in_(("queued", "retrying")))
+            select(PaperTask).where(
+                PaperTask.pipeline_version == 1,
+                PaperTask.status.in_(("queued", "retrying")),
+            )
         ).all():
             queue = (task.details or {}).get("queue") or {}
             job_id = str(queue.get("job_id") or task.task_id)
@@ -1568,7 +1408,7 @@ def ensure_maintenance_jobs() -> None:
             times=525600,
             interval=60,
         )
-    if settings.pipeline_v2_enabled:
+    if settings.pipeline_enabled:
         from app.services.pipeline_dispatcher import dispatch_pipeline_once
 
         _ensure_repeating_job(

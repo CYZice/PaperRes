@@ -16,7 +16,7 @@ from app.services.task_queue_constants import (
     INTERACTIVE_QUEUE,
     MAINTENANCE_QUEUE,
     PARSE_QUEUE,
-    REMOTE_IMPORT_QUEUE,
+    REMOTE_FETCH_QUEUE,
 )
 
 if __name__ == "__main__":
@@ -46,7 +46,7 @@ if __name__ == "__main__":
         "interactive": [INTERACTIVE_QUEUE],
         "ingest": [INGEST_QUEUE],
         "maintenance": [MAINTENANCE_QUEUE],
-        "remote": [REMOTE_IMPORT_QUEUE],
+        "remote": [REMOTE_FETCH_QUEUE],
         "parse": [PARSE_QUEUE],
         "content": [CONTENT_QUEUE],
         "embedding": [EMBEDDING_QUEUE],
@@ -56,7 +56,7 @@ if __name__ == "__main__":
             INTERACTIVE_QUEUE,
             INGEST_QUEUE,
             MAINTENANCE_QUEUE,
-            REMOTE_IMPORT_QUEUE,
+            REMOTE_FETCH_QUEUE,
             PARSE_QUEUE,
             CONTENT_QUEUE,
             EMBEDDING_QUEUE,

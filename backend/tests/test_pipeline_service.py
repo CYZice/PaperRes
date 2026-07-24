@@ -24,8 +24,10 @@ from app.services.task_queue_constants import INGEST_QUEUE, PARSE_QUEUE
 
 
 def test_pipeline_dependencies_preserve_the_required_order():
-    assert not dependencies_satisfied("parse", set())
-    assert dependencies_satisfied("parse", {"remote_import"})
+    assert not dependencies_satisfied("register", set())
+    assert dependencies_satisfied("register", {"remote_fetch"})
+    assert not dependencies_satisfied("parse", {"remote_fetch"})
+    assert dependencies_satisfied("parse", {"remote_fetch", "register"})
     assert not dependencies_satisfied("resource_context", {"parse"})
     assert dependencies_satisfied("resource_context", {"parse", "evidence"})
     assert not dependencies_satisfied("vectorize", {"evidence"})
@@ -37,7 +39,9 @@ def test_pipeline_dependencies_preserve_the_required_order():
 
 
 def test_ready_successors_wait_for_every_dependency():
-    assert ready_successors("parse", {"remote_import"}) == ("evidence",)
+    assert ready_successors("remote_fetch", set()) == ("register",)
+    assert ready_successors("register", {"remote_fetch"}) == ("parse",)
+    assert ready_successors("parse", {"remote_fetch", "register"}) == ("evidence",)
     assert ready_successors("evidence", {"parse"}) == ("resource_context",)
     assert ready_successors("evidence", {"parse", "resource_context"}) == ("vectorize",)
     assert ready_successors("resource_context", {"parse", "evidence"}) == (
@@ -52,10 +56,11 @@ def test_unknown_pipeline_stage_is_rejected():
 
 def test_pipeline_progress_counts_only_completed_stage_weights():
     assert pipeline_progress(set()) == 0.0
-    assert pipeline_progress({"remote_import", "parse"}) == 0.5
+    assert pipeline_progress({"remote_fetch", "register", "parse"}) == 0.5
     assert pipeline_progress(
         {
-            "remote_import",
+            "remote_fetch",
+            "register",
             "parse",
             "evidence",
             "resource_context",
@@ -85,31 +90,31 @@ def test_new_pipeline_creates_only_the_initial_database_stage():
     assert stage.delivery_status == "pending"
     assert stage.available_at == now
     assert stage.next_action == "submit"
-    assert stage.pipeline_version == 2
+    assert stage.pipeline_version == 3
     assert root.details["skipped_stages"] == [
-        "remote_import",
-        "staged_import",
+        "remote_fetch",
+        "register",
     ]
 
 
-def test_staged_import_is_an_alternative_pipeline_intake():
+def test_register_is_the_common_pipeline_intake_for_staged_pdfs():
     now = datetime(2026, 7, 24, tzinfo=UTC)
 
     root, stage = new_pipeline_tasks(
         paper_id=None,
-        initial_stage="staged_import",
+        initial_stage="register",
         provider="openalex_harvest",
         batch_id="batch_1",
         batch_item_id="item_1",
         now=now,
     )
 
-    assert root.details["skipped_stages"] == ["remote_import"]
-    assert stage.operation == "staged_import"
+    assert root.details["skipped_stages"] == ["remote_fetch"]
+    assert stage.operation == "register"
     assert stage.queue_name == INGEST_QUEUE
     assert stage.delivery_status == "pending"
     assert ready_successors(
-        "staged_import", {"remote_import"}
+        "register", {"remote_fetch"}
     ) == ("parse",)
 
 
@@ -201,7 +206,7 @@ def test_completing_evidence_creates_only_resource_context():
 def test_duplicate_ready_skips_every_remaining_stage():
     root, task = new_pipeline_tasks(
         paper_id="paper_1",
-        initial_stage="remote_import",
+        initial_stage="register",
         provider="core",
         batch_item_id="item_1",
     )
@@ -211,15 +216,15 @@ def test_duplicate_ready_skips_every_remaining_stage():
         batch_id="batch_1",
         source_key="source_1",
         status="running",
-        current_stage="remote_import",
-        details={"stage": "remote_import"},
+        current_stage="register",
+        details={"stage": "register"},
     )
     added = []
     scalar_rows = [task, root]
 
     class Rows:
         def all(self):
-            return ["remote_import"]
+            return ["remote_fetch", "register"]
 
     class Db:
         def scalar(self, _statement):
@@ -257,7 +262,7 @@ def test_duplicate_ready_skips_every_remaining_stage():
 def test_retry_reuses_stage_row_with_a_new_generation():
     root, task = new_pipeline_tasks(
         paper_id=None,
-        initial_stage="remote_import",
+        initial_stage="remote_fetch",
         provider="core",
         batch_item_id="item_1",
     )
@@ -267,7 +272,7 @@ def test_retry_reuses_stage_row_with_a_new_generation():
         batch_id="batch_1",
         source_key="source_1",
         status="failed",
-        current_stage="remote_import",
+        current_stage="remote_fetch",
         details={"stage": "failed"},
     )
     scalar_rows = [task, root]
@@ -293,15 +298,15 @@ def test_retry_reuses_stage_row_with_a_new_generation():
     assert task.pipeline_generation == 2
     assert task.status == "pending"
     assert task.delivery_status == "pending"
-    assert task.idempotency_key.endswith(":2:remote_import")
-    assert item.current_stage == "remote_import"
-    assert item.details["stage"] == "remote_import"
+    assert task.idempotency_key.endswith(":2:remote_fetch")
+    assert item.current_stage == "remote_fetch"
+    assert item.details["stage"] == "remote_fetch"
 
 
 def test_cancel_pending_pipeline_does_not_wait_for_a_worker():
     root, task = new_pipeline_tasks(
         paper_id=None,
-        initial_stage="remote_import",
+        initial_stage="remote_fetch",
         provider="core",
     )
     scalar_rows = [root]
@@ -358,7 +363,7 @@ def test_failed_stage_updates_batch_item_stage_details():
         source_key="source_1",
         status="running",
         current_stage="evidence",
-        details={"stage": "remote_import"},
+        details={"stage": "register"},
     )
     scalar_rows = [task, root]
 

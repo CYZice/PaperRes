@@ -84,6 +84,9 @@ class CorpusDocument(Base):
     registered_paper_id: Mapped[str | None] = mapped_column(
         ForeignKey("papers.paper_id"), index=True
     )
+    staged_artifact_id: Mapped[str | None] = mapped_column(
+        ForeignKey("staged_artifacts.artifact_id"), index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

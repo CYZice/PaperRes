@@ -13,7 +13,7 @@ from app.schemas.v1 import LiteratureSearchRequest
 from app.services.discovery_service import DiscoveryError, DiscoveryService
 from app.services.literature_search_service import LiteratureSearchService
 from app.services.paper_search_service import PaperSearchResult, PaperSearchService
-from app.services.remote_import_service import RemoteImportService
+from app.services.remote_fetch_service import RemoteFetchService
 
 
 class FakeRedis:
@@ -132,11 +132,11 @@ def test_displayed_recommendation_uses_the_same_candidate_rank_as_import():
     hit = service._fuse([], [core, arxiv])[0]
     ranked_sources = []
     for paper in (core, arxiv):
-        _, candidate = RemoteImportService._best_candidate(
+        candidate = RemoteFetchService.best_candidate(
             DiscoveryService(Settings(app_env="test")), paper
         )
         ranked_sources.append((
-            RemoteImportService._source_rank(candidate, paper.source),
+            DiscoveryService.source_candidate_rank(candidate, paper.source),
             paper.source,
         ))
 

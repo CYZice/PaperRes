@@ -1,8 +1,9 @@
 import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import "./harvest.css";
 
-type View = "dashboard" | "library" | "studio" | "admin" | "reference";
+type View = "dashboard" | "library" | "studio" | "harvest" | "admin" | "reference";
 type Tab = "search" | "context" | "source" | "resource" | "pack" | "grounding";
 type Scope = "library" | "selected" | "custom";
 type Debug = "off" | "basic" | "verbose";
@@ -16,6 +17,7 @@ const DEFAULT_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD 
 let pdfjsPromise: Promise<typeof import("pdfjs-dist")> | undefined;
 function loadPdfjs() { pdfjsPromise ??= import("pdfjs-dist").then((pdfjs) => { pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString(); return pdfjs; }); return pdfjsPromise; }
 const AdminView = lazy(() => import("./views/AdminView"));
+const HarvestView = lazy(() => import("./views/HarvestView"));
 
 function App() {
   const [view, setView] = useState<View>("library");
@@ -145,22 +147,17 @@ function App() {
     const preferred = importSources[hit?.identity_key] || "";
     const options = hit?.remote_options || (hit?.remote ? [hit.remote] : []);
     const remote = preferred ? options.find((option: any) => option.source === preferred) : hit?.remote;
-    if (!remote || remote.license_policy === "blocked") return;
-    const requiresConfirmation = preferred
-      ? remote.license_policy === "confirmation_required"
-      : options.some((option: any) => option.license_policy === "confirmation_required");
-    const acknowledged = requiresConfirmation && window.confirm(`导入可能使用许可证为未知或需要确认的来源。仅限内部科研处理，不得公开重新分发。是否允许必要时使用这类来源？`);
-    if (preferred && requiresConfirmation && !acknowledged) return;
+    if (!remote || !remote.downloadable) return;
     setBusy(`import:${remote.external_id}`);
     try {
-      let batch = await api("POST", "/api/v1/literature/imports", { body: { items: [{ options: options.map((option: any) => ({ source: option.source, external_id: option.external_id })), preferred_source: preferred || null, license_acknowledged: acknowledged }] } });
+      let batch = await api("POST", "/api/v1/literature/imports", { body: { items: [{ options: options.map((option: any) => ({ source: option.source, external_id: option.external_id })), preferred_source: preferred || null }] } });
       setNotice(`已提交远程导入 ${batch.batch_id}。`);
-      for (let attempt = 0; attempt < 180 && !["succeeded", "partial_failed", "failed"].includes(batch.status); attempt += 1) {
+      for (let attempt = 0; attempt < 180 && !["succeeded", "partial_failed", "failed", "completed", "completed_with_errors", "cancelled"].includes(batch.status); attempt += 1) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
         batch = await api("GET", `/api/v1/import-batches/${batch.batch_id}`);
       }
       const imported = batch.items?.[0];
-      setNotice(batch.status === "succeeded" ? `论文已导入并完成处理：${imported?.paper_id || remote.external_id}` : `导入结束：${batch.status}${imported?.error_message ? ` · ${imported.error_message}` : ""}`);
+      setNotice(["succeeded", "completed"].includes(batch.status) ? `论文已导入并完成处理：${imported?.paper_id || remote.external_id}` : `导入结束：${batch.status}${imported?.error_message ? ` · ${imported.error_message}` : ""}`);
       await loadPapers(1);
     } catch (error) { setNotice(`Remote import failed: ${message(error)}`); }
     finally { setBusy(""); }
@@ -249,11 +246,11 @@ function App() {
   const loadWorkflowSample = () => { const target = paper || papers.find((item) => item.capabilities?.can_search_evidence || item.processing_status?.embedding === "ready"); if (!target) return setNotice("No searchable paper is loaded. Build evidence and embeddings for a paper first."); const sample = "Non-flammable electrolyte enables Li-metal batteries with aggressive cathode chemistries."; setPackClaims(sample); setClaim(sample); setCustom([target.paper_id]); setScope("custom"); setNotice(`Loaded a workflow sample scoped to ${target.title || target.paper_id}.`); };
 
   const props: any = { base, setBase, token, setToken, debug, setDebug, health, healthError, refreshHealth, overview, refreshOverview, papers, total, page, query, setQuery, yearFrom, setYearFrom, yearTo, setYearTo, ready, setReady, catalogSource, setCatalogSource, discoverySources, literatureMeta, importLiterature, importSources, setImportSources, loading, loadPapers, paper, setPaper, content, assets, drawerTab, setDrawerTab, openPaper, custom, toggleCustom, showUpload, setShowUpload, upload, pipeline, setPipeline, task, scope, setScope, scopeIds, tab, setTab, question, setQuestion, searchEvidence, hits, searchMeta, context, source, resource, pack, packClaims, setPackClaims, claim, setClaim, grounding, workflowRun, evidenceId, setEvidenceId, runContext, runSource, openContext, openSource, openResource, buildPack, groundClaim, loadWorkflowSample, busy, call, recent, notice, showInspector, setShowInspector, showDeveloper, setShowDeveloper, authenticated, setShowLogin, logout, api };
-  return <div className="app-shell"><Sidebar view={view} setView={setView} developer={() => setShowDeveloper(true)} admin={() => setView("admin")} /><main className="workspace"><Topbar {...props} /><div className="noticebar">{notice}</div>{view === "dashboard" && <Dashboard {...props} />}{view === "library" && <Library {...props} />}{view === "studio" && <Studio {...props} />}{view === "admin" && <Suspense fallback={<div className="page muted">Loading admin workspace...</div>}><AdminView base={base} /></Suspense>}{view === "reference" && <Reference {...props} />}</main>{showInspector && <Inspector call={call} recent={recent} debug={debug} close={() => setShowInspector(false)} />}{paper && <PaperDrawer {...props} close={() => setPaper(null)} />}{showUpload && <UploadModal close={() => setShowUpload(false)} submit={upload} busy={busy === "upload"} />}{showLogin && <LoginModal close={() => setShowLogin(false)} login={login} />}{showDeveloper && <Developer {...props} close={() => setShowDeveloper(false)} />}</div>;
+  return <div className="app-shell"><Sidebar view={view} setView={setView} developer={() => setShowDeveloper(true)} admin={() => setView("admin")} /><main className="workspace"><Topbar {...props} /><div className="noticebar">{notice}</div>{view === "dashboard" && <Dashboard {...props} />}{view === "library" && <Library {...props} />}{view === "studio" && <Studio {...props} />}{view === "harvest" && <Suspense fallback={<div className="page muted">正在加载采集工作台…</div>}><HarvestView base={base} token={token} /></Suspense>}{view === "admin" && <Suspense fallback={<div className="page muted">Loading admin workspace...</div>}><AdminView base={base} /></Suspense>}{view === "reference" && <Reference {...props} />}</main>{showInspector && <Inspector call={call} recent={recent} debug={debug} close={() => setShowInspector(false)} />}{paper && <PaperDrawer {...props} close={() => setPaper(null)} />}{showUpload && <UploadModal close={() => setShowUpload(false)} submit={upload} busy={busy === "upload"} />}{showLogin && <LoginModal close={() => setShowLogin(false)} login={login} />}{showDeveloper && <Developer {...props} close={() => setShowDeveloper(false)} />}</div>;
 }
 
 function Sidebar({ view, setView, developer, admin }: { view: View; setView: (view: View) => void; developer: () => void; admin: () => void }) {
-  const links: Array<[View, string, string]> = [["library", "▤", "论文库"], ["studio", "⌁", "证据工作台"], ["dashboard", "◈", "工作概览"]];
+  const links: Array<[View, string, string]> = [["library", "▤", "论文库"], ["harvest", "⇣", "批量采集"], ["studio", "⌁", "证据工作台"], ["dashboard", "◈", "工作概览"]];
   return <aside className="sidebar"><div className="brand"><span>L</span><div><strong>Literature KB</strong><small>Research workspace</small></div></div><nav>{links.map(([id, icon, text]) => <button key={id} className={view === id ? "nav active" : "nav"} onClick={() => setView(id)}><i>{icon}</i><b>{text}</b></button>)}</nav><div className="sidebar-bottom"><a className="developer-link guide-link" href="./docs/" target="_blank" rel="noreferrer">使用指南 ↗</a><button className="developer-link" onClick={developer}>开发者工具</button><button className="admin-entry" onClick={admin}>管理控制台</button></div></aside>;
 }
 function Topbar(p: any) { const healthy = p.health?.status === "healthy"; return <header className="topbar"><div><p className="eyebrow">RESEARCH WORKSPACE</p><h1>文献与证据</h1></div><div className="top-controls"><button className={healthy ? "health healthy" : "health bad"} onClick={p.refreshHealth}><i />{healthy ? "服务正常" : "服务不可用"}</button><button className="secondary" onClick={p.authenticated ? p.logout : () => p.setShowLogin(true)}>{p.authenticated ? "退出登录" : "登录"}</button><button className="icon" title="打开开发者检查器" onClick={() => p.setShowInspector(!p.showInspector)}>◫</button></div></header>; }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -25,6 +26,7 @@ from app.services.embedding_index_service import EmbeddingIndexService
 from app.services.enrichment_service import EnrichmentService
 from app.services.evidence_builder import EvidenceBuilderService
 from app.services.external_errors import classify_external_error
+from app.services.harvest_service import HarvestService
 from app.services.metadata_enrichment_service import MetadataEnrichmentService
 from app.services.mineru_service import MinerUService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchIndexService
@@ -43,6 +45,7 @@ from app.services.remote_import_service import RemoteImportService
 
 RUN_LEASE_SECONDS = {
     "remote_import": 300,
+    "staged_import": 300,
     "parse": 300,
     "evidence": 1800,
     "resource_context": 1800,
@@ -132,6 +135,7 @@ def execute_pipeline_stage(task_id: str, delivery_generation: int) -> None:
         ):
             {
                 "remote_import": _run_remote_import,
+                "staged_import": _run_staged_import,
                 "parse": _run_parse,
                 "evidence": _run_evidence,
                 "resource_context": _run_resource_context,
@@ -216,6 +220,41 @@ def _run_remote_import(db, task_id: str, run_token: str, attempt_id: str) -> Non
         )
         db.commit()
         return
+    _complete(db, task_id, run_token, attempt_id)
+
+
+def _run_staged_import(
+    db, task_id: str, run_token: str, attempt_id: str
+) -> None:
+    task = _owned_task(db, task_id, run_token)
+    harvest_item_id = str((task.details or {}).get("harvest_item_id") or "")
+    if not harvest_item_id or not task.batch_item_id:
+        raise PipelineInvariantError(
+            "Staged import task is missing its Harvest item association."
+        )
+    paper, duplicate, completed_stages = HarvestService(
+        db, get_settings()
+    ).register_staged_item(harvest_item_id, task.batch_item_id)
+    task = _owned_task(db, task_id, run_token)
+    root = db.get(PaperTask, task.root_task_id)
+    if not root:
+        raise PipelineInvariantError("Pipeline root task was not found.")
+    task.paper_id = paper.paper_id
+    root.paper_id = paper.paper_id
+    result = {
+        "paper_id": paper.paper_id,
+        "duplicate": duplicate,
+        "completed_stages": sorted(completed_stages),
+    }
+    task.details = {**dict(task.details or {}), "result": result}
+    root.details = {
+        **dict(root.details or {}),
+        "result": result,
+        "skipped_stages": sorted(
+            set((root.details or {}).get("skipped_stages") or [])
+            | completed_stages
+        ),
+    }
     _complete(db, task_id, run_token, attempt_id)
 
 
@@ -411,9 +450,21 @@ def _handle_stage_failure(
         return
     classified = classify_external_error(exc)
     details = dict(task.details or {})
-    failures = int(details.get("failure_count", 0)) + 1
-    details["failure_count"] = failures
     details["last_error_code"] = classified.code
+    backpressure = classified.code in {
+        "PROVIDER_CAPACITY_WAIT",
+        "PROVIDER_RATE_LIMITED",
+        "EXTERNAL_RATE_LIMITED",
+        "PROVIDER_CIRCUIT_OPEN",
+    }
+    failures = int(details.get("failure_count", 0))
+    if backpressure:
+        details["backpressure_count"] = int(
+            details.get("backpressure_count", 0)
+        ) + 1
+    else:
+        failures += 1
+        details["failure_count"] = failures
     task.details = details
     task.error_code = classified.code
     task.error_domain = classified.domain
@@ -435,6 +486,35 @@ def _handle_stage_failure(
             attempt.status = "cancelled"
             attempt.error_code = classified.code
             attempt.error_message = str(exc)
+            attempt.finished_at = datetime.now(UTC)
+        db.commit()
+        return
+    if backpressure:
+        base_delay = max(1.0, float(classified.retry_after or 5))
+        delay = max(
+            1,
+            int(base_delay + random.uniform(0, min(5.0, base_delay * 0.2))),
+        )
+        release_stage_run(
+            db,
+            task_id=task_id,
+            run_token=run_token,
+            status="retry_wait",
+            available_at=datetime.now(UTC) + timedelta(seconds=delay),
+            next_action=task.next_action,
+        )
+        root = db.get(PaperTask, task.root_task_id)
+        if root:
+            root.status = "retrying"
+            root.stage = task.operation
+        if attempt:
+            attempt.status = "retrying"
+            attempt.stage = task.operation
+            attempt.error_code = classified.code
+            attempt.error_message = str(exc)
+            attempt.next_retry_at = datetime.now(UTC) + timedelta(
+                seconds=delay
+            )
             attempt.finished_at = datetime.now(UTC)
         db.commit()
         return
@@ -587,8 +667,12 @@ def _stage_fingerprint(db, task: PaperTask, *, output: bool) -> str:
         "operation": task.operation,
         "paper_id": task.paper_id,
     }
-    if task.operation == "remote_import":
+    if task.operation in {"remote_import", "staged_import"}:
         payload["remote"] = (task.details or {}).get("remote")
+        payload["harvest_item_id"] = (task.details or {}).get("harvest_item_id")
+        payload["corpus_document_id"] = (task.details or {}).get(
+            "corpus_document_id"
+        )
         if output:
             payload["result"] = (task.details or {}).get("result")
     if task.paper_id:

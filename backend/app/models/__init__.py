@@ -4,17 +4,23 @@ from app.models.citation_context import CitationContext
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
+from app.models.harvest import (
+    CorpusDocument,
+    HarvestCredential,
+    HarvestJob,
+    HarvestJobItem,
+)
 from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.operational_control import (
     ConfigAuditLog,
     EvidenceJudgement,
     ExecutionAttempt,
+    OperationalAlert,
+    OperationalMetricHourly,
     ProviderCallEvent,
     ProviderConfig,
     ProviderCredential,
     ProviderMetricHourly,
-    OperationalAlert,
-    OperationalMetricHourly,
 )
 from app.models.paper import Paper
 from app.models.paper_content import PaperContent
@@ -32,6 +38,10 @@ __all__ = [
     "EvidenceUnit",
     "ImportBatch",
     "ImportBatchItem",
+    "CorpusDocument",
+    "HarvestCredential",
+    "HarvestJob",
+    "HarvestJobItem",
     "Paper",
     "PaperContent",
     "PaperIdentifier",

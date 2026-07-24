@@ -122,12 +122,19 @@ class MinerUService:
         task.details = details
         self.db.commit()
 
-        with pdf_path.open("rb") as stream:
-            upload = self.http.put(upload_url, data=stream, timeout=180)
-        if upload.status_code not in {200, 201, 204}:
-            error = MinerUError(f"MinerU upload failed: {upload.status_code}")
-            error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
-            raise error
+        try:
+            with pdf_path.open("rb") as stream:
+                upload = self.http.put(upload_url, data=stream, timeout=180)
+            if upload.status_code not in {200, 201, 204}:
+                error = MinerUError(f"MinerU upload failed: {upload.status_code}")
+                error.error_code, error.retryable = "PROVIDER_UNAVAILABLE", True
+                raise error
+        except (requests.RequestException, MinerUError):
+            provider.pop("batch_id", None)
+            provider["state"] = "upload_failed"
+            task.details = {**dict(task.details or {}), "provider": provider}
+            self.db.commit()
+            raise
         provider["state"] = "pending"
         task.details = {**dict(task.details or {}), "provider": provider}
         self.db.commit()

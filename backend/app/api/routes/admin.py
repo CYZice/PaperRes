@@ -19,6 +19,7 @@ from app.core.ids import new_id
 from app.db.session import get_db
 from app.models.evidence_embedding import EvidenceEmbedding
 from app.models.evidence_representation import EvidenceRepresentation
+from app.models.harvest import HarvestCredential
 from app.models.import_batch import ImportBatch, ImportBatchItem
 from app.models.operational_control import (
     ConfigAuditLog,
@@ -30,6 +31,12 @@ from app.models.operational_control import (
 )
 from app.models.paper import Paper
 from app.models.paper_task import PaperTask
+from app.schemas.harvest import HarvestCredentialCreate
+from app.services.harvest_service import (
+    HarvestCredentialService,
+    HarvestError,
+    credential_payload,
+)
 from app.services.operations_service import slo_summary
 from app.services.pipeline_dispatcher import PIPELINE_QUEUE_NAMES
 from app.services.pipeline_service import (
@@ -76,7 +83,6 @@ class ProviderPatch(BaseModel):
     model: str
     enabled: bool = True
     timeout_seconds: int = Field(ge=1, le=1800)
-    max_concurrency: int = Field(ge=1, le=100)
     rpm_limit: int | None = Field(default=None, ge=1)
     tpm_limit: int | None = Field(default=None, ge=1)
     breaker_threshold: int = Field(default=5, ge=1, le=100)
@@ -88,12 +94,14 @@ class CredentialCreate(BaseModel):
     alias: str = Field(min_length=1, max_length=100)
     api_key: str = Field(min_length=8)
     weight: float = Field(default=1.0, gt=0, le=100)
+    max_concurrency: int = Field(default=5, ge=1, le=100)
 
 
 class CredentialPatch(BaseModel):
     alias: str | None = Field(default=None, min_length=1, max_length=100)
     api_key: str | None = Field(default=None, min_length=8)
     weight: float | None = Field(default=None, gt=0, le=100)
+    max_concurrency: int | None = Field(default=None, ge=1, le=100)
 
 
 class ProviderSetup(ProviderPatch):
@@ -120,7 +128,11 @@ def _connection():
     return redis.Redis.from_url(get_settings().redis_url)
 
 
-def _credential(row: ProviderCredential, calls: dict | None = None) -> dict:
+def _credential(
+    row: ProviderCredential,
+    calls: dict | None = None,
+    active_leases: int = 0,
+) -> dict:
     now = datetime.now(UTC)
     latest_activity = max(
         (value for value in (row.last_success_at, row.last_failure_at) if value is not None),
@@ -143,6 +155,9 @@ def _credential(row: ProviderCredential, calls: dict | None = None) -> dict:
         "key_suffix": row.key_suffix,
         "status": row.status,
         "weight": row.weight,
+        "max_concurrency": row.max_concurrency,
+        "active_leases": active_leases,
+        "remaining_capacity": max(0, row.max_concurrency - active_leases),
         "cooldown_until": row.cooldown_until,
         "consecutive_failures": row.consecutive_failures,
         "last_error_code": row.last_error_code,
@@ -174,6 +189,7 @@ def _new_provider_credential(
         key_suffix=body.api_key[-4:],
         key_fingerprint=control.fingerprint(body.api_key),
         weight=body.weight,
+        max_concurrency=body.max_concurrency,
     )
 
 
@@ -1174,14 +1190,44 @@ def providers(db: Session = Depends(get_db)):
     items = []
     for role in sorted(ROLES):
         row = rows.get(role)
-        key_count = int(
-            db.scalar(
-                select(func.count())
-                .select_from(ProviderCredential)
-                .where(ProviderCredential.provider_config_id == row.provider_config_id)
+        credentials = (
+            db.scalars(
+                select(ProviderCredential).where(
+                    ProviderCredential.provider_config_id
+                    == row.provider_config_id
+                )
+            ).all()
+            if row
+            else []
+        )
+        now = datetime.now(UTC)
+        healthy = [
+            credential
+            for credential in credentials
+            if credential.status == "active"
+            and not (
+                credential.cooldown_until
+                and credential.cooldown_until > now
             )
-            or 0
-        ) if row else 0
+        ]
+        connection = _connection()
+        active_leases = 0
+        for credential in healthy:
+            lease_key = f"provider:key-leases:{credential.credential_id}"
+            try:
+                connection.zremrangebyscore(
+                    lease_key, "-inf", int(now.timestamp() * 1000)
+                )
+                active_leases += int(connection.zcard(lease_key))
+            except (AttributeError, redis.RedisError):
+                pass
+        healthy_capacity = (
+            sum(credential.max_concurrency for credential in healthy)
+            if row
+            and row.enabled
+            and not connection.get(f"provider:breaker:{role}")
+            else 0
+        )
         items.append(
             {
                 "role": role,
@@ -1192,15 +1238,18 @@ def providers(db: Session = Depends(get_db)):
                 "model": row.model if row else ROLE_DEFAULT_MODELS[role],
                 "enabled": row.enabled if row else False,
                 "timeout_seconds": row.timeout_seconds if row else 60,
-                "max_concurrency": row.max_concurrency
-                if row
-                else (2 if role in {"embedding", "rerank"} else 1),
                 "rpm_limit": row.rpm_limit if row else None,
                 "tpm_limit": row.tpm_limit if row else None,
                 "breaker_threshold": row.breaker_threshold if row else 5,
                 "breaker_cooldown_seconds": row.breaker_cooldown_seconds if row else 60,
                 "breaker_open": bool(_connection().get(f"provider:breaker:{role}")),
-                "key_count": key_count,
+                "key_count": len(credentials),
+                "healthy_key_count": len(healthy),
+                "healthy_max_concurrency": healthy_capacity,
+                "current_leases": active_leases,
+                "remaining_capacity": max(
+                    0, healthy_capacity - active_leases
+                ),
             }
         )
     return {"items": items}
@@ -1480,8 +1529,27 @@ def provider_keys(role: str, db: Session = Depends(get_db)):
             summary = calls[event.credential_id]
             summary["total"] += 1
             summary["success" if event.status == "success" else "failure"] += 1
+    connection = _connection()
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    active_leases: dict[str, int] = {}
+    for row in rows:
+        lease_key = f"provider:key-leases:{row.credential_id}"
+        try:
+            connection.zremrangebyscore(lease_key, "-inf", now_ms)
+            active_leases[row.credential_id] = int(
+                connection.zcard(lease_key)
+            )
+        except (AttributeError, redis.RedisError):
+            active_leases[row.credential_id] = 0
     return {
-        "items": [_credential(row, calls[row.credential_id]) for row in rows],
+        "items": [
+            _credential(
+                row,
+                calls[row.credential_id],
+                active_leases[row.credential_id],
+            )
+            for row in rows
+        ],
         "source": "database",
     }
 
@@ -1518,6 +1586,8 @@ def update_provider_key(
         row.alias = body.alias
     if body.weight is not None:
         row.weight = body.weight
+    if body.max_concurrency is not None:
+        row.max_concurrency = body.max_concurrency
     if body.api_key is not None:
         control = ProviderControlService(get_settings())
         row.encrypted_api_key = control.cipher.encrypt(body.api_key)
@@ -1529,7 +1599,11 @@ def update_provider_key(
         "credential.update",
         "credential",
         credential_id,
-        {"alias": row.alias, "key_suffix": row.key_suffix},
+        {
+            "alias": row.alias,
+            "key_suffix": row.key_suffix,
+            "max_concurrency": row.max_concurrency,
+        },
     )
     db.commit()
     return _credential(row)
@@ -1647,3 +1721,117 @@ def attempts(
             for row in rows
         ]
     }
+
+
+@router.get("/harvest/openalex/credentials")
+def harvest_credentials(db: Session = Depends(get_db)):
+    rows = db.scalars(
+        select(HarvestCredential)
+        .where(HarvestCredential.provider == "openalex")
+        .order_by(HarvestCredential.created_at)
+    ).all()
+    return {"items": [credential_payload(row) for row in rows]}
+
+
+@router.post("/harvest/openalex/credentials", status_code=201)
+def create_harvest_credential(
+    body: HarvestCredentialCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    try:
+        row = HarvestCredentialService(get_settings()).create(
+            db,
+            alias=body.alias,
+            api_key=body.api_key,
+            weight=body.weight,
+        )
+        _audit(
+            db,
+            request,
+            "harvest.credential.create",
+            "harvest_credential",
+            row.credential_id,
+            {"provider": "openalex", "alias": row.alias},
+        )
+        db.commit()
+        return credential_payload(row)
+    except (HarvestError, ValueError) as exc:
+        db.rollback()
+        code = getattr(exc, "code", "ADMIN_MASTER_KEY_NOT_CONFIGURED")
+        status_code = getattr(exc, "status_code", 503)
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": code, "message": str(exc)},
+        ) from exc
+
+
+@router.post("/harvest/credentials/{credential_id}/test")
+def test_harvest_credential(
+    credential_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    row = db.get(HarvestCredential, credential_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Harvest credential not found.")
+    try:
+        HarvestCredentialService(get_settings()).refresh_quota(row)
+        _audit(
+            db,
+            request,
+            "harvest.credential.test",
+            "harvest_credential",
+            credential_id,
+            {"healthy": True},
+        )
+        db.commit()
+        return {"healthy": True, "credential": credential_payload(row)}
+    except (HarvestError, ValueError) as exc:
+        _audit(
+            db,
+            request,
+            "harvest.credential.test",
+            "harvest_credential",
+            credential_id,
+            {"healthy": False, "error_code": getattr(exc, "code", type(exc).__name__)},
+        )
+        db.commit()
+        return {
+            "healthy": False,
+            "error_code": getattr(exc, "code", type(exc).__name__),
+            "credential": credential_payload(row),
+        }
+
+
+@router.post("/harvest/credentials/{credential_id}/{action}")
+def toggle_harvest_credential(
+    credential_id: str,
+    action: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if action not in {"enable", "disable"}:
+        raise HTTPException(status_code=404, detail="Unknown credential action.")
+    row = db.get(HarvestCredential, credential_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Harvest credential not found.")
+    row.status = "active" if action == "enable" else "disabled"
+    if action == "enable":
+        row.last_error_code = None
+        row.cooldown_until = None
+    _audit(
+        db,
+        request,
+        f"harvest.credential.{action}",
+        "harvest_credential",
+        credential_id,
+        {"status": row.status},
+    )
+    db.commit()
+    return credential_payload(row)
+
+
+@router.get("/harvest/openalex/quota")
+def harvest_quota(db: Session = Depends(get_db)):
+    return HarvestCredentialService(get_settings()).quota_summary(db)

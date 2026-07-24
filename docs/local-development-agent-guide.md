@@ -165,7 +165,7 @@ Invoke-RestMethod "$BaseUrl/openapi.json" | ConvertTo-Json -Depth 20
 
 ### 5.1 发现外部 OA 论文并暂存 PDF
 
-外部发现不会创建本地 `Paper`。先搜索和解析下载候选，确认许可证后再暂存一个 PDF：
+外部发现不会创建本地 `Paper`。先搜索和解析下载候选，再暂存一个技术上可直接获取的 PDF：
 
 ```powershell
 $discoveryBody = @{
@@ -191,7 +191,7 @@ $resolved = Invoke-RestMethod `
 $staged = Invoke-RestMethod `
   -Uri "$BaseUrl/api/v1/discovery/downloads" `
   -Method Post -Headers $Headers -ContentType "application/json" `
-  -Body (@{ openalex_id = $openAlexId; allow_unknown_license = $false } | ConvertTo-Json)
+  -Body (@{ openalex_id = $openAlexId } | ConvertTo-Json)
 ```
 
 本地模式下文件写入 `storage/downloads/{sha256}.pdf`，同名 JSON 保存来源和许可证；它们不会
@@ -362,3 +362,39 @@ $Token = $env:LITERATURE_KB_TOKEN
 ```
 
 脚本使用独立的 `postgres-test:15433` 和 `redis-test:16380`，验证真实 PostgreSQL、Redis、RQ、scheduled job 及容器 stop/start 恢复。测试结束后自动删除测试容器和临时数据，不连接开发文献库。
+
+## 11. 本地运行 OpenAlex 批量采集
+
+先在 `backend/.env` 设置：
+
+```dotenv
+HARVEST_ENABLED=true
+PIPELINE_V2_ENABLED=true
+HARVEST_EXPAND_BUFFER_ITEMS=500
+HARVEST_CLI_ENABLED=true
+HARVEST_CLI_WORKERS=20
+```
+
+执行迁移并分别启动维护与采集 Worker：
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\python.exe -m app.worker --role maintenance
+.\.venv\Scripts\python.exe -m app.worker --role harvest
+```
+
+打开前端管理控制台的“OpenAlex 采集”，输入 Admin Token 后添加团队成员授权的 API Key。
+普通成员从左侧“批量采集”检索分类、预估并创建任务。若所有 Key 的每日免费余额耗尽，
+任务进入 `waiting_quota`，维护 Worker 会在 `/rate-limit` 返回的 UTC 重置时间后恢复。
+
+本地存储默认位于：
+
+```text
+{DISCOVERY_DOWNLOAD_ROOT}/corpus/openalex/{work_id}/paper.pdf
+{DISCOVERY_DOWNLOAD_ROOT}/corpus/openalex/{work_id}/metadata.json
+```
+
+使用腾讯 COS 时对象键会加 `{COS_PREFIX}/`，数据库中的 storage key 仍保持
+`corpus/openalex/...`。`openalex-official` 已固定为后端依赖；CLI 不可用或返回异常时自动回退
+到经过相同技术校验的 Content HTTP 下载器。

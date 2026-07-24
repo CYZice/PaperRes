@@ -347,27 +347,19 @@ class DiscoveryService:
     def choose_download_candidate(
         self, paper: DiscoveryPaper, *, allow_unknown_license: bool = False
     ) -> DiscoveryDownloadCandidate:
-        allowed = {"commercial_allowed", "noncommercial_only", "open_license_other"}
-        if allow_unknown_license:
-            allowed.add("unknown")
-        candidates = [item for item in paper.download_candidates if item.access in allowed]
+        # ``allow_unknown_license`` is retained for API compatibility. Download
+        # eligibility is determined only by whether a provider supplied a PDF URL.
+        candidates = paper.download_candidates
         if not candidates:
             raise DiscoveryError(
                 "NO_DOWNLOAD_CANDIDATE",
-                "No downloadable open-access PDF candidate satisfies the license policy.",
+                "No PDF download candidate is available.",
                 404,
             )
-        access_rank = {
-            "commercial_allowed": 0,
-            "open_license_other": 1,
-            "noncommercial_only": 2,
-            "unknown": 3,
-        }
         version_rank = {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 2}
         return min(
             candidates,
             key=lambda item: (
-                access_rank.get(item.access, 9),
                 version_rank.get(item.version or "", 9),
                 0 if item.host_type == "publisher" else 1,
             ),
@@ -375,14 +367,7 @@ class DiscoveryService:
 
     @staticmethod
     def license_policy(candidate: DiscoveryDownloadCandidate) -> str:
-        """Classify product download policy; this is not a legal determination."""
-        if candidate.access == "restricted":
-            return "blocked"
-        if candidate.access in {"unknown", "noncommercial_only", "open_license_other"}:
-            return "confirmation_required"
-        normalized = (candidate.license or "").lower().replace("_", "-")
-        if "-nc" in normalized or "-nd" in normalized:
-            return "confirmation_required"
+        """Retained for response compatibility; a PDF candidate is always downloadable."""
         return "allowed"
 
     def choose_import_candidate(
@@ -395,42 +380,23 @@ class DiscoveryService:
     def import_candidates(
         self, paper: DiscoveryPaper, *, license_acknowledged: bool = False
     ) -> list[DiscoveryDownloadCandidate]:
-        candidates = [
-            item
-            for item in paper.download_candidates
-            if self.license_policy(item) == "allowed"
-            or (license_acknowledged and self.license_policy(item) == "confirmation_required")
-        ]
+        # ``license_acknowledged`` is retained for API compatibility. Every
+        # provider-supplied PDF candidate is attempted.
+        candidates = paper.download_candidates
         if not candidates:
             raise DiscoveryError(
-                "LICENSE_CONFIRMATION_REQUIRED"
-                if any(
-                    self.license_policy(item) == "confirmation_required"
-                    for item in paper.download_candidates
-                )
-                else "NO_DOWNLOAD_CANDIDATE",
-                "No downloadable PDF satisfies the configured license policy.",
-                409,
+                "NO_DOWNLOAD_CANDIDATE",
+                "No PDF download candidate is available.",
+                404,
             )
         return sorted(candidates, key=self.import_candidate_rank)
 
     @classmethod
     def import_candidate_rank(cls, item: DiscoveryDownloadCandidate) -> tuple:
         return (
-            {"allowed": 0, "confirmation_required": 1, "blocked": 2}[
-                cls.license_policy(item)
-            ],
             {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 2}.get(
                 item.version, 3
             ),
-            0 if item.license else 1,
-            {
-                "commercial_allowed": 0,
-                "open_license_other": 1,
-                "noncommercial_only": 2,
-                "unknown": 3,
-                "restricted": 4,
-            }.get(item.access, 9),
             0 if item.host_type == "publisher" else 1,
         )
 
@@ -438,11 +404,10 @@ class DiscoveryService:
     def source_candidate_rank(
         cls, item: DiscoveryDownloadCandidate | None, source: str
     ) -> tuple:
-        candidate_rank = cls.import_candidate_rank(item) if item else (2, 3, 1, 9, 1)
+        candidate_rank = cls.import_candidate_rank(item) if item else (9, 9)
         return (
-            *candidate_rank[:4],
             {"core": 0, "arxiv": 1, "openalex": 2}.get(source, 9),
-            candidate_rank[4],
+            *candidate_rank,
         )
 
     def _paper(self, value: dict) -> DiscoveryPaper:

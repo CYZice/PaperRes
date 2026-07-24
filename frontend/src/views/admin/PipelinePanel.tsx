@@ -10,6 +10,7 @@ type Props = {
 
 const STAGES = [
   "remote_import",
+  "staged_import",
   "parse",
   "evidence",
   "resource_context",
@@ -236,6 +237,7 @@ function sum(values: Record<string, number> | undefined) {
 function stageLabel(value: string | undefined) {
   return ({
     remote_import: "远程导入",
+    staged_import: "暂存注册",
     parse: "MinerU 解析",
     evidence: "Evidence",
     resource_context: "资源上下文",

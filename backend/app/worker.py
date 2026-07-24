@@ -9,6 +9,8 @@ from app.services.task_queue import ensure_maintenance_jobs
 from app.services.task_queue_constants import (
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,
+    HARVEST_DOWNLOAD_QUEUE,
+    HARVEST_EXPAND_QUEUE,
     INDEX_QUEUE,
     INGEST_QUEUE,
     INTERACTIVE_QUEUE,
@@ -30,6 +32,7 @@ if __name__ == "__main__":
             "content",
             "embedding",
             "index",
+            "harvest",
             "all",
         ),
         default="all",
@@ -48,6 +51,7 @@ if __name__ == "__main__":
         "content": [CONTENT_QUEUE],
         "embedding": [EMBEDDING_QUEUE],
         "index": [INDEX_QUEUE],
+        "harvest": [HARVEST_EXPAND_QUEUE, HARVEST_DOWNLOAD_QUEUE],
         "all": [
             INTERACTIVE_QUEUE,
             INGEST_QUEUE,
@@ -57,6 +61,8 @@ if __name__ == "__main__":
             CONTENT_QUEUE,
             EMBEDDING_QUEUE,
             INDEX_QUEUE,
+            HARVEST_EXPAND_QUEUE,
+            HARVEST_DOWNLOAD_QUEUE,
         ],
     }[args.role]
     if args.role in {"maintenance", "all"}:

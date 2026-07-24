@@ -406,7 +406,12 @@ class DashScopeModelGateway(ModelGateway):
                 estimated_tokens = (
                     len(json_module.dumps(kwargs.get("json") or {}, ensure_ascii=False)) // 4
                 )
-                with self.control.lease(current, estimated_tokens):
+                with self.control.lease_endpoint(
+                    current.role,
+                    estimated_tokens=estimated_tokens,
+                    preferred=current,
+                    exclude=excluded,
+                ) as current:
                     response = self.http.post(
                         f"{current.base_url.rstrip('/')}{path}",
                         headers=self._headers(current),
@@ -464,6 +469,11 @@ class DashScopeModelGateway(ModelGateway):
                 last_error = error
             except ProviderError as exc:
                 last_error = exc
+                if (
+                    current.credential_id
+                    and exc.error_code == "PROVIDER_CAPACITY_WAIT"
+                ):
+                    excluded.add(current.credential_id)
             except requests.RequestException as exc:
                 code = (
                     "PROVIDER_TIMEOUT"

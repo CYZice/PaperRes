@@ -20,7 +20,7 @@ from app.services.pipeline_service import (
     request_pipeline_cancel,
     retry_pipeline_from_stage,
 )
-from app.services.task_queue_constants import PARSE_QUEUE
+from app.services.task_queue_constants import INGEST_QUEUE, PARSE_QUEUE
 
 
 def test_pipeline_dependencies_preserve_the_required_order():
@@ -86,7 +86,31 @@ def test_new_pipeline_creates_only_the_initial_database_stage():
     assert stage.available_at == now
     assert stage.next_action == "submit"
     assert stage.pipeline_version == 2
+    assert root.details["skipped_stages"] == [
+        "remote_import",
+        "staged_import",
+    ]
+
+
+def test_staged_import_is_an_alternative_pipeline_intake():
+    now = datetime(2026, 7, 24, tzinfo=UTC)
+
+    root, stage = new_pipeline_tasks(
+        paper_id=None,
+        initial_stage="staged_import",
+        provider="openalex_harvest",
+        batch_id="batch_1",
+        batch_item_id="item_1",
+        now=now,
+    )
+
     assert root.details["skipped_stages"] == ["remote_import"]
+    assert stage.operation == "staged_import"
+    assert stage.queue_name == INGEST_QUEUE
+    assert stage.delivery_status == "pending"
+    assert ready_successors(
+        "staged_import", {"remote_import"}
+    ) == ("parse",)
 
 
 def test_claim_statement_requires_generation_and_unowned_enqueued_task():

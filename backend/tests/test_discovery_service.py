@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from app.core.config import Settings
-from app.schemas.discovery import DiscoveryDownloadCandidate
+from app.schemas.discovery import DiscoveryDownloadCandidate, DiscoveryPaper
 from app.services import discovery_service
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.discovery_service import DiscoveryService
@@ -509,6 +509,32 @@ def test_pdf_download_validates_and_stores_by_sha256(tmp_path):
     assert result.size_bytes == len(pdf)
 
 
+@pytest.mark.parametrize("access", ["unknown", "restricted"])
+def test_pdf_downloader_attempts_candidate_regardless_of_license_metadata(tmp_path, access):
+    pdf = b"%PDF-1.7\nlicense metadata does not gate this file"
+    service = PdfDownloadService(
+        Settings(
+            app_env="test",
+            discovery_download_root=str(tmp_path),
+            discovery_storage_provider="local",
+        ),
+        session=FakeSession([FakeResponse(content=pdf)]),
+        resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
+    )
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/paper.pdf",
+        access=access,
+        license=None,
+        is_oa=access != "restricted",
+    )
+
+    result = service.download("W123", candidate, allow_unknown_license=False)
+
+    assert result.size_bytes == len(pdf)
+    assert result.access == access
+
+
 def test_pdf_download_stores_to_cos_and_deduplicates_by_object_key(tmp_path):
     pdf = b"%PDF-1.7\nexample"
     client = FakeCosClient()
@@ -584,16 +610,16 @@ def test_cos_staged_pdf_can_be_streamed_back_for_ingestion(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("access", "license_value", "expected"),
+    ("access", "license_value"),
     [
-        ("commercial_allowed", "cc-by", "allowed"),
-        ("noncommercial_only", "cc-by-nc", "confirmation_required"),
-        ("open_license_other", "cc-by-nd", "confirmation_required"),
-        ("unknown", None, "confirmation_required"),
-        ("restricted", None, "blocked"),
+        ("commercial_allowed", "cc-by"),
+        ("noncommercial_only", "cc-by-nc"),
+        ("open_license_other", "cc-by-nd"),
+        ("unknown", None),
+        ("restricted", None),
     ],
 )
-def test_license_policy_is_explicit(access, license_value, expected):
+def test_license_metadata_does_not_block_a_pdf_candidate(access, license_value):
     candidate = DiscoveryDownloadCandidate(
         provider="openalex",
         url="https://example.org/paper.pdf",
@@ -602,7 +628,26 @@ def test_license_policy_is_explicit(access, license_value, expected):
         is_oa=access != "restricted",
     )
 
-    assert DiscoveryService.license_policy(candidate) == expected
+    assert DiscoveryService.license_policy(candidate) == "allowed"
+
+
+def test_import_candidates_include_unknown_and_restricted_without_acknowledgement():
+    candidates = [
+        DiscoveryDownloadCandidate(
+            provider="openalex",
+            url=f"https://example.org/{access}.pdf",
+            access=access,
+            is_oa=access != "restricted",
+        )
+        for access in ("unknown", "restricted")
+    ]
+    paper = DiscoveryPaper(external_id="W123", download_candidates=candidates)
+
+    selected = DiscoveryService(Settings(app_env="test")).import_candidates(
+        paper, license_acknowledged=False
+    )
+
+    assert {candidate.access for candidate in selected} == {"unknown", "restricted"}
 
 
 def test_remote_import_does_not_persist_source_url_query_or_fragment():

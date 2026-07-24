@@ -68,7 +68,8 @@ def test_model_gateway_classifies_quota_403_separately_from_auth():
 
     class Control:
         error = None
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, _endpoint, error): self.error = error
         def record_event(self, *_args): pass
@@ -694,7 +695,8 @@ def test_controlled_provider_retry_rotates_away_from_rate_limited_key(monkeypatc
 
     class Control:
         def resolve_endpoint(self, _role, _exclude): return second
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, *_args): pass
         def record_event(self, *_args): pass
@@ -717,7 +719,8 @@ def test_online_rerank_can_disable_gateway_retries():
     gateway = DashScopeModelGateway(Settings(app_env="test", model_retry_max_attempts=3), http)
 
     class Control:
-        def lease(self, *_args): return nullcontext()
+        def lease_endpoint(self, *_args, preferred=None, **_kwargs):
+            return nullcontext(preferred)
         def report_success(self, *_args): pass
         def report_failure(self, *_args): pass
         def record_event(self, *_args): pass

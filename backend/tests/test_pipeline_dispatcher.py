@@ -6,6 +6,7 @@ from rq.job import JobStatus
 
 from app.services import pipeline_dispatcher
 from app.services.pipeline_dispatcher import (
+    embedding_delivery_capacity,
     recover_missing_enqueued_deliveries,
     release_expired_delivery_leases,
     release_expired_run_leases,
@@ -208,3 +209,46 @@ def test_expired_run_lease_is_returned_to_retry_wait():
 
     assert released == ["task_1"]
     assert len(executed) == 4
+
+
+def test_embedding_dispatch_capacity_is_minimum_of_workers_and_healthy_keys(
+    monkeypatch,
+):
+    class Db:
+        values = iter(
+            [
+                SimpleNamespace(provider_config_id="provider_embedding"),
+                10,
+            ]
+        )
+
+        @classmethod
+        def scalar(cls, _statement):
+            return next(cls.values)
+
+    class Connection:
+        @staticmethod
+        def get(_key):
+            return None
+
+    workers = [
+        SimpleNamespace(queue_names=lambda: ["literature-embedding"])
+        for _ in range(12)
+    ]
+    monkeypatch.setattr(
+        pipeline_dispatcher.Worker,
+        "all",
+        lambda connection: workers,
+    )
+    monkeypatch.setattr(
+        pipeline_dispatcher,
+        "Queue",
+        lambda *_args, **_kwargs: SimpleNamespace(count=0),
+    )
+    monkeypatch.setattr(
+        pipeline_dispatcher,
+        "StartedJobRegistry",
+        lambda *_args, **_kwargs: SimpleNamespace(count=0),
+    )
+
+    assert embedding_delivery_capacity(Connection(), Db()) == 10

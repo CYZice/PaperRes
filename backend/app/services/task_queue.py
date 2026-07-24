@@ -1558,6 +1558,16 @@ def ensure_maintenance_jobs() -> None:
         interval=3600,
     )
     settings = get_settings()
+    if settings.harvest_enabled:
+        from app.services.harvest_tasks import resume_harvest_jobs
+
+        _ensure_repeating_job(
+            connection,
+            "maintenance_harvest_dispatcher",
+            resume_harvest_jobs,
+            times=525600,
+            interval=60,
+        )
     if settings.pipeline_v2_enabled:
         from app.services.pipeline_dispatcher import dispatch_pipeline_once
 

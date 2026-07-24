@@ -1,8 +1,10 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from app.core.config import Settings
-from app.services.mineru_service import MinerUService
+from app.services.mineru_service import MinerUError, MinerUService
 from app.services.mineru_structure_enhancer import (
     MinerUNativeStructureEnhancer,
     NoopMinerUStructureEnhancer,
@@ -125,3 +127,66 @@ def test_poll_parse_once_checks_provider_only_once_without_sleep():
     assert db.commits == 2
     assert task.details["provider"]["state"] == "running"
     assert 0.2 < task.progress < 0.9
+
+
+def test_upload_failure_clears_batch_id_so_parse_retry_reuploads(tmp_path):
+    (tmp_path / "pdfs").mkdir()
+    (tmp_path / "pdfs" / "paper_1.pdf").write_bytes(b"pdf")
+    task = SimpleNamespace(details={}, progress=0)
+
+    class Db:
+        def commit(self):
+            pass
+
+    class Response:
+        def __init__(self, body=None, status_code=200):
+            self.body = body
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    class Http:
+        posts = 0
+        uploads = 0
+
+        def post(self, *_args, **_kwargs):
+            self.posts += 1
+            return Response(
+                {
+                    "code": 0,
+                    "data": {
+                        "batch_id": f"batch_{self.posts}",
+                        "file_urls": ["https://upload.example"],
+                    },
+                }
+            )
+
+        def put(self, *_args, **_kwargs):
+            self.uploads += 1
+            return Response(status_code=500 if self.uploads == 1 else 200)
+
+    paper = SimpleNamespace(paper_id="paper_1", pdf_storage_key="pdfs/paper_1.pdf")
+    settings = SimpleNamespace(
+        mineru_api_token="token",
+        mineru_base_url="https://mineru.example",
+        storage_root=str(tmp_path),
+        mineru_model_version="vlm",
+        mineru_language="ch",
+        mineru_enable_table=True,
+        mineru_enable_formula=True,
+        mineru_is_ocr=False,
+    )
+    http = Http()
+    service = MinerUService(Db(), settings, http)
+
+    with pytest.raises(MinerUError, match="upload failed"):
+        service.submit_parse(paper, task)
+
+    assert task.details["provider"] == {"name": "mineru", "state": "upload_failed"}
+    assert service.submit_parse(paper, task) == "batch_2"
+    assert http.posts == 2
+    assert task.details["provider"]["state"] == "pending"

@@ -38,7 +38,7 @@ npm run dev
 
 - 通过 OpenAlex、CORE、arXiv 搜索外部开放论文，并用 Unpaywall 补充 DOI 的 OA PDF 候选。
 - 统一入口按 DOI / arXiv / PMID 等强标识符合并同一论文，同时保留所有来源和独立状态。
-- 用户可指定导入来源；未指定时按许可证、版本和来源质量自动选择，失效后回退到下一来源。
+- 用户可指定导入来源；未指定时按版本和来源质量自动选择，失效后回退到下一来源。许可证作为来源元数据保留，不阻断技术上可直接获取的 PDF。
 - 远程 PDF 暂存到本地或腾讯 COS 后登记为规范 `Paper`，并自动完成解析、Evidence、Embedding 与索引。
 - 保留低层 discovery 下载接口用于“只暂存”，不会自动创建 `Paper`。
 - 上传 PDF，创建论文记录。
@@ -216,8 +216,41 @@ papers (upload) -> papers/{paper_id}/operations/{operation} -> tasks/{task_id}
 discovery/search -> discovery/works/resolve -> discovery/downloads
 ```
 
+### 场景 6：按 OpenAlex 分类建立本地领域语料库
+
+```text
+taxonomy/search -> jobs/estimate -> harvest/jobs -> staged PDF
+  -> harvest/jobs/{id}/imports -> staged_import -> Pipeline V2
+```
+
+启用 `HARVEST_ENABLED=true` 后，左侧“批量采集”可按 OpenAlex
+`Domain → Field → Subfield → Topic` 创建不限总量、可跨天恢复的任务。枚举使用
+`topics.*.id` 高召回过滤和 cursor 深分页；不会默认限制 `primary_topic`、
+`has_content.pdf`、`license` 或 `oa_status`。
+
+下载顺序为 OpenAlex Work 中的公开 PDF URL、Unpaywall、已配置的 CORE/arXiv，最后才使用
+OpenAlex Content API。所有来源仍必须通过 HTTPS、公网地址、重定向次数、超时、大小和
+`%PDF-` 校验，不会绕过登录、验证码、付费墙或 403。暂存对象使用：
+
+```text
+corpus/openalex/{work_id}/paper.pdf
+corpus/openalex/{work_id}/metadata.json
+```
+
+管理员在“OpenAlex 采集”页集中添加获授权 API Key。Key 使用
+`ADMIN_SECRETS_MASTER_KEY` 加密，Content 下载前读取 `/rate-limit` 并只在
+`daily_remaining_usd` 足够时调度；`prepaid_remaining_usd` 仅展示，不参与预算。
+生产环境使用独立 `worker-harvest`，CLI 固定为 `openalex-official==0.3.3`，Key 只通过
+`OPENALEX_API_KEY` 环境变量传入。
+
+暂存批量入库不会由 API 直接创建 RQ 作业；API 在单个事务中创建 Pipeline V2
+`staged_import` pending task，由 Dispatcher 统一处理 Redis 故障与 Worker 租约恢复。
+Harvest 的 `registered` 只表示 Paper 已注册，解析、内容构建、向量化和索引状态以关联
+Pipeline 为准。模型 API 并发按每把 Key 独立配置，默认每把 5，总容量为所有健康 Key
+容量之和。
+
 外部发现与本地论文库是两个边界：`discovery/search` 不创建 Paper，`discovery/downloads`
-只把通过许可证策略的 PDF 和元数据 sidecar 写入本地 `storage/downloads/` 或已配置的腾讯 COS。
+只把通过网络、大小与 PDF 内容校验的文件和元数据 sidecar 写入本地 `storage/downloads/` 或已配置的腾讯 COS；许可证只记录，不参与下载判定。
 `literature/search` 可联合查询本地、OpenAlex、CORE 与 arXiv；单个来源失败只会令响应
 `partial=true`，不会丢弃其他来源结果。CORE 需要配置 `CORE_API_KEY`；arXiv 查询由 Redis
 执行全进程每三秒一次的限流。`literature/imports` 接受多个 `{source, external_id}` 候选，

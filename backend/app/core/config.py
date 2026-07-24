@@ -13,7 +13,8 @@ class ModelEndpointConfig(BaseModel):
     enabled: bool = True
     timeout_seconds: int = 60
     credential_id: str | None = None
-    max_concurrency: int = 1
+    # Selected credential capacity. ProviderConfig has no global concurrency cap.
+    max_concurrency: int = 5
     rpm_limit: int | None = None
     tpm_limit: int | None = None
     breaker_threshold: int = 5
@@ -107,6 +108,12 @@ class Settings(BaseSettings):
     pipeline_delivery_lease_seconds: int = Field(default=60, ge=10, le=600)
     pipeline_redis_buffer_multiplier: int = Field(default=3, ge=1, le=10)
     pipeline_overdue_seconds: int = Field(default=900, ge=60)
+    harvest_enabled: bool = False
+    harvest_expand_buffer_items: int = Field(default=500, ge=100, le=10000)
+    harvest_dispatch_interval_seconds: int = Field(default=10, ge=2, le=300)
+    harvest_max_attempts: int = Field(default=3, ge=1, le=10)
+    harvest_cli_enabled: bool = True
+    harvest_cli_workers: int = Field(default=20, ge=1, le=200)
 
     @classmethod
     def settings_customise_sources(

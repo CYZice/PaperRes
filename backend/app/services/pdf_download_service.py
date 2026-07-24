@@ -45,15 +45,13 @@ class PdfDownloadService:
         doi: str | None = None,
         title: str | None = None,
         allow_unknown_license: bool = False,
+        storage_key: str | None = None,
+        metadata_key: str | None = None,
+        metadata_payload: dict | None = None,
     ) -> DiscoveryDownloadResponse:
-        if candidate.access in {"restricted", "unknown"} and not (
-            candidate.access == "unknown" and allow_unknown_license
-        ):
-            raise PdfDownloadError(
-                "LICENSE_NOT_ALLOWED",
-                "The selected PDF candidate does not satisfy the download license policy.",
-                409,
-            )
+        # ``allow_unknown_license`` is retained for API compatibility. The
+        # downloader attempts every provider-supplied URL and relies on network,
+        # size, and PDF-content validation as the technical gates.
         response, final_url = self._open(candidate.url)
         temporary_path = None
         try:
@@ -86,24 +84,27 @@ class PdfDownloadService:
                     "INVALID_PDF", "Downloaded response is not a valid PDF file.", 502
                 )
             checksum = digest.hexdigest()
-            storage_key = f"downloads/{checksum}.pdf"
-            metadata_key = f"downloads/{checksum}.json"
+            storage_key = storage_key or f"downloads/{checksum}.pdf"
+            metadata_key = metadata_key or f"downloads/{checksum}.json"
+            stored_metadata = {
+                "path": Path(storage_key).name,
+                "external_id": external_id,
+                "doi": doi,
+                "title": title,
+                "source_provider": candidate.provider,
+                "source_url": self._redact_url(final_url),
+                "license": candidate.license,
+                "access": candidate.access,
+                "sha256": checksum,
+                "size_bytes": size,
+            }
+            if metadata_payload is not None:
+                stored_metadata["openalex"] = metadata_payload
             duplicate = self.storage.store(
                 temporary_path,
                 storage_key,
                 metadata_key,
-                {
-                    "path": Path(storage_key).name,
-                    "external_id": external_id,
-                    "doi": doi,
-                    "title": title,
-                    "source_provider": candidate.provider,
-                    "source_url": self._redact_url(final_url),
-                    "license": candidate.license,
-                    "access": candidate.access,
-                    "sha256": checksum,
-                    "size_bytes": size,
-                },
+                stored_metadata,
             )
             return DiscoveryDownloadResponse(
                 external_id=external_id,

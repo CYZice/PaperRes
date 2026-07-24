@@ -13,6 +13,7 @@ from app.services.task_queue_constants import (
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,
     INDEX_QUEUE,
+    INGEST_QUEUE,
     PARSE_QUEUE,
     REMOTE_IMPORT_QUEUE,
 )
@@ -21,6 +22,7 @@ PIPELINE_VERSION = 2
 PIPELINE_ROOT_OPERATION = "pipeline"
 PIPELINE_STAGE_ORDER = (
     "remote_import",
+    "staged_import",
     "parse",
     "evidence",
     "resource_context",
@@ -29,7 +31,8 @@ PIPELINE_STAGE_ORDER = (
 )
 PIPELINE_DEPENDENCIES = {
     "remote_import": frozenset(),
-    "parse": frozenset({"remote_import"}),
+    "staged_import": frozenset(),
+    "parse": frozenset(),
     "evidence": frozenset({"parse"}),
     "resource_context": frozenset({"evidence"}),
     "vectorize": frozenset({"evidence", "resource_context"}),
@@ -37,6 +40,7 @@ PIPELINE_DEPENDENCIES = {
 }
 PIPELINE_STAGE_WEIGHTS = {
     "remote_import": 0.15,
+    "staged_import": 0.15,
     "parse": 0.35,
     "evidence": 0.15,
     "resource_context": 0.10,
@@ -45,6 +49,7 @@ PIPELINE_STAGE_WEIGHTS = {
 }
 PIPELINE_QUEUE_BY_STAGE = {
     "remote_import": REMOTE_IMPORT_QUEUE,
+    "staged_import": INGEST_QUEUE,
     "parse": PARSE_QUEUE,
     "evidence": CONTENT_QUEUE,
     "resource_context": CONTENT_QUEUE,
@@ -72,6 +77,8 @@ def validate_stage(stage: str) -> None:
 
 def dependencies_satisfied(stage: str, completed: Collection[str]) -> bool:
     validate_stage(stage)
+    if stage == "parse":
+        return bool({"remote_import", "staged_import"} & set(completed))
     return PIPELINE_DEPENDENCIES[stage].issubset(completed)
 
 
@@ -82,19 +89,31 @@ def ready_successors(completed_stage: str, completed: Collection[str]) -> tuple[
     return tuple(
         stage
         for stage in PIPELINE_STAGE_ORDER
-        if stage not in completed_set
-        and completed_stage in PIPELINE_DEPENDENCIES[stage]
+        if stage not in {"remote_import", "staged_import"}
+        and stage not in completed_set
         and dependencies_satisfied(stage, completed_set)
-    )
+    )[:1]
 
 
 def pipeline_progress(completed: Collection[str]) -> float:
     completed_set = set(completed)
+    intake_progress = (
+        PIPELINE_STAGE_WEIGHTS["remote_import"]
+        if {"remote_import", "staged_import"} & completed_set
+        else 0.0
+    )
     return min(
         1.0,
-        sum(
-            weight
-            for stage, weight in PIPELINE_STAGE_WEIGHTS.items()
+        intake_progress
+        + sum(
+            PIPELINE_STAGE_WEIGHTS[stage]
+            for stage in (
+                "parse",
+                "evidence",
+                "resource_context",
+                "vectorize",
+                "index",
+            )
             if stage in completed_set
         ),
     )
@@ -162,7 +181,19 @@ def new_pipeline_tasks(
     validate_stage(initial_stage)
     created_at = now or datetime.now(UTC)
     root_id = new_id("task")
-    skipped_stages = list(PIPELINE_STAGE_ORDER[: PIPELINE_STAGE_ORDER.index(initial_stage)])
+    if initial_stage == "remote_import":
+        skipped_stages = ["staged_import"]
+    elif initial_stage == "staged_import":
+        skipped_stages = ["remote_import"]
+    else:
+        skipped_stages = [
+            "remote_import",
+            "staged_import",
+            *PIPELINE_STAGE_ORDER[
+                PIPELINE_STAGE_ORDER.index("parse") :
+                PIPELINE_STAGE_ORDER.index(initial_stage)
+            ],
+        ]
     pipeline_details = {
         **(details or {}),
         "pipeline_version": PIPELINE_VERSION,
@@ -494,7 +525,7 @@ def complete_stage_and_schedule_successors(
         successors.append(successor)
 
     root.progress = pipeline_progress(completed)
-    if task.operation == "index":
+    if len(completed) == len(PIPELINE_STAGE_ORDER):
         root.status = "succeeded"
         root.stage = "succeeded"
         root.progress = 1.0
@@ -626,10 +657,11 @@ def complete_stage_and_skip_remaining(
         ).all()
     )
     skipped = []
+    root_skipped = set((root.details or {}).get("skipped_stages") or [])
     for stage in PIPELINE_STAGE_ORDER[
         PIPELINE_STAGE_ORDER.index(task.operation) + 1 :
     ]:
-        if stage in existing:
+        if stage in existing or stage in root_skipped:
             continue
         child = new_stage_task(root, stage, now=completed_at)
         child.status = "skipped"

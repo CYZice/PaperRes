@@ -443,7 +443,11 @@ class LiteratureImportItem(StrictModel):
     external_id: str | None = Field(default=None, min_length=1, max_length=255)
     options: list[LiteratureImportOption] = Field(default_factory=list, max_length=10)
     preferred_source: str | None = Field(default=None, min_length=1, max_length=50)
-    license_acknowledged: bool = False
+    license_acknowledged: bool = Field(
+        default=False,
+        deprecated=True,
+        description="Retained for compatibility; license metadata does not gate downloads.",
+    )
 
     @model_validator(mode="after")
     def validate_sources(self):

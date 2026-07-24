@@ -2048,8 +2048,8 @@ POST /api/v1/papers -> POST /api/v1/papers/{paper_id}/operations/{operation} -> 
 
 ## 15. External Discovery
 
-External Discovery 用于从公共学术数据源发现开放论文，并把一个符合许可证策略的 PDF
-暂存到本地。它不查询本地 Evidence，也不会自动创建 `Paper`。
+External Discovery 用于从公共学术数据源发现论文，并把技术上可直接获取且通过文件校验的 PDF
+暂存到本地。许可证作为来源元数据保留，不参与下载判定。它不查询本地 Evidence，也不会自动创建 `Paper`。
 
 ### 配置
 
@@ -2127,7 +2127,7 @@ OpenAlex 允许低额度匿名试用；它表示尚未配置推荐的生产身�
 
 ### `POST /api/v1/discovery/downloads`
 
-服务端会重新解析论文并选择一个许可证满足策略的候选，不接受调用方传入 URL：
+服务端会重新解析论文并选择一个具有 PDF 地址的候选，不接受调用方传入 URL：
 
 ```json
 {
@@ -2136,8 +2136,8 @@ OpenAlex 允许低额度匿名试用；它表示尚未配置推荐的生产身�
 }
 ```
 
-默认拒绝许可证未知或受限的候选。明确设置 `allow_unknown_license=true` 只表示调用方接受
-未知许可证风险，仍不会绕过网络地址、文件大小或 PDF 内容校验。
+`allow_unknown_license` 为兼容旧客户端而保留，当前不参与候选选择。只要来源提供 PDF 地址，
+服务端就会尝试下载；网络地址、HTTP 响应、文件大小和 `%PDF-` 内容校验仍会阻止技术上不可用的文件。
 
 成功返回 `201`。默认本地模式下，文件保存在：
 
@@ -2194,8 +2194,8 @@ JSON sidecar 保存 DOI、标题、来源、许可证、SHA-256 与大小。查�
 ### `POST /api/v1/literature/imports`
 
 提交 1–50 个 OpenAlex、CORE 或 arXiv 来源选项。接口不接受 PDF URL、COS key 或任意
-下载地址；worker 会重新解析来源和许可证。`confirmation_required` 的结果必须设置
-`license_acknowledged=true`。
+下载地址；worker 会重新解析来源并尝试所有 PDF 候选。`license_acknowledged` 为兼容旧客户端
+而保留，当前不参与下载判定。
 
 ```json
 {
@@ -2249,6 +2249,92 @@ API 只在 `vectorize` 阶段调用，`index` 阶段只执行本地数据库索�
 管理员接口提供 `/api/v1/admin/pipeline/overview`、`/pipelines`、阶段时间线、阶段级 retry、
 cancel 和 reconcile。响应只包含运维状态，不返回 API key、签名下载 URL 或内部 run token。
 
+### OpenAlex 大批量采集
+
+该子系统与交互搜索、远程导入和解析队列隔离。启用 `HARVEST_ENABLED=true` 后可调用：
+
+```text
+GET  /api/v1/harvest/openalex/taxonomy/search
+GET  /api/v1/harvest/openalex/taxonomy/{level}/{id}/children
+POST /api/v1/harvest/jobs/estimate
+POST /api/v1/harvest/jobs
+GET  /api/v1/harvest/jobs
+GET  /api/v1/harvest/jobs/{job_id}
+GET  /api/v1/harvest/jobs/{job_id}/items
+POST /api/v1/harvest/jobs/{job_id}/pause
+POST /api/v1/harvest/jobs/{job_id}/resume
+POST /api/v1/harvest/jobs/{job_id}/cancel
+POST /api/v1/harvest/jobs/{job_id}/retry-failed
+POST /api/v1/harvest/jobs/{job_id}/imports
+```
+
+创建示例：
+
+```json
+{
+  "name": "Electrochemistry 2015-2026",
+  "scope": {
+    "level": "subfield",
+    "openalex_id": "2505",
+    "include_descendants": true,
+    "match_mode": "topics"
+  },
+  "filters": {
+    "year_from": 2015,
+    "year_to": 2026,
+    "types": ["article", "review"],
+    "languages": []
+  },
+  "billing_mode": "free_credit_only",
+  "ingest_mode": "stage_only"
+}
+```
+
+任务总量不设上限，每页以 `per_page=100` 和 cursor 持久化推进；数据库保留完整 Work
+元数据，PDF 与元数据 sidecar 进入 `corpus/openalex/{work_id}/`。状态为
+`enumerating | downloading | waiting_quota | paused | completed |
+completed_with_errors | cancelled | failed`。活动任务按返回的
+`next_poll_after_seconds` 轮询；通常为 2 秒，等待 UTC 免费额度重置时为 30 秒。
+
+下载时不使用 `license`、`oa_status` 作为准入门，但仍执行网络和文件技术校验。
+免费 URL 均失败后，只有 `content_urls.pdf`（兼容旧 `content_url`）存在且 Key 的
+`daily_remaining_usd` 足够动态单价时，
+才调用 Content API。服务不会使用 settings 中的单 Key 执行 Content 下载，Content 必须来自
+管理员密钥池，以便执行免费额度预留。
+
+暂存入库需要 `PIPELINE_V2_ENABLED=true`：
+
+```json
+{"selection": "all_staged", "item_ids": []}
+```
+
+也可设置 `selection=items` 并传入最多 5000 个 `item_ids`。接口创建现有
+`ImportBatch`、`ImportBatchItem`、Pipeline root 与 `staged_import` task，并在同一
+数据库事务中把 task 标为 `delivery_status=pending`。API 不直接投递 Redis；
+Pipeline Dispatcher 负责投递、租约恢复和 missing-job recovery。`literature-ingest`
+Worker 从暂存存储读取 PDF，幂等注册 `Paper`，然后进入
+`parse → evidence → resource_context → vectorize → index`。
+
+Harvest 条目使用 `staged → registering → registered` 表示 PDF 暂存、Paper 注册中和
+Paper 已注册；`registered` 不代表解析或索引已经完成。条目响应同时返回
+`import_batch_item_id`、`pipeline_task_id`、`pipeline_status` 与 `pipeline_stage`，
+调用方应继续展示 Pipeline 的真实阶段和失败状态。旧的 `imported_items`、
+`imported_paper_id`、`importing/imported` 不再返回。
+
+管理员密钥接口为：
+
+```text
+GET  /api/v1/admin/harvest/openalex/credentials
+POST /api/v1/admin/harvest/openalex/credentials
+POST /api/v1/admin/harvest/credentials/{id}/test
+POST /api/v1/admin/harvest/credentials/{id}/enable
+POST /api/v1/admin/harvest/credentials/{id}/disable
+GET  /api/v1/admin/harvest/openalex/quota
+```
+
+所有响应只返回别名、Key 后缀、健康状态、免费余额、prepaid 余额、动态单价和重置时间，
+永不返回明文 Key。
+
 四层存储边界如下：
 
 1. 远程发现结果只是临时元数据，不是 `Paper`。
@@ -2257,7 +2343,7 @@ cancel 和 reconcile。响应只包含运维状态，不返回 API key、签名�
 4. Evidence 与 Embedding ready 后，论文才成为本地全文可检索、可核验对象。
 
 建议在腾讯 COS 桶侧为 `{COS_PREFIX}/downloads/` 配置 7 天生命周期；应用不会主动删除暂存
-对象。许可证分类是系统下载策略，不构成法律意见。
+对象。许可证信息继续写入元数据 sidecar，但不会阻断下载。
 
 ### Embedding 故障恢复（管理员）
 

@@ -101,3 +101,38 @@ def test_provider_channel_migration_is_replaced_by_role_consolidation():
     assert 'DELETE FROM provider_credentials WHERE provider_config_id IS NULL' in source
     assert 'op.alter_column("provider_credentials", "provider_config_id", nullable=False)' in source
     assert 'op.drop_table("provider_channels")' in source
+
+
+def test_openalex_harvest_migration_adds_staging_and_credential_tables():
+    source = (
+        Path(__file__).parents[1]
+        / "app/db/migrations/versions/0013_openalex_harvest.py"
+    ).read_text(encoding="utf-8")
+
+    for table in (
+        "harvest_jobs",
+        "corpus_documents",
+        "harvest_job_items",
+        "harvest_credentials",
+    ):
+        assert f'"{table}"' in source
+    assert "uq_harvest_job_document" in source
+    assert "key_fingerprint" in source
+
+
+def test_staged_import_migration_hard_renames_and_backfills_pipeline():
+    source = (
+        Path(__file__).parents[1]
+        / "app/db/migrations/versions/0014_staged_import_key_concurrency.py"
+    ).read_text(encoding="utf-8")
+
+    for value in (
+        "registered_items",
+        "registered_paper_id",
+        "import_batch_item_id",
+        "max_concurrency",
+        "staged_import",
+        "literature-ingest",
+        "uq_pipeline_stage_per_root",
+    ):
+        assert value in source

@@ -96,6 +96,10 @@ services:
     deploy:
       replicas: 2
 
+  worker-harvest:
+    <<: *worker-service
+    command: python -m app.worker --role harvest
+
   worker-parse:
     <<: *worker-service
     command: python -m app.worker --role parse

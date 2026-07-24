@@ -14,18 +14,24 @@ from sqlalchemy import and_, case, func, or_, select, update
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models.import_batch import ImportBatch
-from app.models.operational_control import ExecutionAttempt
+from app.models.operational_control import (
+    ExecutionAttempt,
+    ProviderConfig,
+    ProviderCredential,
+)
 from app.models.paper_task import PaperTask
 from app.services.pipeline_batch_service import PipelineBatchService
 from app.services.task_queue_constants import (
     CONTENT_QUEUE,
     EMBEDDING_QUEUE,
     INDEX_QUEUE,
+    INGEST_QUEUE,
     PARSE_QUEUE,
     REMOTE_IMPORT_QUEUE,
 )
 
 PIPELINE_QUEUE_NAMES = (
+    INGEST_QUEUE,
     REMOTE_IMPORT_QUEUE,
     PARSE_QUEUE,
     CONTENT_QUEUE,
@@ -383,6 +389,46 @@ def queue_delivery_capacity(
     return max(0, buffer_size - occupied)
 
 
+def embedding_delivery_capacity(connection, db) -> int:
+    listeners = sum(
+        EMBEDDING_QUEUE in worker.queue_names()
+        for worker in Worker.all(connection=connection)
+    )
+    config = db.scalar(
+        select(ProviderConfig).where(
+            ProviderConfig.role == "embedding",
+            ProviderConfig.enabled.is_(True),
+        )
+    )
+    if (
+        not config
+        or connection.get("provider:breaker:embedding")
+        or listeners <= 0
+    ):
+        return 0
+    now = datetime.now(UTC)
+    key_capacity = int(
+        db.scalar(
+            select(func.coalesce(func.sum(ProviderCredential.max_concurrency), 0))
+            .where(
+                ProviderCredential.provider_config_id
+                == config.provider_config_id,
+                ProviderCredential.status == "active",
+                or_(
+                    ProviderCredential.cooldown_until.is_(None),
+                    ProviderCredential.cooldown_until <= now,
+                ),
+            )
+        )
+        or 0
+    )
+    queue = Queue(EMBEDDING_QUEUE, connection=connection)
+    occupied = queue.count + StartedJobRegistry(
+        EMBEDDING_QUEUE, connection=connection
+    ).count
+    return max(0, min(listeners, key_capacity) - occupied)
+
+
 def dispatch_pipeline_once(connection=None) -> dict:
     settings = get_settings()
     if not settings.pipeline_v2_enabled:
@@ -423,17 +469,18 @@ def dispatch_pipeline_once(connection=None) -> dict:
                 )
                 or 0
             )
-            capacity = max(
-                0,
-                queue_delivery_capacity(
+            available_capacity = (
+                embedding_delivery_capacity(redis_connection, db)
+                if queue_name == EMBEDDING_QUEUE
+                else queue_delivery_capacity(
                     redis_connection,
                     queue_name,
                     buffer_multiplier=(
                         settings.pipeline_redis_buffer_multiplier
                     ),
                 )
-                - dispatching,
             )
+            capacity = max(0, available_capacity - dispatching)
             if capacity <= 0:
                 continue
             queue_reservations = reserve_due_deliveries(

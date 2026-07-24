@@ -387,6 +387,9 @@ Set-Location backend
 普通成员从左侧“批量采集”检索分类、预估并创建任务。若所有 Key 的每日免费余额耗尽，
 任务进入 `waiting_quota`，维护 Worker 会在 `/rate-limit` 返回的 UTC 重置时间后恢复。
 
+从分类选择、PDF 下载到批量解析入库的完整前端和 PowerShell 示例见
+[`openalex-batch-harvest-guide.md`](openalex-batch-harvest-guide.md)。
+
 本地存储默认位于：
 
 ```text

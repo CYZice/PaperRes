@@ -26,6 +26,7 @@
         <details open>
           <summary>Literature KB</summary>
           <a href="#quickstart">概览 · 快速开始</a>
+          <a href="#batch-harvest">批量采集与入库</a>
           <a href="#tools">API 工具 · 8</a>
           <a href="#tool-papers">papers/search</a>
           <a href="#tool-evidence">evidence/search</a>
@@ -99,6 +100,39 @@
     "page": 1,
     "page_size": 10
   }'</code></pre>
+        </div>
+      </section>
+
+      <section id="batch-harvest" class="doc-section">
+        <h2>按领域批量采集并解析入库</h2>
+        <p>
+          OpenAlex Harvest 和本地 Import Pipeline 是两条连续但独立的流水线。先按
+          Domain、Field、Subfield 或 Topic 枚举并暂存 PDF，再把 staged PDF 批量送入
+          register、parse、evidence、resource_context、vectorize 和 index。
+        </p>
+
+        <div class="quick-path">
+          <span>选择 OpenAlex 分类</span>
+          <i></i>
+          <span>下载并暂存 PDF</span>
+          <i></i>
+          <span>创建 ImportBatch</span>
+          <i></i>
+          <span>解析与索引</span>
+        </div>
+
+        <div class="info-grid">
+          <div><h3>管理员准备</h3><p>在管理控制台的“OpenAlex 采集”添加并检测 API Key；确认 Harvest、maintenance 和各 Pipeline Worker 正常。</p></div>
+          <div><h3>普通成员操作</h3><p>进入左侧“批量采集”，搜索领域、选择分类、设置年份/类型/语言，预估后创建任务。</p></div>
+          <div><h3>下载完成</h3><p><code>staged</code> 只表示 PDF 已暂存。额度耗尽时任务进入 <code>waiting_quota</code>，重置后自动恢复。</p></div>
+          <div><h3>入库完成</h3><p><code>registered</code> 还不是 ready；ImportBatch 为 <code>completed</code> 且失败数为 0，才表示整批完成索引。</p></div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head"><span>固定处理阶段</span><a href="../index.html">打开批量采集</a></div>
+          <pre><code>OpenAlex taxonomy → Works → staged PDF
+staged PDF → register → parse → evidence
+           → resource_context → vectorize → index</code></pre>
         </div>
       </section>
 

@@ -11,7 +11,12 @@ Literature KB 是一个面向科研 / 检索型 agent 的文献证据库。它�
 - **可生成引用产物**：能构建 Evidence Pack，也能对 draft 做 Citation Grounding。
 - **可追踪状态**：能区分 paper processing task 与 workflow run，方便外部 agent 做轮询和恢复。
 
-如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。本地启动、远程部署边界和可直接复用的 Agent 调用示例见 [`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)；服务器 rootless Docker 部署见 [`docs/deployment.md`](docs/deployment.md)。
+如果你是给 agent 组交付接入资料，建议先读完本文，再看 `docs/api.md`。按 OpenAlex
+特定领域批量下载 PDF 并解析入库见
+[`docs/openalex-batch-harvest-guide.md`](docs/openalex-batch-harvest-guide.md)；本地启动、
+远程部署边界和可直接复用的 Agent 调用示例见
+[`docs/local-development-agent-guide.md`](docs/local-development-agent-guide.md)；服务器
+rootless Docker 部署见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 前端体验与接入指南
 
@@ -227,6 +232,9 @@ taxonomy/search -> jobs/estimate -> harvest/jobs -> staged PDF
 `Domain → Field → Subfield → Topic` 创建不限总量、可跨天恢复的任务。枚举使用
 `topics.*.id` 高召回过滤和 cursor 深分页；不会默认限制 `primary_topic`、
 `has_content.pdf`、`license` 或 `oa_status`。
+
+完整的前端操作、API 自动化、状态判定、分批入库和故障恢复步骤见
+[`OpenAlex 特定领域文献批量采集与解析入库指南`](docs/openalex-batch-harvest-guide.md)。
 
 下载顺序为 OpenAlex Work 中的公开 PDF URL、Unpaywall、已配置的 CORE/arXiv，最后才使用
 OpenAlex Content API。所有来源仍必须通过 HTTPS、公网地址、重定向次数、超时、大小和

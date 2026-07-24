@@ -2253,6 +2253,10 @@ cancel 和 reconcile。响应只包含运维状态，不返回 API key、签名�
 
 该子系统与交互搜索、远程导入和解析队列隔离。启用 `HARVEST_ENABLED=true` 后可调用：
 
+需要从“选择某个领域”一直执行到“确认整批解析和索引完成”时，请直接使用
+[`OpenAlex 特定领域文献批量采集与解析入库指南`](openalex-batch-harvest-guide.md)。
+本节只保留接口契约摘要。
+
 ```text
 GET  /api/v1/harvest/openalex/taxonomy/search
 GET  /api/v1/harvest/openalex/taxonomy/{level}/{id}/children

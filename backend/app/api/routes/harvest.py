@@ -9,14 +9,20 @@ from app.db.session import get_db
 from app.models.harvest import CorpusDocument, HarvestJob, HarvestJobItem
 from app.models.import_batch import ImportBatchItem
 from app.schemas.harvest import (
+    HarvestContentExecuteRequest,
+    HarvestContentRequest,
     HarvestCreateRequest,
     HarvestEstimateRequest,
+    HarvestFreeDownloadExecuteRequest,
+    HarvestFreeDownloadRequest,
     HarvestImportRequest,
 )
 from app.services.harvest_service import HarvestError, HarvestService, job_payload
 from app.services.harvest_tasks import (
+    enqueue_harvest_content_batch,
     enqueue_harvest_download,
     enqueue_harvest_expand,
+    enqueue_harvest_free_download_dispatch,
 )
 
 router = APIRouter(prefix="/api/v1/harvest", tags=["Corpus Harvest"])
@@ -132,6 +138,7 @@ def get_job_items(
     status: str | None = None,
     cursor: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
+    include_metadata: bool = False,
     db: Session = Depends(get_db),
 ):
     _enabled()
@@ -176,11 +183,102 @@ def get_job_items(
                 ),
                 "pipeline_status": batch_item.status if batch_item else None,
                 "pipeline_stage": batch_item.current_stage if batch_item else None,
+                "content_eligible": bool((item.details or {}).get("content_eligible")),
+                "content_status": (item.details or {}).get("content_status"),
+                "content_reason": (item.details or {}).get("content_reason"),
+                "source_availability": (item.details or {}).get("source_availability"),
+                "download_candidates": document.candidate_urls or [],
+                "content_url": document.content_url,
+                **(
+                    {"metadata_payload": document.metadata_payload}
+                    if include_metadata
+                    else {}
+                ),
             }
             for item, document, batch_item in rows[:limit]
         ],
         "next_cursor": next_cursor,
     }
+
+
+@router.post("/jobs/{job_id}/content/estimate")
+def estimate_content_downloads(
+    job_id: str,
+    body: HarvestContentRequest,
+    db: Session = Depends(get_db),
+):
+    _enabled()
+    job = db.get(HarvestJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Harvest job not found.")
+    return HarvestService(db, get_settings()).estimate_content_downloads(
+        job,
+        selection=body.selection,
+        item_ids=body.item_ids,
+    )
+
+
+@router.post("/jobs/{job_id}/content/execute", status_code=202)
+def execute_content_downloads(
+    job_id: str,
+    body: HarvestContentExecuteRequest,
+    db: Session = Depends(get_db),
+):
+    _enabled()
+    job = db.get(HarvestJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Harvest job not found.")
+    try:
+        item_ids = HarvestService(db, get_settings()).request_content_downloads(
+            job,
+            selection=body.selection,
+            item_ids=body.item_ids,
+        )
+    except HarvestError as exc:
+        db.rollback()
+        _raise(exc)
+    enqueue_harvest_content_batch(item_ids[0], delay_seconds=0)
+    return {"job": job_payload(job), "queued_items": len(item_ids)}
+
+
+@router.post("/jobs/{job_id}/free-downloads/estimate")
+def estimate_free_downloads(
+    job_id: str,
+    body: HarvestFreeDownloadRequest,
+    db: Session = Depends(get_db),
+):
+    _enabled()
+    job = db.get(HarvestJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Harvest job not found.")
+    return HarvestService(db, get_settings()).estimate_free_downloads(
+        job,
+        selection=body.selection,
+        item_ids=body.item_ids,
+    )
+
+
+@router.post("/jobs/{job_id}/free-downloads/execute", status_code=202)
+def execute_free_downloads(
+    job_id: str,
+    body: HarvestFreeDownloadExecuteRequest,
+    db: Session = Depends(get_db),
+):
+    _enabled()
+    job = db.get(HarvestJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Harvest job not found.")
+    try:
+        queued_items = HarvestService(db, get_settings()).request_free_downloads(
+            job,
+            selection=body.selection,
+            item_ids=body.item_ids,
+        )
+    except HarvestError as exc:
+        db.rollback()
+        _raise(exc)
+    enqueue_harvest_free_download_dispatch(job_id, delay_seconds=0)
+    return {"job": job_payload(job), "queued_items": queued_items}
 
 
 @router.post("/jobs/{job_id}/pause")
@@ -206,7 +304,10 @@ def resume_job(job_id: str, db: Session = Depends(get_db)):
     ).all():
         item.status = "pending"
     db.commit()
-    enqueue_harvest_expand(job_id)
+    if job.enumeration_complete and job.ingest_mode == "metadata_only":
+        enqueue_harvest_free_download_dispatch(job_id, delay_seconds=0)
+    else:
+        enqueue_harvest_expand(job_id)
     return job_payload(job)
 
 
@@ -242,14 +343,17 @@ def retry_failed(job_id: str, db: Session = Depends(get_db)):
         )
     ).all()
     for item in rows:
-        item.status = "resolving"
+        item.status = "pending" if job.ingest_mode == "metadata_only" else "resolving"
         item.error_code = None
         item.error_message = None
         item.next_attempt_at = None
     job.status = "downloading" if job.enumeration_complete else "enumerating"
     db.commit()
-    for item in rows:
-        enqueue_harvest_download(item.item_id)
+    if job.ingest_mode == "metadata_only":
+        enqueue_harvest_free_download_dispatch(job_id, delay_seconds=0)
+    else:
+        for item in rows:
+            enqueue_harvest_download(item.item_id)
     return {"job": job_payload(job), "retried_items": len(rows)}
 
 

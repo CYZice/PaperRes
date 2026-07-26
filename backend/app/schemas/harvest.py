@@ -39,7 +39,7 @@ class HarvestEstimateRequest(StrictHarvestModel):
 class HarvestCreateRequest(HarvestEstimateRequest):
     name: str = Field(min_length=1, max_length=200)
     billing_mode: Literal["free_credit_only"] = "free_credit_only"
-    ingest_mode: Literal["stage_only"] = "stage_only"
+    ingest_mode: Literal["metadata_only", "stage_only"] = "stage_only"
 
 
 class HarvestImportRequest(StrictHarvestModel):
@@ -51,6 +51,36 @@ class HarvestImportRequest(StrictHarvestModel):
         if self.selection == "items" and not self.item_ids:
             raise ValueError("item_ids is required when selection=items")
         return self
+
+
+class HarvestContentRequest(StrictHarvestModel):
+    selection: Literal["all_eligible", "items"] = "all_eligible"
+    item_ids: list[str] = Field(default_factory=list, max_length=5000)
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.selection == "items" and not self.item_ids:
+            raise ValueError("item_ids is required when selection=items")
+        return self
+
+
+class HarvestContentExecuteRequest(HarvestContentRequest):
+    confirm: Literal[True]
+
+
+class HarvestFreeDownloadRequest(StrictHarvestModel):
+    selection: Literal["all_free_candidates", "items"] = "all_free_candidates"
+    item_ids: list[str] = Field(default_factory=list, max_length=5000)
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.selection == "items" and not self.item_ids:
+            raise ValueError("item_ids is required when selection=items")
+        return self
+
+
+class HarvestFreeDownloadExecuteRequest(HarvestFreeDownloadRequest):
+    confirm: Literal[True]
 
 
 class HarvestCredentialCreate(StrictHarvestModel):

@@ -4,15 +4,24 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import Settings
-from app.models.harvest import CorpusDocument, HarvestCredential
+from app.models.harvest import CorpusDocument, HarvestCredential, HarvestJob, HarvestJobItem
+from app.schemas.harvest import (
+    HarvestContentExecuteRequest,
+    HarvestFreeDownloadExecuteRequest,
+)
 from app.services.harvest_service import (
     HarvestCredentialService,
     HarvestError,
     HarvestService,
 )
-from app.services.harvest_tasks import harvest_rq_job_id
+from app.services.harvest_tasks import (
+    harvest_download_job_id,
+    harvest_rq_job_id,
+    resume_harvest_jobs,
+)
 
 
 def settings(tmp_path: Path, **overrides) -> Settings:
@@ -259,3 +268,357 @@ def test_harvest_rq_job_id_uses_only_rq_safe_separators():
 
     assert job_id == "harvest-import-harvestitem_123-batch_456"
     assert ":" not in job_id
+
+
+def test_harvest_download_job_id_is_stable():
+    assert harvest_download_job_id("harvestitem_123") == "harvest-download-harvestitem_123"
+
+
+def test_free_download_failure_is_kept_as_content_eligible_no_source(tmp_path, monkeypatch):
+    job = HarvestJob(job_id="harvest_test", name="test", scope={}, filters={})
+    document = CorpusDocument(
+        document_id="corpus_test",
+        provider="openalex",
+        external_id="W123",
+        title="Deferred download paper",
+        doi="10.1000/deferred",
+        metadata_payload={"id": "https://openalex.org/W123"},
+        candidate_urls=[],
+        content_url="https://content.openalex.org/works/W123.pdf",
+    )
+    item = HarvestJobItem(
+        item_id="harvestitem_test",
+        job_id=job.job_id,
+        document_id=document.document_id,
+        status="resolving",
+        attempts=0,
+    )
+
+    class Db:
+        commits = 0
+
+        @staticmethod
+        def get(model, _identifier):
+            return {HarvestJob: job, CorpusDocument: document}.get(model)
+
+        def commit(self):
+            self.commits += 1
+
+    class Credentials:
+        @staticmethod
+        def lease(*_args, **_kwargs):
+            pytest.fail("Content credit must not be leased during free download")
+
+    db = Db()
+    service = HarvestService(db, settings(tmp_path), credential_service=Credentials())
+    monkeypatch.setattr(service, "_unpaywall_candidates", lambda *_args: [])
+    monkeypatch.setattr(service, "_secondary_candidates", lambda *_args: [])
+    monkeypatch.setattr(service, "reconcile_job", lambda *_args: None)
+
+    service.download_item(item)
+
+    assert item.status == "no_source"
+    assert item.details["content_eligible"] is True
+    assert item.details["content_status"] == "not_requested"
+    assert item.details["content_reason"] == "free_sources_exhausted"
+    assert document.title == "Deferred download paper"
+    assert document.doi == "10.1000/deferred"
+
+
+def test_content_estimate_does_not_reserve_or_change_items(tmp_path, monkeypatch):
+    job = HarvestJob(job_id="harvest_test", name="test", scope={}, filters={})
+    item = HarvestJobItem(
+        item_id="harvestitem_test",
+        job_id=job.job_id,
+        document_id="corpus_test",
+        status="no_source",
+    )
+
+    class Statement:
+        pass
+
+    class Db:
+        @staticmethod
+        def scalars(_statement):
+            return SimpleNamespace(all=lambda: [item])
+
+    class Credentials:
+        @staticmethod
+        def quota_summary(_db):
+            return {
+                "items": [{"status": "active", "content_cost_usd": 0.01}],
+                "daily_remaining_usd": 0.02,
+                "estimated_content_files": 2,
+            }
+
+    service = HarvestService(Db(), settings(tmp_path), credential_service=Credentials())
+    monkeypatch.setattr(
+        service, "_content_items_statement", lambda *_args, **_kwargs: Statement()
+    )
+
+    result = service.estimate_content_downloads(
+        job, selection="items", item_ids=[item.item_id, "harvestitem_missing"]
+    )
+
+    assert result["eligible_items"] == 1
+    assert result["excluded_items"] == 1
+    assert result["estimated_cost_usd"] == 0.01
+    assert item.status == "no_source"
+
+
+def test_explicit_content_request_queues_only_selected_items(tmp_path, monkeypatch):
+    job = HarvestJob(
+        job_id="harvest_test",
+        name="test",
+        scope={},
+        filters={},
+        status="completed_with_errors",
+    )
+    selected = HarvestJobItem(
+        item_id="harvestitem_selected",
+        job_id=job.job_id,
+        document_id="corpus_selected",
+        status="no_source",
+    )
+
+    class Statement:
+        def with_for_update(self, **_kwargs):
+            return self
+
+    class Db:
+        commits = 0
+
+        @staticmethod
+        def scalars(_statement):
+            return SimpleNamespace(all=lambda: [selected])
+
+        def commit(self):
+            self.commits += 1
+
+    class Credentials:
+        @staticmethod
+        def quota_summary(_db):
+            return {
+                "items": [{"status": "active", "content_cost_usd": 0.01}],
+                "daily_remaining_usd": 1,
+                "estimated_content_files": 100,
+            }
+
+    db = Db()
+    service = HarvestService(
+        db,
+        settings(tmp_path, harvest_allow_openalex_content=True),
+        credential_service=Credentials(),
+    )
+    monkeypatch.setattr(
+        service, "_content_items_statement", lambda *_args, **_kwargs: Statement()
+    )
+
+    queued = service.request_content_downloads(
+        job, selection="items", item_ids=[selected.item_id]
+    )
+
+    assert queued == [selected.item_id]
+    assert selected.status == "resolving"
+    assert selected.details["phase"] == "content"
+    assert selected.details["content_status"] == "queued"
+    assert job.status == "downloading"
+
+
+def test_content_request_is_rejected_while_global_switch_is_disabled(tmp_path):
+    job = HarvestJob(job_id="harvest_test", name="test", scope={}, filters={})
+    service = HarvestService(None, settings(tmp_path))
+
+    with pytest.raises(HarvestError, match="disabled") as raised:
+        service.request_content_downloads(job, selection="all_eligible")
+
+    assert raised.value.code == "OPENALEX_CONTENT_DISABLED"
+
+
+def test_content_execute_schema_requires_explicit_confirmation():
+    request = HarvestContentExecuteRequest(
+        selection="items", item_ids=["harvestitem_test"], confirm=True
+    )
+
+    assert request.confirm is True
+    with pytest.raises(ValidationError):
+        HarvestContentExecuteRequest(selection="all_eligible", confirm=False)
+
+
+def test_free_download_request_queues_metadata_ready_free_candidates(tmp_path, monkeypatch):
+    job = HarvestJob(
+        job_id="harvest_test",
+        name="test",
+        scope={},
+        filters={},
+        status="completed",
+    )
+    selected = HarvestJobItem(
+        item_id="harvestitem_selected",
+        job_id=job.job_id,
+        document_id="corpus_selected",
+        status="metadata_ready",
+        details={"source_availability": {"classification": "free_candidate"}},
+    )
+
+    class Statement:
+        def with_for_update(self, **_kwargs):
+            return self
+
+    class Db:
+        commits = 0
+
+        @staticmethod
+        def scalars(_statement):
+            return SimpleNamespace(all=lambda: [selected])
+
+        def commit(self):
+            self.commits += 1
+
+    db = Db()
+    service = HarvestService(db, settings(tmp_path))
+    monkeypatch.setattr(
+        service, "_free_download_items_statement", lambda *_args, **_kwargs: Statement()
+    )
+
+    queued = service.request_free_downloads(
+        job, selection="items", item_ids=[selected.item_id]
+    )
+
+    assert queued == 1
+    assert selected.status == "pending"
+    assert selected.details["free_download_status"] == "queued"
+    assert job.status == "downloading"
+
+
+def test_free_download_execute_schema_requires_explicit_confirmation():
+    request = HarvestFreeDownloadExecuteRequest(
+        selection="items", item_ids=["harvestitem_test"], confirm=True
+    )
+
+    assert request.confirm is True
+    with pytest.raises(ValidationError):
+        HarvestFreeDownloadExecuteRequest(
+            selection="all_free_candidates", confirm=False
+        )
+
+
+def test_resume_harvest_jobs_uses_free_dispatch_for_metadata_only(tmp_path, monkeypatch):
+    metadata_job = HarvestJob(
+        job_id="harvest_meta",
+        name="meta",
+        scope={},
+        filters={},
+        status="downloading",
+        ingest_mode="metadata_only",
+        enumeration_complete=True,
+    )
+    stage_job = HarvestJob(
+        job_id="harvest_stage",
+        name="stage",
+        scope={},
+        filters={},
+        status="downloading",
+        ingest_mode="stage_only",
+        enumeration_complete=True,
+    )
+    pending_stage = HarvestJobItem(
+        item_id="harvestitem_stage",
+        job_id=stage_job.job_id,
+        document_id="corpus_stage",
+        status="pending",
+    )
+
+    class FakeScalarResult:
+        def __init__(self, rows):
+            self._rows = list(rows)
+
+        def all(self):
+            return list(self._rows)
+
+    class FakeDb:
+        def __init__(self):
+            self.commits = 0
+
+        def scalars(self, statement):
+            sql = str(statement)
+            if "FROM harvest_jobs" in sql:
+                return FakeScalarResult([metadata_job, stage_job])
+            if "updated_at <=" in sql:
+                return FakeScalarResult([])
+            if "job_id = :job_id_1" in sql and "status = :status_1" in sql:
+                return FakeScalarResult([pending_stage])
+            return FakeScalarResult([])
+
+        def commit(self):
+            self.commits += 1
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        pass
+
+    queued_expand = []
+    queued_free = []
+    queued_download = []
+    monkeypatch.setattr("app.services.harvest_tasks.SessionLocal", lambda: FakeDb())
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.get_settings",
+        lambda: settings(tmp_path, harvest_enabled=True),
+    )
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.redis.Redis.from_url", lambda *_args, **_kwargs: FakeConnection()
+    )
+    monkeypatch.setattr(
+        "app.services.harvest_tasks._download_delivery_is_active",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.enqueue_harvest_expand",
+        lambda job_id, delay_seconds=0: queued_expand.append((job_id, delay_seconds)),
+    )
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.enqueue_harvest_free_download_dispatch",
+        lambda job_id, delay_seconds=0: queued_free.append((job_id, delay_seconds)),
+    )
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.enqueue_harvest_download",
+        lambda item_id, delay_seconds=0: queued_download.append((item_id, delay_seconds)),
+    )
+
+    result = resume_harvest_jobs()
+
+    assert result["status"] == "ok"
+    assert ("harvest_meta", 0) in queued_free
+    assert ("harvest_meta", 0) in queued_expand
+    assert ("harvest_stage", 0) in queued_expand
+    assert queued_download == [("harvestitem_stage", 0)]
+
+
+def test_metadata_only_source_classification_distinguishes_free_and_content_only():
+    free_document = CorpusDocument(
+        document_id="corpus_free",
+        provider="openalex",
+        external_id="W123",
+        doi="10.48550/arxiv.2401.00001",
+        metadata_payload={"ids": {"arxiv": "2401.00001"}},
+        candidate_urls=[{"url": "https://repo.example/paper.pdf", "is_oa": True}],
+        content_url="https://content.openalex.org/works/W123.pdf",
+    )
+    content_document = CorpusDocument(
+        document_id="corpus_content",
+        provider="openalex",
+        external_id="W456",
+        metadata_payload={},
+        candidate_urls=[],
+        content_url="https://content.openalex.org/works/W456.pdf",
+    )
+
+    free = HarvestService._source_availability(free_document)
+    content = HarvestService._source_availability(content_document)
+
+    assert free["classification"] == "free_candidate"
+    assert free["arxiv_candidate"] is True
+    assert content["classification"] == "content_only"
+    assert content["download_verified"] is False

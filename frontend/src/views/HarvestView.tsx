@@ -17,6 +17,7 @@ type HarvestJob = {
   no_source_items: number;
   failed_items: number;
   registered_items: number;
+  ingest_mode: "metadata_only" | "stage_only";
   next_retry_at?: string;
   next_poll_after_seconds: number;
   scope: Record<string, unknown>;
@@ -45,6 +46,7 @@ const STATUS_NAMES: Record<string, string> = {
   registering: "注册中",
   registered: "已注册",
   no_source: "无可用源",
+  metadata_ready: "源数据已收集",
 };
 
 export default function HarvestView({ base, token }: Props) {
@@ -58,6 +60,7 @@ export default function HarvestView({ base, token }: Props) {
   const [yearTo, setYearTo] = useState(String(new Date().getFullYear()));
   const [types, setTypes] = useState("article,review");
   const [languages, setLanguages] = useState("");
+  const [ingestMode, setIngestMode] = useState<"metadata_only" | "stage_only">("metadata_only");
   const [estimate, setEstimate] = useState<number | null>(null);
   const [jobs, setJobs] = useState<HarvestJob[]>([]);
   const [activeJob, setActiveJob] = useState<HarvestJob | null>(null);
@@ -125,7 +128,9 @@ export default function HarvestView({ base, token }: Props) {
     try {
       const job = await api("GET", `/api/v1/harvest/jobs/${jobId}`);
       setActiveJob(job);
-      await loadItems(jobId);
+      const status = job.ingest_mode === "metadata_only" ? "metadata_ready" : itemStatus;
+      setItemStatus(status);
+      await loadItems(jobId, status);
     } catch (error: any) {
       setNotice(error.message);
     }
@@ -212,12 +217,15 @@ export default function HarvestView({ base, token }: Props) {
         scope,
         filters,
         billing_mode: "free_credit_only",
-        ingest_mode: "stage_only",
+        ingest_mode: ingestMode,
       });
       setJobs((rows) => [job, ...rows]);
       setActiveJob(job);
       setItems([]);
-      setNotice(`采集任务 ${job.job_id} 已启动。`);
+      setItemStatus(ingestMode === "metadata_only" ? "metadata_ready" : "staged");
+      setNotice(ingestMode === "metadata_only"
+        ? `源数据采集任务 ${job.job_id} 已启动，不会下载 PDF。`
+        : `采集任务 ${job.job_id} 已启动。`);
     } catch (error: any) { setNotice(error.message); }
     finally { setBusy(""); }
   };
@@ -290,6 +298,7 @@ export default function HarvestView({ base, token }: Props) {
           <label>结束年份<input type="number" value={yearTo} onChange={(event) => setYearTo(event.target.value)} /></label>
           <label>文献类型<input value={types} onChange={(event) => setTypes(event.target.value)} placeholder="article,review" /></label>
           <label>语言（可空）<input value={languages} onChange={(event) => setLanguages(event.target.value)} placeholder="en,zh" /></label>
+          <label>采集方式<select value={ingestMode} onChange={(event) => setIngestMode(event.target.value as "metadata_only" | "stage_only")}><option value="metadata_only">仅收集元数据与来源</option><option value="stage_only">下载并暂存 PDF</option></select></label>
         </div>
         <div className="harvest-create-row">
           <div><strong>{estimate === null ? "尚未预估" : estimate.toLocaleString()}</strong><small>预计 Works 数；任务总量不设上限</small></div>
@@ -303,7 +312,7 @@ export default function HarvestView({ base, token }: Props) {
         {jobs.map((job) => <button key={job.job_id} className={activeJob?.job_id === job.job_id ? "harvest-job selected" : "harvest-job"} onClick={() => openJob(job.job_id)}>
           <span className={`harvest-status ${job.status}`}>{STATUS_NAMES[job.status] || job.status}</span>
           <b>{job.name}</b>
-          <small>{job.enumerated_items.toLocaleString()} 枚举 · {job.staged_items.toLocaleString()} 暂存</small>
+          <small>{job.ingest_mode === "metadata_only" ? "仅源数据" : `${job.staged_items.toLocaleString()} 暂存`} · {job.enumerated_items.toLocaleString()} 枚举</small>
         </button>)}
         {!jobs.length && <p className="muted">暂无采集任务。</p>}
       </aside>
@@ -332,16 +341,16 @@ export default function HarvestView({ base, token }: Props) {
 
       <div className="harvest-items-head">
         <div><h3>任务文献</h3><select value={itemStatus} onChange={(event) => { setItemStatus(event.target.value); void loadItems(activeJob.job_id, event.target.value); }}>
-          <option value="staged">已暂存</option><option value="no_source">无可用源</option><option value="failed">失败</option><option value="pending">待下载</option><option value="registering">注册中</option><option value="registered">已注册</option><option value="">全部</option>
+          <option value="metadata_ready">源数据已收集</option><option value="staged">已暂存</option><option value="no_source">无可用源</option><option value="failed">失败</option><option value="pending">待下载</option><option value="registering">注册中</option><option value="registered">已注册</option><option value="">全部</option>
         </select></div>
         <span className="harvest-actions">
           <button className="secondary" onClick={() => loadItems(activeJob.job_id)}>刷新列表</button>
           <button className="secondary" disabled={!selectedItems.length || busy === "import"} onClick={() => importItems("items")}>导入所选</button>
-          <button className="primary" disabled={busy === "import"} onClick={() => importItems("all_staged")}>全部暂存入库</button>
+          <button className="primary" disabled={!activeJob.staged_items || busy === "import"} onClick={() => importItems("all_staged")}>全部暂存入库</button>
         </span>
       </div>
       <div className="harvest-table">
-        <div className="harvest-tr harvest-th"><span /><b>文献</b><b>年份</b><b>来源/状态</b><b>错误</b></div>
+        <div className="harvest-tr harvest-th"><span /><b>文献</b><b>年份</b><b>来源/状态</b><b>候选来源</b></div>
         {items.map((item) => <div className="harvest-tr" key={item.item_id}>
           <span><input type="checkbox" disabled={item.status !== "staged"} checked={selectedItems.includes(item.item_id)} onChange={() => setSelectedItems((ids) => ids.includes(item.item_id) ? ids.filter((id) => id !== item.item_id) : [...ids, item.item_id])} /></span>
           <span><b>{item.title || item.openalex_id}</b><small>{item.doi || item.openalex_id}</small></span>
@@ -350,7 +359,7 @@ export default function HarvestView({ base, token }: Props) {
             {item.selected_source || STATUS_NAMES[item.status] || item.status}
             {item.pipeline_stage && <small>{pipelineStage(item.pipeline_stage, item.pipeline_status)}</small>}
           </span>
-          <span>{item.error_code || (item.pipeline_status === "failed" ? "PROCESSING_FAILED" : "—")}</span>
+          <span>{sourceAvailability(item.source_availability) || item.error_code || (item.pipeline_status === "failed" ? "PROCESSING_FAILED" : "—")}</span>
         </div>)}
         {!items.length && <p className="muted">当前筛选下暂无条目。</p>}
       </div>
@@ -373,4 +382,14 @@ function pipelineStage(stage: string, status?: string) {
     vectorize: "向量化",
     index: "索引",
   } as Record<string, string>)[stage] || stage;
+}
+
+function sourceAvailability(value?: Record<string, unknown>) {
+  if (!value) return "";
+  return ({
+    free_candidate: "可免费尝试",
+    direct_candidate_unknown: "有直链待验证",
+    content_only: "仅 Content 可用",
+    no_pdf_candidate: "无 PDF 候选",
+  } as Record<string, string>)[String(value.classification || "")] || "";
 }

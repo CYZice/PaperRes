@@ -16,6 +16,9 @@ backend/runtime-logs/
 backend/storage/
 frontend/logs/
 backend/.runtime/
+frontend/.runtime/
+.tmp_csv_verify/
+exports/
 storage/backups/
 
 docs/pdf_structure_smoke_report_*.md

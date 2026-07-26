@@ -25,7 +25,7 @@ from app.models.staged_artifact import StagedArtifact
 from app.schemas.discovery import DiscoveryDownloadCandidate
 from app.schemas.harvest import HarvestCreateRequest, HarvestEstimateRequest
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
-from app.services.discovery_service import DiscoveryError, DiscoveryService
+from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
 from app.services.pipeline_batch_service import PipelineBatchService
 from app.services.provider_control_service import SecretCipher
@@ -410,7 +410,14 @@ class HarvestService:
                 item_id=new_id("harvestitem"),
                 job_id=job.job_id,
                 document_id=document.document_id,
-                status="staged" if document.pdf_storage_key else "pending",
+                status=(
+                    "staged"
+                    if document.pdf_storage_key
+                    else "metadata_ready"
+                    if job.ingest_mode == "metadata_only"
+                    else "pending"
+                ),
+                details={"source_availability": self._source_availability(document)},
             )
             self.db.add(item)
             self.db.flush()
@@ -430,9 +437,7 @@ class HarvestService:
         self.reconcile_job(job)
         return inserted
 
-    def download_item(
-        self, item: HarvestJobItem, *, defer_content: bool = False
-    ) -> None:
+    def download_item(self, item: HarvestJobItem) -> None:
         job = self.db.get(HarvestJob, item.job_id)
         document = self.db.get(CorpusDocument, item.document_id)
         if not job or not document or job.status in TERMINAL_JOB_STATUSES | {"paused"}:
@@ -467,39 +472,6 @@ class HarvestService:
                 return
             except PdfDownloadError as exc:
                 errors.append({"source": candidate.provider, "code": exc.code})
-        if document.content_url and defer_content:
-            item.status = "resolving"
-            item.details = {
-                **dict(item.details or {}),
-                "phase": "content",
-                "source_attempts": errors,
-            }
-            item.error_code = None
-            item.error_message = None
-            self.reconcile_job(job)
-            self.db.commit()
-            return
-        if document.content_url:
-            try:
-                credential, api_key, _ = self.credentials.lease(self.db, "content")
-                result = self._download_openalex_content(document, api_key)
-                item.credential_id = credential.credential_id
-                self._mark_staged(item, document, result, "openalex_content")
-                return
-            except HarvestError as exc:
-                if exc.code == "OPENALEX_FREE_QUOTA_EXHAUSTED":
-                    item.status = "waiting_quota"
-                    item.error_code = exc.code
-                    item.error_message = str(exc)
-                    job.status = "waiting_quota"
-                    job.next_retry_at = self.credentials.quota_summary(self.db).get(
-                        "next_reset_at"
-                    )
-                    self.db.commit()
-                    return
-                errors.append({"source": "openalex_content", "code": exc.code})
-            except PdfDownloadError as exc:
-                errors.append({"source": "openalex_content", "code": exc.code})
         retryable = item.attempts < self.settings.harvest_max_attempts and any(
             row["code"] in {
                 "PDF_UPSTREAM_UNAVAILABLE",
@@ -511,10 +483,221 @@ class HarvestService:
         item.status = "pending" if retryable else "no_source"
         item.error_code = errors[-1]["code"] if errors else "NO_DOWNLOAD_SOURCE"
         item.error_message = "No candidate returned a valid PDF."
-        item.details = {**dict(item.details or {}), "source_attempts": errors}
+        item.details = {
+            **dict(item.details or {}),
+            "source_attempts": errors,
+            "source_availability": self._source_availability(document),
+            "content_eligible": bool(document.content_url),
+            "content_status": (
+                "not_requested" if document.content_url else "not_eligible"
+            ),
+            "content_reason": (
+                "free_sources_exhausted" if document.content_url else "content_unavailable"
+            ),
+        }
         item.next_attempt_at = datetime.now(UTC) + timedelta(minutes=10) if retryable else None
         self.reconcile_job(job)
         self.db.commit()
+
+    def estimate_content_downloads(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eligible = self.db.scalars(
+            self._content_items_statement(
+                job, selection=selection, item_ids=item_ids
+            )
+        ).all()
+        quota = self.credentials.quota_summary(self.db)
+        credential_costs = [
+            item.get("content_cost_usd")
+            for item in quota["items"]
+            if item.get("status") == "active" and item.get("content_cost_usd")
+        ]
+        unit_cost = min(credential_costs) if credential_costs else 0.01
+        requested = len(item_ids or []) if selection == "items" else len(eligible)
+        return {
+            "selection": selection,
+            "requested_items": requested,
+            "eligible_items": len(eligible),
+            "excluded_items": max(0, requested - len(eligible)),
+            "unit_cost_usd": unit_cost,
+            "estimated_cost_usd": round(len(eligible) * unit_cost, 6),
+            "daily_remaining_usd": quota["daily_remaining_usd"],
+            "downloadable_now": quota["estimated_content_files"],
+            "would_wait_for_quota": max(
+                0, len(eligible) - quota["estimated_content_files"]
+            ),
+            "content_enabled": self.settings.harvest_allow_openalex_content,
+            "credential_configured": bool(quota["items"]),
+        }
+
+    def request_content_downloads(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ) -> list[str]:
+        if not self.settings.harvest_allow_openalex_content:
+            raise HarvestError(
+                "OPENALEX_CONTENT_DISABLED",
+                "OpenAlex Content downloads are disabled by configuration.",
+                403,
+            )
+        if job.status in {"cancelled", "failed"}:
+            raise HarvestError(
+                "HARVEST_JOB_NOT_CONTENT_ELIGIBLE",
+                "This Harvest job cannot start Content downloads.",
+                409,
+            )
+        quota = self.credentials.quota_summary(self.db)
+        if not quota["items"]:
+            raise HarvestError(
+                "OPENALEX_CONTENT_CREDENTIAL_REQUIRED",
+                "A managed OpenAlex Content credential is required before download.",
+                409,
+            )
+        rows = self.db.scalars(
+            self._content_items_statement(
+                job, selection=selection, item_ids=item_ids
+            ).with_for_update(skip_locked=True)
+        ).all()
+        if not rows:
+            raise HarvestError(
+                "NO_CONTENT_ELIGIBLE_ITEMS",
+                "No selected no_source items have an OpenAlex Content PDF.",
+                409,
+            )
+        requested_at = datetime.now(UTC).isoformat()
+        for item in rows:
+            item.status = "resolving"
+            item.error_code = None
+            item.error_message = None
+            item.next_attempt_at = None
+            item.details = {
+                **dict(item.details or {}),
+                "phase": "content",
+                "content_eligible": True,
+                "content_status": "queued",
+                "content_reason": "explicit_request",
+                "content_requested_at": requested_at,
+            }
+        job.status = "downloading"
+        job.next_retry_at = None
+        self.db.commit()
+        return [item.item_id for item in rows]
+
+    def estimate_free_downloads(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        rows = self.db.scalars(
+            self._free_download_items_statement(
+                job, selection=selection, item_ids=item_ids
+            )
+        ).all()
+        requested = len(item_ids or []) if selection == "items" else len(rows)
+        return {
+            "selection": selection,
+            "requested_items": requested,
+            "eligible_items": len(rows),
+            "excluded_items": max(0, requested - len(rows)),
+            "uses_openalex_content": False,
+            "uses_openalex_content_credit": False,
+            "source_classification": "free_candidate",
+        }
+
+    def request_free_downloads(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ) -> int:
+        if job.status in {"cancelled", "failed"}:
+            raise HarvestError(
+                "HARVEST_JOB_NOT_DOWNLOAD_ELIGIBLE",
+                "This Harvest job cannot start free downloads.",
+                409,
+            )
+        rows = self.db.scalars(
+            self._free_download_items_statement(
+                job, selection=selection, item_ids=item_ids
+            ).with_for_update(skip_locked=True)
+        ).all()
+        if not rows:
+            raise HarvestError(
+                "NO_FREE_DOWNLOAD_ELIGIBLE_ITEMS",
+                "No selected metadata records have a free PDF candidate.",
+                409,
+            )
+        requested_at = datetime.now(UTC).isoformat()
+        for item in rows:
+            item.status = "pending"
+            item.error_code = None
+            item.error_message = None
+            item.next_attempt_at = None
+            item.details = {
+                **dict(item.details or {}),
+                "free_download_status": "queued",
+                "free_download_requested_at": requested_at,
+            }
+        job.status = "downloading"
+        job.next_retry_at = None
+        self.db.commit()
+        return len(rows)
+
+    def _content_items_statement(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ):
+        statement = (
+            select(HarvestJobItem)
+            .join(CorpusDocument, CorpusDocument.document_id == HarvestJobItem.document_id)
+            .where(
+                HarvestJobItem.job_id == job.job_id,
+                HarvestJobItem.status == "no_source",
+                CorpusDocument.content_url.is_not(None),
+                CorpusDocument.pdf_storage_key.is_(None),
+            )
+            .order_by(HarvestJobItem.created_at)
+        )
+        if selection == "items":
+            statement = statement.where(HarvestJobItem.item_id.in_(item_ids or []))
+        return statement
+
+    def _free_download_items_statement(
+        self,
+        job: HarvestJob,
+        *,
+        selection: str,
+        item_ids: list[str] | None = None,
+    ):
+        statement = (
+            select(HarvestJobItem)
+            .join(CorpusDocument, CorpusDocument.document_id == HarvestJobItem.document_id)
+            .where(
+                HarvestJobItem.job_id == job.job_id,
+                HarvestJobItem.status == "metadata_ready",
+                HarvestJobItem.details["source_availability"]["classification"].astext
+                == "free_candidate",
+                CorpusDocument.pdf_storage_key.is_(None),
+            )
+            .order_by(HarvestJobItem.created_at)
+        )
+        if selection == "items":
+            statement = statement.where(HarvestJobItem.item_id.in_(item_ids or []))
+        return statement
 
     def download_content_batch(self, items: list[HarvestJobItem]) -> int:
         if not items:
@@ -546,6 +729,12 @@ class HarvestService:
                 item.status = "no_source"
                 item.error_code = "OPENALEX_CONTENT_UNAVAILABLE"
                 item.error_message = "OpenAlex Content API did not return a valid PDF."
+                item.details = {
+                    **dict(item.details or {}),
+                    "content_eligible": True,
+                    "content_status": "unavailable",
+                    "content_reason": "content_download_failed",
+                }
                 self.reconcile_job(job)
             processed += 1
         self.db.commit()
@@ -862,6 +1051,15 @@ class HarvestService:
         item.selected_source = source
         item.error_code = None
         item.error_message = None
+        if source == "openalex_content":
+            details = dict(item.details or {})
+            details.pop("phase", None)
+            item.details = {
+                **details,
+                "content_eligible": True,
+                "content_status": "staged",
+                "content_reason": "content_downloaded",
+            }
         self.reconcile_job(self.db.get(HarvestJob, item.job_id))
         self.db.commit()
 
@@ -888,7 +1086,7 @@ class HarvestService:
             try:
                 paper = discovery.provider("core").resolve(doi=document.doi)
                 candidates.extend(discovery.provider("core").download_candidates(paper))
-            except DiscoveryError:
+            except Exception:
                 pass
         ids = (document.metadata_payload or {}).get("ids") or {}
         arxiv_id = ids.get("arxiv")
@@ -898,7 +1096,7 @@ class HarvestService:
             try:
                 paper = discovery.provider("arxiv").resolve(external_id=arxiv_id)
                 candidates.extend(discovery.provider("arxiv").download_candidates(paper))
-            except DiscoveryError:
+            except Exception:
                 pass
         return candidates
 
@@ -926,6 +1124,34 @@ class HarvestService:
                     )
                 )
         return HarvestService._deduplicate_candidates(locations)
+
+    @staticmethod
+    def _source_availability(document: CorpusDocument) -> dict[str, Any]:
+        candidates = document.candidate_urls or []
+        direct_count = sum(1 for item in candidates if item.get("url"))
+        oa_count = sum(1 for item in candidates if item.get("url") and item.get("is_oa"))
+        ids = (document.metadata_payload or {}).get("ids") or {}
+        arxiv_id = ids.get("arxiv")
+        if not arxiv_id and (document.doi or "").startswith("10.48550/arxiv."):
+            arxiv_id = document.doi.removeprefix("10.48550/arxiv.")
+        if oa_count or arxiv_id:
+            classification = "free_candidate"
+        elif direct_count:
+            classification = "direct_candidate_unknown"
+        elif document.content_url:
+            classification = "content_only"
+        else:
+            classification = "no_pdf_candidate"
+        return {
+            "classification": classification,
+            "openalex_pdf_url_count": direct_count,
+            "openalex_oa_pdf_url_count": oa_count,
+            "arxiv_id": arxiv_id,
+            "arxiv_candidate": bool(arxiv_id),
+            "content_url_available": bool(document.content_url),
+            "metadata_only": True,
+            "download_verified": False,
+        }
 
     @staticmethod
     def _deduplicate_candidates(candidates):

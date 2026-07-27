@@ -162,6 +162,18 @@ class PdfDownloadService:
             if response.status_code >= 400:
                 status = response.status_code
                 response.close()
+                if status == 403:
+                    raise PdfDownloadError(
+                        "PDF_FORBIDDEN", "PDF host denied access to this file.", 502
+                    )
+                if status in {404, 410}:
+                    raise PdfDownloadError(
+                        "PDF_NOT_FOUND", f"PDF host returned HTTP {status}.", 502
+                    )
+                if status < 500:
+                    raise PdfDownloadError(
+                        "PDF_CLIENT_ERROR", f"PDF host returned HTTP {status}.", 502
+                    )
                 raise PdfDownloadError(
                     "PDF_UPSTREAM_ERROR", f"PDF host returned HTTP {status}.", 502
                 )

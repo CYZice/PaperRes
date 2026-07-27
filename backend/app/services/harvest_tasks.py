@@ -242,7 +242,9 @@ def run_harvest_download(item_id: str) -> dict:
         item = db.scalar(
             select(HarvestJobItem)
             .where(HarvestJobItem.item_id == item_id)
-            .with_for_update(skip_locked=True)
+            # The dispatcher may have committed the delivery milliseconds earlier.
+            # Wait for that short transaction instead of silently dropping this job.
+            .with_for_update()
         )
         if not item:
             return {"status": "missing_or_busy"}

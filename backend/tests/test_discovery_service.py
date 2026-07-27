@@ -713,4 +713,36 @@ def test_pdf_download_rejects_non_pdf_body(tmp_path):
     with pytest.raises(PdfDownloadError, match="valid PDF"):
         service.download("W123", candidate)
 
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_code", "retryable"),
+    [
+        (403, "PDF_FORBIDDEN", False),
+        (404, "PDF_NOT_FOUND", False),
+        (410, "PDF_NOT_FOUND", False),
+        (429, "PDF_RATE_LIMITED", True),
+        (503, "PDF_UPSTREAM_ERROR", True),
+    ],
+)
+def test_pdf_download_classifies_http_statuses_for_harvest_retries(
+    tmp_path, status_code, expected_code, retryable
+):
+    service = PdfDownloadService(
+        Settings(app_env="test", discovery_download_root=str(tmp_path)),
+        session=FakeSession([FakeResponse(status_code=status_code)]),
+        resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
+    )
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/paper.pdf",
+        access="commercial_allowed",
+        is_oa=True,
+    )
+
+    with pytest.raises(PdfDownloadError) as raised:
+        service.download("W123", candidate)
+
+    assert raised.value.code == expected_code
+    assert raised.value.retryable is retryable
+
     assert not list(tmp_path.glob("*.pdf"))

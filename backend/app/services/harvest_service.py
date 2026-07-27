@@ -1082,12 +1082,6 @@ class HarvestService:
     def _secondary_candidates(self, document: CorpusDocument):
         discovery = DiscoveryService(self.settings, session=self.session)
         candidates = []
-        if document.doi and self.settings.core_api_key:
-            try:
-                paper = discovery.provider("core").resolve(doi=document.doi)
-                candidates.extend(discovery.provider("core").download_candidates(paper))
-            except Exception:
-                pass
         ids = (document.metadata_payload or {}).get("ids") or {}
         arxiv_id = ids.get("arxiv")
         if not arxiv_id and (document.doi or "").startswith("10.48550/arxiv."):
@@ -1096,6 +1090,12 @@ class HarvestService:
             try:
                 paper = discovery.provider("arxiv").resolve(external_id=arxiv_id)
                 candidates.extend(discovery.provider("arxiv").download_candidates(paper))
+            except Exception:
+                pass
+        if document.doi and self.settings.core_api_key:
+            try:
+                paper = discovery.provider("core").resolve(doi=document.doi)
+                candidates.extend(discovery.provider("core").download_candidates(paper))
             except Exception:
                 pass
         return candidates

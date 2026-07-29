@@ -57,7 +57,7 @@ def test_local_pdf_is_staged_as_a_durable_artifact(tmp_path):
 def test_registration_consumes_artifact_and_links_paper(monkeypatch, tmp_path):
     artifact = StagedArtifact(
         artifact_id="artifact_1",
-        storage_provider="local",
+        storage_provider="cos",
         storage_key="staged/a.pdf",
         sha256="a" * 64,
         size_bytes=10,
@@ -88,8 +88,8 @@ def test_registration_consumes_artifact_and_links_paper(monkeypatch, tmp_path):
     db.values[(Paper, paper.paper_id)] = paper
 
     class Storage:
-        def __init__(self, _settings):
-            pass
+        def __init__(self, _settings, *, provider=None):
+            assert provider == "cos"
 
         def download_to_path(self, _storage_key, destination):
             destination.write_bytes(b"%PDF-1.7\nregistered")

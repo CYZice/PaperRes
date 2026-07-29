@@ -1,0 +1,17 @@
+[Unit]
+Description=paper_res writable T7 download view
+After=default.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/mkdir -p /home/friend/apps/paper_res/.t7-downloads
+ExecStartPre=/usr/bin/mountpoint -q /mnt/T7-Data
+ExecStart=/usr/bin/sg t7data -c "exec /usr/bin/sg friend -c 'exec /home/friend/apps/paper_res/.runtime-tools/bindfs/usr/bin/bindfs -f --no-allow-other --force-user=friend --force-group=friend --perms=u+rwX:g+rwX:o-rwx /mnt/T7-Data/literature-kb/downloads /home/friend/apps/paper_res/.t7-downloads'"
+ExecStartPost=/usr/bin/sleep 1
+ExecStartPost=/usr/bin/mountpoint -q /home/friend/apps/paper_res/.t7-downloads
+ExecStop=/usr/bin/fusermount3 -u /home/friend/apps/paper_res/.t7-downloads
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

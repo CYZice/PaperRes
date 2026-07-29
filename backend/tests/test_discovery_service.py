@@ -2,11 +2,15 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+import requests
 
 from app.core.config import Settings
 from app.schemas.discovery import DiscoveryDownloadCandidate, DiscoveryPaper
 from app.services import discovery_service
-from app.services.discovery_download_storage import DiscoveryDownloadStorage
+from app.services.discovery_download_storage import (
+    DiscoveryDownloadStorage,
+    DiscoveryStorageError,
+)
 from app.services.discovery_service import DiscoveryService
 from app.services.pdf_download_service import PdfDownloadError, PdfDownloadService
 from app.services.remote_fetch_service import RemoteFetchService
@@ -544,6 +548,48 @@ def test_pdf_download_validates_and_stores_by_sha256(tmp_path):
     assert result.size_bytes == len(pdf)
 
 
+def test_local_storage_copies_into_destination_before_atomic_replace(
+    tmp_path, monkeypatch
+):
+    source_dir = tmp_path / "container-tmp"
+    destination = tmp_path / "mounted-disk"
+    source_dir.mkdir()
+    source = source_dir / "download.part"
+    source.write_bytes(b"%PDF-1.7\ncross-filesystem")
+    original_replace = Path.replace
+    replace_calls = []
+
+    def same_directory_replace(current, target):
+        target = Path(target)
+        replace_calls.append((current, target))
+        assert current.parent == target.parent
+        return original_replace(current, target)
+
+    monkeypatch.setattr(Path, "replace", same_directory_replace)
+    storage = DiscoveryDownloadStorage(
+        Settings(
+            app_env="test",
+            discovery_download_root=str(destination),
+            discovery_storage_provider="local",
+        )
+    )
+
+    duplicate = storage.store(
+        source,
+        "corpus/openalex/W123/paper.pdf",
+        "corpus/openalex/W123/metadata.json",
+        {"external_id": "W123"},
+    )
+
+    assert duplicate is False
+    assert source.is_file()
+    assert (destination / "corpus/openalex/W123/paper.pdf").read_bytes() == (
+        b"%PDF-1.7\ncross-filesystem"
+    )
+    assert len(replace_calls) == 1
+    assert not list(destination.rglob("*.part"))
+
+
 @pytest.mark.parametrize("access", ["unknown", "restricted"])
 def test_pdf_downloader_attempts_candidate_regardless_of_license_metadata(tmp_path, access):
     pdf = b"%PDF-1.7\nlicense metadata does not gate this file"
@@ -712,6 +758,68 @@ def test_pdf_download_rejects_non_pdf_body(tmp_path):
 
     with pytest.raises(PdfDownloadError, match="valid PDF"):
         service.download("W123", candidate)
+
+
+def test_interrupted_pdf_stream_is_upstream_error_not_storage_failure(tmp_path):
+    class InterruptedResponse(FakeResponse):
+        def iter_content(self, chunk_size=1024):
+            del chunk_size
+            yield b"%PDF-1.7\npartial"
+            raise requests.exceptions.ChunkedEncodingError("incomplete response body")
+
+    service = PdfDownloadService(
+        Settings(app_env="test", discovery_download_root=str(tmp_path)),
+        session=FakeSession([InterruptedResponse()]),
+        resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
+    )
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/interrupted.pdf",
+        access="commercial_allowed",
+        is_oa=True,
+    )
+
+    with pytest.raises(PdfDownloadError) as exc_info:
+        service.download("W123", candidate)
+
+    assert exc_info.value.code == "PDF_UPSTREAM_ERROR"
+    assert exc_info.value.retryable is True
+    assert exc_info.value.cause_type == "ChunkedEncodingError"
+    assert not list(tmp_path.rglob("*.pdf"))
+
+
+def test_local_storage_is_retried_before_redownloading(tmp_path, monkeypatch):
+    class FlakyStorage:
+        def __init__(self):
+            self.calls = 0
+
+        def store(self, *_args, **_kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise DiscoveryStorageError("transient T7 write failure")
+            return False
+
+    storage = FlakyStorage()
+    session = FakeSession([FakeResponse(content=b"%PDF-1.7\ncomplete")])
+    service = PdfDownloadService(
+        Settings(app_env="test", discovery_download_root=str(tmp_path)),
+        session=session,
+        resolver=lambda *_args: [(None, None, None, None, ("93.184.216.34", 443))],
+        storage=storage,
+    )
+    candidate = DiscoveryDownloadCandidate(
+        provider="openalex",
+        url="https://example.org/paper.pdf",
+        access="commercial_allowed",
+        is_oa=True,
+    )
+    monkeypatch.setattr("app.services.pdf_download_service.time.sleep", lambda *_: None)
+
+    result = service.download("W123", candidate)
+
+    assert result.size_bytes == len(b"%PDF-1.7\ncomplete")
+    assert storage.calls == 3
+    assert len(session.calls) == 1
 
 
 @pytest.mark.parametrize(

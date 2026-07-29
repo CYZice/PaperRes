@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,15 @@ class DiscoveryStorageError(RuntimeError):
 class DiscoveryDownloadStorage:
     """Store validated external PDFs locally or in Tencent COS."""
 
-    def __init__(self, settings: Settings, cos_client=None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        cos_client=None,
+        *,
+        provider: str | None = None,
+    ) -> None:
         self.settings = settings
-        self.provider = settings.discovery_storage_provider.lower()
+        self.provider = (provider or settings.discovery_storage_provider).lower()
         self.root = Path(settings.discovery_download_root).resolve()
         self.cos_client = cos_client
 
@@ -77,6 +84,7 @@ class DiscoveryDownloadStorage:
         metadata_key: str,
         metadata: dict[str, Any],
     ) -> bool:
+        staging_path: Path | None = None
         try:
             pdf_path = self.root / storage_key.removeprefix("downloads/")
             metadata_path = self.root / metadata_key.removeprefix("downloads/")
@@ -84,7 +92,24 @@ class DiscoveryDownloadStorage:
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             duplicate = pdf_path.exists()
             if not duplicate:
-                temporary_path.replace(pdf_path)
+                # The downloader's temporary file normally lives on the
+                # container filesystem while the destination may be a mounted
+                # data disk. Copy into the destination directory first so the
+                # final rename stays atomic without crossing filesystems.
+                with (
+                    temporary_path.open("rb") as source,
+                    tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=pdf_path.parent,
+                        prefix=f".{pdf_path.name}.",
+                        suffix=".part",
+                        delete=False,
+                    ) as staging,
+                ):
+                    staging_path = Path(staging.name)
+                    shutil.copyfileobj(source, staging, length=1024 * 1024)
+                staging_path.replace(pdf_path)
+                staging_path = None
             metadata_path.write_text(
                 json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -93,6 +118,9 @@ class DiscoveryDownloadStorage:
             raise DiscoveryStorageError(
                 "Could not write the local download staging files."
             ) from exc
+        finally:
+            if staging_path is not None:
+                staging_path.unlink(missing_ok=True)
 
     def _store_cos(
         self,

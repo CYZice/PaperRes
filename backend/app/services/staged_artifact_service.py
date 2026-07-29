@@ -180,9 +180,10 @@ class ImportRegistrationService:
         try:
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as output:
                 temporary_path = Path(output.name)
-            DiscoveryDownloadStorage(self.settings).download_to_path(
-                artifact.storage_key, temporary_path
-            )
+            DiscoveryDownloadStorage(
+                self.settings,
+                provider=artifact.storage_provider,
+            ).download_to_path(artifact.storage_key, temporary_path)
             with temporary_path.open("rb") as stream:
                 if stream.read(5) != b"%PDF-":
                     raise ValueError("The staged artifact is not a valid PDF.")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import tempfile
+import time
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -17,10 +18,19 @@ FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
 
 class PdfDownloadError(RuntimeError):
-    def __init__(self, code: str, message: str, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 400,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.cause_type = type(cause).__name__ if cause is not None else None
+        self.cause_errno = getattr(cause, "errno", None)
         self.retryable = code in {
             "PDF_UPSTREAM_UNAVAILABLE",
             "PDF_RATE_LIMITED",
@@ -63,22 +73,39 @@ class PdfDownloadService:
             digest = sha256()
             size = 0
             first_bytes = b""
-            with tempfile.NamedTemporaryFile(
-                mode="wb", suffix=".part", delete=False
-            ) as output:
-                temporary_path = Path(output.name)
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if not chunk:
-                        continue
-                    if not first_bytes:
-                        first_bytes = chunk[:8]
-                    size += len(chunk)
-                    if size > self.settings.discovery_max_download_bytes:
-                        raise PdfDownloadError(
-                            "PDF_TOO_LARGE", "PDF exceeds the configured size limit.", 413
-                        )
-                    digest.update(chunk)
-                    output.write(chunk)
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", suffix=".part", delete=False
+                ) as output:
+                    temporary_path = Path(output.name)
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        if not first_bytes:
+                            first_bytes = chunk[:8]
+                        size += len(chunk)
+                        if size > self.settings.discovery_max_download_bytes:
+                            raise PdfDownloadError(
+                                "PDF_TOO_LARGE",
+                                "PDF exceeds the configured size limit.",
+                                413,
+                            )
+                        digest.update(chunk)
+                        output.write(chunk)
+            except requests.RequestException as exc:
+                raise PdfDownloadError(
+                    "PDF_UPSTREAM_ERROR",
+                    "PDF response body was interrupted before completion.",
+                    502,
+                    cause=exc,
+                ) from exc
+            except OSError as exc:
+                raise PdfDownloadError(
+                    "PDF_STORAGE_FAILED",
+                    "Could not write the temporary PDF.",
+                    500,
+                    cause=exc,
+                ) from exc
             if not first_bytes.startswith(b"%PDF-"):
                 raise PdfDownloadError(
                     "INVALID_PDF", "Downloaded response is not a valid PDF file.", 502
@@ -100,12 +127,33 @@ class PdfDownloadService:
             }
             if metadata_payload is not None:
                 stored_metadata["openalex"] = metadata_payload
-            duplicate = self.storage.store(
-                temporary_path,
-                storage_key,
-                metadata_key,
-                stored_metadata,
-            )
+            duplicate = False
+            stored = False
+            storage_error = None
+            for attempt in range(3):
+                try:
+                    duplicate = self.storage.store(
+                        temporary_path,
+                        storage_key,
+                        metadata_key,
+                        stored_metadata,
+                    )
+                    stored = True
+                    break
+                except (DiscoveryStorageError, OSError) as exc:
+                    storage_error = exc
+                    if attempt < 2:
+                        time.sleep(0.25 * (2**attempt))
+                except ValueError as exc:
+                    storage_error = exc
+                    break
+            if not stored:
+                raise PdfDownloadError(
+                    "PDF_STORAGE_FAILED",
+                    "Could not store downloaded PDF.",
+                    500,
+                    cause=storage_error,
+                ) from storage_error
             return DiscoveryDownloadResponse(
                 external_id=external_id,
                 doi=doi,
@@ -119,10 +167,6 @@ class PdfDownloadService:
                 access=candidate.access,
                 duplicate=duplicate,
             )
-        except (DiscoveryStorageError, OSError, ValueError) as exc:
-            raise PdfDownloadError(
-                "PDF_STORAGE_FAILED", "Could not store downloaded PDF.", 500
-            ) from exc
         finally:
             response.close()
             if temporary_path and temporary_path.exists():

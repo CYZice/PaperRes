@@ -44,6 +44,7 @@ services:
       no_proxy: localhost,127.0.0.1,api,postgres,redis
     volumes:
       - ./storage:/storage
+      - ${DISCOVERY_DOWNLOAD_HOST_PATH:-./storage/downloads}:/storage/downloads
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,6 +77,7 @@ services:
       no_proxy: localhost,127.0.0.1,api,postgres,redis
     volumes:
       - ./storage:/storage
+      - ${DISCOVERY_DOWNLOAD_HOST_PATH:-./storage/downloads}:/storage/downloads
     depends_on:
       api:
         condition: service_healthy

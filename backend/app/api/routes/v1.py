@@ -1042,6 +1042,77 @@ def get_paper(paper_id: str, request: Request, db: Session = Depends(get_db)):
     )
 
 
+@router.get(
+    "/papers/{paper_id}/pdf",
+    responses={
+        200: {
+            "content": {
+                "application/pdf": {"schema": {"type": "string", "format": "binary"}}
+            }
+        }
+    },
+)
+def download_paper_pdf(
+    paper_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if not db.get(Paper, paper_id) or not _paper_is_visible(db, request, paper_id):
+        return _error(
+            request,
+            "PAPER_NOT_FOUND",
+            "Paper not found.",
+            404,
+            paper_id=paper_id,
+        )
+    asset = db.scalar(
+        select(ResourceAsset)
+        .where(
+            ResourceAsset.paper_id == paper_id,
+            ResourceAsset.asset_type == "pdf",
+            ResourceAsset.storage_key.is_not(None),
+        )
+        .order_by(ResourceAsset.created_at.asc(), ResourceAsset.asset_id.asc())
+        .limit(1)
+    )
+    if asset is None or not asset.storage_key:
+        return _error(
+            request,
+            "PDF_NOT_FOUND",
+            "Paper PDF not found.",
+            404,
+            paper_id=paper_id,
+        )
+    root = Path(get_settings().storage_root).resolve()
+    path = Path(asset.storage_key)
+    path = path if path.is_absolute() else root / path
+    try:
+        path = path.resolve()
+        path.relative_to(root)
+    except ValueError:
+        return _error(
+            request,
+            "PDF_NOT_FOUND",
+            "Paper PDF not found.",
+            404,
+            paper_id=paper_id,
+        )
+    if not path.is_file():
+        return _error(
+            request,
+            "PDF_NOT_FOUND",
+            "Paper PDF not found.",
+            404,
+            paper_id=paper_id,
+        )
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=path.name,
+        headers={"X-Request-ID": _request_id(request)},
+    )
+
+
 @router.get("/papers/{paper_id}/content", response_model=PaperContentResponse)
 def get_paper_content(
     paper_id: str,

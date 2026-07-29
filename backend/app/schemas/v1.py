@@ -101,6 +101,11 @@ class SearchRange(StrictModel):
 
 
 class PaperFilters(StrictModel):
+    paper_ids: list[str] = Field(
+        default_factory=list,
+        max_length=5000,
+        description="Restrict paper candidates before lexical or semantic retrieval.",
+    )
     year: SearchRange | None = None
     venue: list[str] = Field(default_factory=list)
     doi: str | None = None
@@ -141,7 +146,7 @@ class EvidenceScope(StrictModel):
 
     paper_ids: list[str] = Field(
         default_factory=list,
-        max_length=500,
+        max_length=5000,
         description="Restrict candidates to these papers before retrieval.",
     )
     evidence_ids: list[str] = Field(

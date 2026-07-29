@@ -53,7 +53,19 @@ def test_evidence_scope_owns_paper_ids_not_filters() -> None:
     schema = app.openapi()["components"]["schemas"]
 
     assert "paper_ids" in schema["EvidenceScope"]["properties"]
-    assert "paper_ids" not in schema["EvidenceFilters"]["properties"]
+    assert "paper_ids" in schema["PaperFilters"]["properties"]
+    assert schema["EvidenceScope"]["properties"]["paper_ids"]["maxItems"] == 5000
+
+
+def test_paper_pdf_and_scoped_paper_search_are_public_contracts() -> None:
+    schema = app.openapi()
+
+    assert "/api/v1/papers/{paper_id}/pdf" in schema["paths"]
+    paper_ids = schema["components"]["schemas"]["PaperFilters"]["properties"][
+        "paper_ids"
+    ]
+    assert paper_ids["maxItems"] == 5000
+    assert "before lexical or semantic retrieval" in paper_ids["description"]
 
 
 def test_pack_and_ground_expose_distinct_workflow_inputs() -> None:

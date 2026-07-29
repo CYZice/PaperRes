@@ -278,6 +278,8 @@ class PaperSearchService:
             statement = statement.where(
                 visible_paper_clause(Paper.paper_id, self.access_scope)
             )
+        if filters.paper_ids:
+            statement = statement.where(Paper.paper_id.in_(filters.paper_ids))
         if filters.year:
             if filters.year.gte is not None:
                 statement = statement.where(Paper.year >= filters.year.gte)

@@ -449,36 +449,55 @@ class HarvestService:
         item.status = "downloading"
         item.attempts += 1
         self.db.commit()
-        candidates = [
+        openalex_candidates = [
             DiscoveryDownloadCandidate.model_validate(row)
             for row in document.candidate_urls or []
         ]
-        candidates.extend(self._unpaywall_candidates(document.doi))
-        candidates.extend(self._secondary_candidates(document))
         errors = []
-        for candidate in self._deduplicate_candidates(candidates):
-            try:
-                result = PdfDownloadService(self.settings).download(
-                    document.external_id,
-                    candidate,
-                    doi=document.doi,
-                    title=document.title,
-                    allow_unknown_license=True,
-                    storage_key=f"corpus/openalex/{document.external_id}/paper.pdf",
-                    metadata_key=f"corpus/openalex/{document.external_id}/metadata.json",
-                    metadata_payload=document.metadata_payload,
-                )
-                self._mark_staged(item, document, result, candidate.provider)
-                return
-            except PdfDownloadError as exc:
-                errors.append({"source": candidate.provider, "code": exc.code})
+        seen_urls = set()
+        downloader = PdfDownloadService(self.settings, session=self.session)
+        for phase in ("openalex", "unpaywall", "secondary"):
+            if phase == "openalex":
+                candidates = openalex_candidates
+            elif phase == "unpaywall":
+                candidates = self._unpaywall_candidates(document.doi)
+            else:
+                candidates = self._secondary_candidates(document)
+            for candidate in candidates:
+                clean_url = candidate.url.split("?", 1)[0]
+                if clean_url in seen_urls:
+                    continue
+                seen_urls.add(clean_url)
+                try:
+                    result = downloader.download(
+                        document.external_id,
+                        candidate,
+                        doi=document.doi,
+                        title=document.title,
+                        allow_unknown_license=True,
+                        storage_key=(
+                            f"corpus/openalex/{document.external_id}/paper.pdf"
+                        ),
+                        metadata_key=(
+                            f"corpus/openalex/{document.external_id}/metadata.json"
+                        ),
+                        metadata_payload=document.metadata_payload,
+                    )
+                    self._mark_staged(item, document, result, candidate.provider)
+                    return
+                except PdfDownloadError as exc:
+                    error = {
+                        "source": candidate.provider,
+                        "code": exc.code,
+                        "retryable": exc.retryable,
+                    }
+                    if exc.cause_type:
+                        error["cause_type"] = exc.cause_type
+                    if exc.cause_errno is not None:
+                        error["cause_errno"] = exc.cause_errno
+                    errors.append(error)
         retryable = item.attempts < self.settings.harvest_max_attempts and any(
-            row["code"] in {
-                "PDF_UPSTREAM_UNAVAILABLE",
-                "PDF_RATE_LIMITED",
-                "PDF_UPSTREAM_ERROR",
-            }
-            for row in errors
+            row["retryable"] for row in errors
         )
         item.status = "pending" if retryable else "no_source"
         item.error_code = errors[-1]["code"] if errors else "NO_DOWNLOAD_SOURCE"

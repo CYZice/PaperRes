@@ -42,7 +42,7 @@ select(HarvestJobItem).where(
 
 该判断与以下组合证据一致：`attempts=0`、极高的恢复次数、下载 job 极短成功结束、没有遗留 RQ job。
 
-## 已完成的本地修复
+## 已完成的修复
 
 本地代码已把下载任务的行锁改为普通 `FOR UPDATE`：
 
@@ -52,7 +52,9 @@ select(HarvestJobItem).where(
 ).with_for_update()
 ```
 
-这样当下载任务与调度提交发生竞争时，worker 会短暂等待事务结束，而不会把“暂时被锁定”误判为“任务不存在”。该修改目前仅在本地工作区，尚未提交、尚未部署。
+这样当下载任务与调度提交发生竞争时，worker 会短暂等待事务结束，而不会把“暂时被锁定”误判为“任务不存在”。该修改已随提交
+`5df1f27 fix(harvest): prevent resolving delivery loop` 进入本地 `main`；截至
+2026-07-27，本地 `main` 比 `origin/main` 领先 2 个提交，修复尚未推送，但已通过离线覆盖镜像部署到生产服务器。
 
 同时，本地工作区还包含前一轮下载调度改进：
 
@@ -69,11 +71,71 @@ select(HarvestJobItem).where(
 4. 对超时、`403/404/410`、`429/5xx`、`INVALID_PDF` 分别验证状态流转与重试次数，确认失败条目不会阻塞后续队列。
 5. 本地观察不少于一个维护恢复周期，确认没有记录在 `resolving -> pending -> resolving` 中循环且 `attempts` 始终为 0。
 
-## 后续上线前要求
+## 2026-07-27 本地复核状态
 
-本次修复上线时，应确保 API、`worker-harvest`、`worker-maintenance` 使用同一版本代码后再恢复任务。排查中发现 API 容器与 worker 容器的任务文件表现不完全一致，后续不能只更新其中一个服务。
+已完成：
 
-上线后只恢复目标任务中停留在 `resolving` 的记录，由调度器重新投递；无需删除已写入 COS 的 PDF 或元数据，也不应重新抓取全部元数据。
+- 运行 `tests/test_harvest_service.py` 与 `tests/test_discovery_service.py`，结果为
+  `59 passed in 15.06s`。
+- 完整非集成回归结果为 `229 passed, 5 deselected`。
+- 隔离的真实 PostgreSQL、Redis 集成回归结果为 `5 passed`。
+- 新增真实 PostgreSQL 双会话锁测试：会话 B 在会话 A 持有
+  `HarvestJobItem` 行锁时等待；A 提交后 B 进入下载函数，`attempts` 从 0
+  增加为 1，不返回 `missing_or_busy`。
+- 已有单元测试覆盖 `403/404/410` 不重试、`429/5xx` 可重试、非 PDF 内容拒绝、
+  arXiv 优先于 CORE，以及下载任务使用普通 `FOR UPDATE`。
+- 已确认修复提交和前一轮受控采集提交均位于本地 `main`。
+- 已修复混合存储读取：注册流程按每个 `StagedArtifact.storage_provider`
+  选择存储后端，旧 COS 暂存件不会因默认存储切到 T7 而失去读取能力。
+
+尚未完成：
+
+- 按本次“先不真实下载”的要求，尚未执行双 Harvest Worker 小批量真实下载。
+- 尚未观察一个完整维护恢复周期。
+- 尚未在线上恢复目标任务并确认真实下载后的 `attempts` 和状态迁移。
+
+因此当前结论是：代码修复、真实锁验证和禁用下载状态下的生产部署已经闭环；
+真实下载恢复及其运行观察仍需单独授权和验收。
+
+## 2026-07-27 安全部署记录
+
+- 发布标识：`20260727-153855`
+- 新后端镜像：`sha256:86467f4bae1b8be7b6a1f28e8a94310e1a1bbded9595d6620d50fc6aa24b0744`
+- API、`worker-ingest`、`worker-maintenance`、`worker-remote` 与停止态
+  `worker-harvest` 已统一为上述镜像。
+- 原 API 镜像已保留为
+  `paper_res-api:backup-20260727-153855`，镜像 ID 为
+  `sha256:6b5abcfa2517294a615c1e4ca54015b23a5940a3268c2bd87702cd74fa66eff4`。
+- 生产配置已设置 `HARVEST_ENABLED=false`、
+  `DISCOVERY_STORAGE_PROVIDER=local`。
+- 宿主机 `/mnt/T7-Data/literature-kb/downloads` 已映射到容器
+  `/storage/downloads`；`friend` 写入探针成功。
+- 部署后 T7 下载目录文件数为 0，运行中的 Harvest 进程数为 0。
+- 4 个 Harvest 任务均保持 `paused`；条目计数与部署前一致：
+  `staged=2727`、`pending=60072`、`resolving=13`。
+- 外网 `/health` 返回 200，带有效凭据的 `/api/v1/library/overview`
+  返回 200；Harvest 路由因主动禁用返回 503。
+- 安全部署当时既有 COS 暂存对象未移动、未删除，数据库引用未切换。
+
+## 2026-07-27 T7 迁移与下载优化
+
+- 2,723 个 COS 暂存对象、共 `7,802,673,178 bytes` 已复制到
+  `/mnt/T7-Data/literature-kb/downloads`。
+- 每个 PDF 均已核验 magic bytes、大小和 SHA256；metadata JSON 已完成解析校验。
+- finalize 结果为 2,723 成功、0 失败、0 `.part` 残留。
+- 数据库 `staged_artifacts.storage_provider` 已全部由 `cos` 切换为 `local`。
+- COS 源对象未删除；项目盘 staging 暂时保留作为额外回滚副本。
+- 已部署 OpenAlex 主候选优先、Unpaywall/arXiv/CORE 懒加载，以及同篇候选
+  共享 HTTP Session 的下载优化。
+- 优化镜像：
+  `sha256:8c3d474c693e50629376c795374dc2ffd86632fdd888f57eb658d43760656131`。
+- Harvest 仍为禁用和暂停状态，本轮没有启动新的真实下载。
+
+## 后续恢复下载前要求
+
+恢复下载前，应再次确认 API、`worker-harvest`、`worker-maintenance` 使用同一版本代码。排查中发现 API 容器与 worker 容器的任务文件曾表现不完全一致，后续不能只更新其中一个服务。
+
+得到真实下载授权后，只恢复目标任务中遗留的记录，由调度器重新投递；无需删除已写入 COS 的 PDF 或元数据，也不应重新抓取全部元数据。新下载文件必须进入 T7，不再写入 COS。
 
 ## 本次不处理的事项
 

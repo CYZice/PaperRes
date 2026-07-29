@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -9,7 +11,7 @@ import pytest
 import redis
 from rq import Queue, SimpleWorker
 from rq.scheduler import RQScheduler
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 pytestmark = pytest.mark.integration
 REDIS_URL = os.getenv("TEST_REDIS_URL", "redis://127.0.0.1:16380/0")
@@ -185,6 +187,111 @@ def test_pipeline_dispatch_and_claim_are_durable(monkeypatch):
 
     assert claimed is not None
     assert duplicate is None
+
+
+def test_harvest_download_waits_for_real_postgres_item_lock(monkeypatch):
+    from app.core.config import get_settings
+    from app.db.session import SessionLocal
+    from app.models.harvest import CorpusDocument, HarvestJob, HarvestJobItem
+    from app.services.harvest_service import HarvestService
+    from app.services.harvest_tasks import run_harvest_download
+
+    job_id = "harvest_lock_integration"
+    document_id = "corpus_lock_integration"
+    item_id = "harvestitem_lock_integration"
+    monkeypatch.setenv("HARVEST_ENABLED", "true")
+    get_settings.cache_clear()
+
+    setup = SessionLocal()
+    try:
+        setup.execute(
+            delete(HarvestJobItem).where(HarvestJobItem.item_id == item_id)
+        )
+        setup.execute(
+            delete(CorpusDocument).where(
+                CorpusDocument.document_id == document_id
+            )
+        )
+        setup.execute(delete(HarvestJob).where(HarvestJob.job_id == job_id))
+        setup.add(
+            HarvestJob(
+                job_id=job_id,
+                name="PostgreSQL lock integration",
+                status="downloading",
+                scope={},
+                filters={},
+                enumeration_complete=True,
+            )
+        )
+        setup.add(
+            CorpusDocument(
+                document_id=document_id,
+                provider="openalex",
+                external_id="W_LOCK_INTEGRATION",
+                metadata_payload={"id": "https://openalex.org/W_LOCK_INTEGRATION"},
+                candidate_urls=[],
+            )
+        )
+        setup.add(
+            HarvestJobItem(
+                item_id=item_id,
+                job_id=job_id,
+                document_id=document_id,
+                status="resolving",
+            )
+        )
+        setup.commit()
+    finally:
+        setup.close()
+
+    entered_download = threading.Event()
+
+    def fake_download(self, item):
+        item.attempts += 1
+        item.status = "no_source"
+        self.db.commit()
+        entered_download.set()
+
+    monkeypatch.setattr(HarvestService, "download_item", fake_download)
+    locker = SessionLocal()
+    try:
+        locked = locker.scalar(
+            select(HarvestJobItem)
+            .where(HarvestJobItem.item_id == item_id)
+            .with_for_update()
+        )
+        assert locked is not None
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(run_harvest_download, item_id)
+            time.sleep(0.25)
+            assert not future.done()
+            assert not entered_download.is_set()
+            locker.commit()
+            result = future.result(timeout=5)
+    finally:
+        locker.close()
+
+    verify = SessionLocal()
+    try:
+        item = verify.get(HarvestJobItem, item_id)
+        assert result == {"status": "no_source", "item_id": item_id}
+        assert entered_download.is_set()
+        assert item is not None
+        assert item.attempts == 1
+        assert item.status == "no_source"
+        verify.execute(
+            delete(HarvestJobItem).where(HarvestJobItem.item_id == item_id)
+        )
+        verify.execute(
+            delete(CorpusDocument).where(
+                CorpusDocument.document_id == document_id
+            )
+        )
+        verify.execute(delete(HarvestJob).where(HarvestJob.job_id == job_id))
+        verify.commit()
+    finally:
+        verify.close()
+        get_settings.cache_clear()
 
 
 def test_real_rq_scheduled_job_is_promoted_and_executed():

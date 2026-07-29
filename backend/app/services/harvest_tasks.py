@@ -251,6 +251,11 @@ def run_harvest_download(item_id: str) -> dict:
         if item.status not in {"pending", "resolving", "waiting_quota"}:
             return {"status": item.status, "item_id": item_id}
         HarvestService(db, settings).download_item(item)
+        # download_item commits the network/storage paths itself, but its fast paths
+        # (for example, a document already staged by another harvest job) only
+        # update ORM state. Commit here so a successful RQ delivery cannot leave
+        # the item stuck in "resolving".
+        db.commit()
         return {"status": item.status, "item_id": item_id}
     except Exception as exc:
         db.rollback()

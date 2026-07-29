@@ -12,7 +12,6 @@ from app.schemas.harvest import (
     HarvestContentExecuteRequest,
     HarvestFreeDownloadExecuteRequest,
 )
-from app.services.pdf_download_service import PdfDownloadError
 from app.services.harvest_service import (
     HarvestCredentialService,
     HarvestError,
@@ -24,6 +23,7 @@ from app.services.harvest_tasks import (
     resume_harvest_jobs,
     run_harvest_download,
 )
+from app.services.pdf_download_service import PdfDownloadError
 
 
 def settings(tmp_path: Path, **overrides) -> Settings:
@@ -381,6 +381,162 @@ def test_harvest_non_retryable_pdf_error_becomes_no_source(tmp_path, monkeypatch
     assert item.attempts == 1
 
 
+def test_harvest_storage_error_is_retried_and_keeps_cause_details(
+    tmp_path, monkeypatch
+):
+    job = HarvestJob(job_id="harvest_test", name="test", scope={}, filters={})
+    document = CorpusDocument(
+        document_id="corpus_test",
+        provider="openalex",
+        external_id="W123",
+        metadata_payload={"id": "https://openalex.org/W123"},
+        candidate_urls=[
+            {
+                "provider": "openalex",
+                "url": "https://example.org/paper.pdf",
+                "access": "commercial_allowed",
+                "is_oa": True,
+            }
+        ],
+    )
+    item = HarvestJobItem(
+        item_id="harvestitem_test",
+        job_id=job.job_id,
+        document_id=document.document_id,
+        status="pending",
+        attempts=0,
+    )
+
+    class Db:
+        @staticmethod
+        def get(model, _identifier):
+            return {HarvestJob: job, CorpusDocument: document}.get(model)
+
+        @staticmethod
+        def commit():
+            pass
+
+    class Download:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        @staticmethod
+        def download(*_args, **_kwargs):
+            raise PdfDownloadError(
+                "PDF_STORAGE_FAILED",
+                "storage unavailable",
+                500,
+                cause=PermissionError(13, "denied"),
+            )
+
+    service = HarvestService(Db(), settings(tmp_path))
+    monkeypatch.setattr("app.services.harvest_service.PdfDownloadService", Download)
+    monkeypatch.setattr(service, "_unpaywall_candidates", lambda *_args: [])
+    monkeypatch.setattr(service, "_secondary_candidates", lambda *_args: [])
+    monkeypatch.setattr(service, "reconcile_job", lambda *_args: None)
+
+    service.download_item(item)
+
+    assert item.status == "pending"
+    assert item.next_attempt_at is not None
+    assert item.error_code == "PDF_STORAGE_FAILED"
+    assert item.details["source_attempts"] == [
+        {
+            "source": "openalex",
+            "code": "PDF_STORAGE_FAILED",
+            "retryable": True,
+            "cause_type": "PermissionError",
+            "cause_errno": 13,
+        }
+    ]
+
+
+def test_download_uses_lazy_fallbacks_and_reuses_session(tmp_path, monkeypatch):
+    job = HarvestJob(job_id="harvest_test", name="test", scope={}, filters={})
+    document = CorpusDocument(
+        document_id="corpus_test",
+        provider="openalex",
+        external_id="W123",
+        doi="10.1000/example",
+        metadata_payload={"id": "https://openalex.org/W123"},
+        candidate_urls=[
+            {
+                "provider": "openalex",
+                "url": "https://primary.example/paper.pdf",
+                "access": "unknown",
+                "is_oa": True,
+            }
+        ],
+    )
+    item = HarvestJobItem(
+        item_id="harvestitem_test",
+        job_id=job.job_id,
+        document_id=document.document_id,
+        status="pending",
+        attempts=0,
+    )
+
+    class Db:
+        @staticmethod
+        def get(model, _identifier):
+            return {HarvestJob: job, CorpusDocument: document}.get(model)
+
+        @staticmethod
+        def commit():
+            pass
+
+    session = object()
+    calls = []
+
+    class Download:
+        def __init__(self, _settings, *, session=None):
+            assert session is service.session
+            calls.append("downloader")
+
+        @staticmethod
+        def download(_external_id, candidate, **_kwargs):
+            calls.append(f"download:{candidate.provider}")
+            if candidate.provider == "openalex":
+                raise PdfDownloadError("PDF_NOT_FOUND", "missing")
+            return SimpleNamespace()
+
+    service = HarvestService(Db(), settings(tmp_path), session=session)
+    monkeypatch.setattr("app.services.harvest_service.PdfDownloadService", Download)
+    monkeypatch.setattr(
+        service,
+        "_unpaywall_candidates",
+        lambda *_args: (
+            calls.append("resolve:unpaywall")
+            or [
+                SimpleNamespace(
+                    provider="unpaywall",
+                    url="https://fallback.example/paper.pdf",
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "_secondary_candidates",
+        lambda *_args: pytest.fail("secondary lookup must stay lazy"),
+    )
+    monkeypatch.setattr(
+        service,
+        "_mark_staged",
+        lambda *_args: calls.append("staged"),
+    )
+
+    service.download_item(item)
+
+    assert calls == [
+        "downloader",
+        "download:openalex",
+        "resolve:unpaywall",
+        "download:unpaywall",
+        "staged",
+    ]
+
+
 def test_secondary_candidates_prioritize_arxiv_before_core(tmp_path, monkeypatch):
     document = CorpusDocument(
         document_id="corpus_test",
@@ -627,6 +783,55 @@ def test_download_task_waits_for_item_lock_instead_of_skipping_it(tmp_path, monk
     assert lock_kwargs == [{}]
 
 
+def test_download_task_commits_fast_path_state_changes(tmp_path, monkeypatch):
+    item = HarvestJobItem(
+        item_id="harvestitem_existing",
+        job_id="harvest_existing",
+        document_id="corpus_existing",
+        status="resolving",
+    )
+
+    class Statement:
+        def where(self, *_args):
+            return self
+
+        def with_for_update(self, **_kwargs):
+            return self
+
+    class Db:
+        def __init__(self):
+            self.commits = 0
+
+        @staticmethod
+        def scalar(_statement):
+            return item
+
+        def commit(self):
+            self.commits += 1
+
+        @staticmethod
+        def close():
+            pass
+
+    db = Db()
+    monkeypatch.setattr(
+        "app.services.harvest_tasks.get_settings",
+        lambda: settings(tmp_path, harvest_enabled=True),
+    )
+    monkeypatch.setattr("app.services.harvest_tasks.SessionLocal", lambda: db)
+    monkeypatch.setattr("app.services.harvest_tasks.select", lambda *_args: Statement())
+    monkeypatch.setattr(
+        HarvestService,
+        "download_item",
+        lambda _service, current: setattr(current, "status", "staged"),
+    )
+
+    result = run_harvest_download(item.item_id)
+
+    assert result == {"status": "staged", "item_id": item.item_id}
+    assert db.commits == 1
+
+
 def test_resume_harvest_jobs_uses_free_dispatch_for_metadata_only(tmp_path, monkeypatch):
     metadata_job = HarvestJob(
         job_id="harvest_meta",
@@ -692,7 +897,8 @@ def test_resume_harvest_jobs_uses_free_dispatch_for_metadata_only(tmp_path, monk
         lambda: settings(tmp_path, harvest_enabled=True),
     )
     monkeypatch.setattr(
-        "app.services.harvest_tasks.redis.Redis.from_url", lambda *_args, **_kwargs: FakeConnection()
+        "app.services.harvest_tasks.redis.Redis.from_url",
+        lambda *_args, **_kwargs: FakeConnection(),
     )
     monkeypatch.setattr(
         "app.services.harvest_tasks._download_delivery_is_active",

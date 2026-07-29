@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     api_auth_token: str | None = None
     admin_api_token: str | None = None
+    molyte_api_token: str | None = None
     admin_secrets_master_key: str | None = None
     max_upload_bytes: int = 50 * 1024 * 1024
     database_url: str = Field(
@@ -216,6 +217,7 @@ class Settings(BaseSettings):
                 for name, value in (
                     ("API_AUTH_TOKEN", self.api_auth_token),
                     ("ADMIN_API_TOKEN", self.admin_api_token),
+                    ("MOLYTE_API_TOKEN", self.molyte_api_token),
                     ("ADMIN_SECRETS_MASTER_KEY", self.admin_secrets_master_key),
                 )
                 if not value

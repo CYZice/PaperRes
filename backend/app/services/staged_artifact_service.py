@@ -15,6 +15,7 @@ from app.models.paper import Paper
 from app.models.staged_artifact import StagedArtifact
 from app.services.discovery_download_storage import DiscoveryDownloadStorage
 from app.services.ingestion_service import IngestionService
+from app.services.paper_access_service import grant_paper_access
 
 
 @dataclass(slots=True)
@@ -146,6 +147,11 @@ class ImportRegistrationService:
             paper = self.db.get(Paper, item.paper_id)
             if not paper:
                 raise ValueError("Registered Paper was not found.")
+            grant_paper_access(
+                self.db,
+                paper.paper_id,
+                self.access_scope(item, None),
+            )
             return RegistrationResult(
                 paper, True, self.completed_paper_stages(paper)
             )
@@ -162,6 +168,11 @@ class ImportRegistrationService:
                 raise ValueError("Artifact Paper was not found.")
             item.paper_id = paper.paper_id
             item.duplicate_of_paper_id = paper.paper_id
+            grant_paper_access(
+                self.db,
+                paper.paper_id,
+                self.access_scope(item, artifact),
+            )
             return RegistrationResult(
                 paper, True, self.completed_paper_stages(paper)
             )
@@ -204,6 +215,11 @@ class ImportRegistrationService:
                 "duplicate": duplicate,
                 "staged_artifact_id": artifact.artifact_id,
             }
+            grant_paper_access(
+                self.db,
+                paper.paper_id,
+                self.access_scope(item, artifact),
+            )
             return RegistrationResult(
                 paper, duplicate, self.completed_paper_stages(paper)
             )
@@ -212,9 +228,27 @@ class ImportRegistrationService:
                 temporary_path.unlink(missing_ok=True)
 
     @staticmethod
+    def access_scope(
+        item: ImportBatchItem,
+        artifact: StagedArtifact | None,
+    ) -> str | None:
+        for payload in (
+            artifact.metadata_payload if artifact else None,
+            item.metadata_payload,
+            item.details,
+        ):
+            if isinstance(payload, dict) and payload.get("_access_scope"):
+                return str(payload["_access_scope"])
+        return None
+
+    @staticmethod
     def normalized_metadata(source_type: str, payload: dict) -> dict:
         if source_type != "openalex_harvest":
-            return dict(payload)
+            return {
+                key: value
+                for key, value in dict(payload).items()
+                if not key.startswith("_")
+            }
         work = payload
         doi = str(work.get("doi") or "") or None
         if doi:

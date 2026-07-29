@@ -74,6 +74,7 @@ from app.schemas.v1 import (
 )
 from app.services.literature_search_service import LiteratureSearchService
 from app.services.paper_search_service import INDEX_VERSION, PaperSearchService
+from app.services.paper_access_service import can_access_paper, normalize_scope
 from app.services.pipeline_batch_service import PipelineBatchService
 from app.services.pipeline_service import (
     PIPELINE_STAGE_ORDER,
@@ -135,6 +136,29 @@ def _pipeline_intake_paused() -> bool:
         )
     except redis.exceptions.RedisError:
         return False
+
+
+def _access_scope(request: Request) -> str | None:
+    value = getattr(request.state, "literature_scope", None)
+    try:
+        return normalize_scope(value)
+    except ValueError:
+        return "__invalid_scope__"
+
+
+def _paper_is_visible(db: Session, request: Request, paper_id: str) -> bool:
+    return can_access_paper(db, paper_id, _access_scope(request))
+
+
+def _evidence_is_visible(
+    db: Session,
+    request: Request,
+    evidence: EvidenceUnit | None,
+) -> bool:
+    return bool(
+        evidence
+        and _paper_is_visible(db, request, evidence.paper_id)
+    )
 
 
 def _page(page: int, page_size: int, total: int) -> dict:
@@ -526,7 +550,11 @@ def search_papers(body: PaperSearchRequest, request: Request, db: Session = Depe
         query_length=len(query),
         query_sha256=sha256(query.encode()).hexdigest() if query else None,
     ) as trace:
-        service = PaperSearchService(db, get_settings())
+        service = PaperSearchService(
+            db,
+            get_settings(),
+            access_scope=_access_scope(request),
+        )
         candidates, semantic_fallback = service.search(body)
         trace.record(
             "papers_search_candidates", {**service.metrics, "semantic_fallback": semantic_fallback}
@@ -954,6 +982,9 @@ def ingest_paper(
         if not size:
             raise ValueError("Uploaded PDF file is empty.")
         metadata = {"title": title} if title else {}
+        access_scope = _access_scope(request)
+        if access_scope is not None:
+            metadata["_access_scope"] = access_scope
         artifact = StagedArtifactService(db, settings).stage_local_file(
             temporary_path,
             source_type="user_upload",
@@ -1006,7 +1037,7 @@ def get_paper(paper_id: str, request: Request, db: Session = Depends(get_db)):
     paper = db.get(Paper, paper_id)
     return (
         _json(_summary(db, paper).model_dump(), request)
-        if paper
+        if paper and _paper_is_visible(db, request, paper_id)
         else _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
     )
 
@@ -1022,7 +1053,7 @@ def get_paper_content(
     if offset < 0 or not 1 <= limit <= 10000:
         return _error(request, "INVALID_ARGUMENT", "offset or limit is out of range.", 400)
     paper = db.get(Paper, paper_id)
-    if not paper:
+    if not paper or not _paper_is_visible(db, request, paper_id):
         return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
     content = db.get(PaperContent, paper_id)
     if not content:
@@ -1065,7 +1096,9 @@ def browse_paper_evidence(
 ):
     if page < 1 or not 1 <= page_size <= 100:
         return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
-    if not db.get(Paper, paper_id):
+    if not db.get(Paper, paper_id) or not _paper_is_visible(
+        db, request, paper_id
+    ):
         return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
     statement = (
         select(EvidenceUnit, EvidenceRepresentation)
@@ -1104,7 +1137,9 @@ def browse_assets(
 ):
     if page < 1 or not 1 <= page_size <= 100:
         return _error(request, "INVALID_ARGUMENT", "Invalid pagination.", 400)
-    if not db.get(Paper, paper_id):
+    if not db.get(Paper, paper_id) or not _paper_is_visible(
+        db, request, paper_id
+    ):
         return _error(request, "PAPER_NOT_FOUND", "Paper not found.", 404, paper_id=paper_id)
     statement = select(ResourceAsset).where(ResourceAsset.paper_id == paper_id)
     if asset_types:
@@ -1146,7 +1181,11 @@ def search_evidence(body: EvidenceSearchRequest, request: Request, db: Session =
         query_sha256=sha256(body.query.encode()).hexdigest(),
     ) as trace:
         try:
-            service = RetrievalService(db, get_settings())
+            service = RetrievalService(
+                db,
+                get_settings(),
+                access_scope=_access_scope(request),
+            )
             candidates = service.search(body)
         except RetrievalError as exc:
             return _error(
@@ -1184,7 +1223,7 @@ def search_evidence(body: EvidenceSearchRequest, request: Request, db: Session =
 @router.get("/evidence/{evidence_id}", response_model=EvidenceHit)
 def get_evidence(evidence_id: str, request: Request, db: Session = Depends(get_db)):
     evidence = db.get(EvidenceUnit, evidence_id)
-    if not evidence:
+    if not _evidence_is_visible(db, request, evidence):
         return _error(
             request, "EVIDENCE_NOT_FOUND", "Evidence not found.", 404, evidence_id=evidence_id
         )
@@ -1218,7 +1257,7 @@ def get_evidence_content(
     if before < 0 or after < 0:
         return _error(request, "INVALID_ARGUMENT", "before and after must be non-negative.", 400)
     evidence = db.get(EvidenceUnit, evidence_id)
-    if not evidence:
+    if not _evidence_is_visible(db, request, evidence):
         return _error(
             request, "EVIDENCE_NOT_FOUND", "Evidence not found.", 404, evidence_id=evidence_id
         )
@@ -1261,7 +1300,7 @@ def get_evidence_content(
 @router.get("/evidence/{evidence_id}/source", response_model=EvidenceSourceResponse)
 def get_evidence_source(evidence_id: str, request: Request, db: Session = Depends(get_db)):
     evidence = db.get(EvidenceUnit, evidence_id)
-    if not evidence:
+    if not _evidence_is_visible(db, request, evidence):
         return _error(
             request, "EVIDENCE_NOT_FOUND", "Evidence not found.", 404, evidence_id=evidence_id
         )
@@ -1278,7 +1317,7 @@ def get_evidence_source(evidence_id: str, request: Request, db: Session = Depend
 @router.get("/assets/{asset_id}", response_model=AssetDetailResponse)
 def get_asset(asset_id: str, request: Request, db: Session = Depends(get_db)):
     asset = db.get(ResourceAsset, asset_id)
-    if not asset:
+    if not asset or not _paper_is_visible(db, request, asset.paper_id):
         return _error(request, "ASSET_NOT_FOUND", "Asset not found.", 404, asset_id=asset_id)
     return _json(
         {
@@ -1308,7 +1347,11 @@ def get_asset(asset_id: str, request: Request, db: Session = Depends(get_db)):
 )
 def download_asset(asset_id: str, request: Request, db: Session = Depends(get_db)):
     asset = db.get(ResourceAsset, asset_id)
-    if not asset or not asset.storage_key:
+    if (
+        not asset
+        or not asset.storage_key
+        or not _paper_is_visible(db, request, asset.paper_id)
+    ):
         return _error(request, "ASSET_NOT_FOUND", "Asset not found.", 404, asset_id=asset_id)
     root = Path(get_settings().storage_root).resolve()
     path = Path(asset.storage_key)

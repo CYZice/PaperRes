@@ -22,6 +22,7 @@ from app.services.model_gateway import (
     runtime_model_name,
 )
 from app.services.paper_search_service import search_terms
+from app.services.paper_access_service import visible_paper_clause
 
 
 class RetrievalError(Exception):
@@ -43,11 +44,16 @@ class RetrievalService:
     """Evidence retrieval whose SQL candidate set is shared by every retrieval stage."""
 
     def __init__(
-        self, db: Session, settings: Settings, model_gateway: ModelGateway | None = None
+        self,
+        db: Session,
+        settings: Settings,
+        model_gateway: ModelGateway | None = None,
+        access_scope: str | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.model_gateway = model_gateway or get_model_gateway(settings)
+        self.access_scope = access_scope
         self.metrics: dict[str, int | str | bool] = {}
 
     def search(self, request: EvidenceSearchRequest) -> list[RetrievalCandidate]:
@@ -116,7 +122,7 @@ class RetrievalService:
         return reordered + candidates[50:]
 
     def _base_statement(self) -> Select:
-        return (
+        statement = (
             select(EvidenceUnit, EvidenceRepresentation)
             .join(Paper, Paper.paper_id == EvidenceUnit.paper_id)
             .join(
@@ -130,6 +136,11 @@ class RetrievalService:
             .where(Paper.evidence_status == "ready")
             .where(Paper.embedding_status == "ready")
         )
+        if self.access_scope is not None:
+            statement = statement.where(
+                visible_paper_clause(Paper.paper_id, self.access_scope)
+            )
+        return statement
 
     def _constrained(self, statement: Select, request: EvidenceSearchRequest) -> Select:
         scope = request.scope

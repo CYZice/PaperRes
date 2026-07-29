@@ -23,6 +23,7 @@ from app.models.operational_control import (
     ProviderMetricHourly,
 )
 from app.models.paper import Paper
+from app.models.paper_access_grant import PaperAccessGrant
 from app.models.paper_content import PaperContent
 from app.models.paper_identifier import PaperIdentifier
 from app.models.paper_reference import PaperReference
@@ -44,6 +45,7 @@ __all__ = [
     "HarvestJob",
     "HarvestJobItem",
     "Paper",
+    "PaperAccessGrant",
     "PaperContent",
     "PaperIdentifier",
     "PaperReference",

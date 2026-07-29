@@ -44,12 +44,21 @@ def _has_valid_session(session: str | None, token: str | None) -> bool:
 
 
 class ApiAuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, token: str | None, admin_token: str | None) -> None:
+    def __init__(
+        self,
+        app,
+        token: str | None,
+        admin_token: str | None,
+        molyte_token: str | None,
+    ) -> None:
         super().__init__(app)
         self.token = token
         self.admin_token = admin_token
+        self.molyte_token = molyte_token
 
     async def dispatch(self, request, call_next):
+        request.state.literature_scope = None
+        request.state.molyte_service = False
         if request.url.path.startswith("/api/v1/admin/"):
             supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
             if not self.admin_token or not supplied or not hmac.compare_digest(supplied, self.admin_token):
@@ -57,7 +66,7 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"error": {"code": "ADMIN_UNAUTHORIZED", "message": "Missing or invalid admin token.", "details": {}, "request_id": request_id}}, status_code=401, headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id})
             return await call_next(request)
         if (
-            not self.token
+            (not self.token and not self.molyte_token)
             or request.url.path == "/health"
             or request.url.path == "/openapi.json"
             or request.url.path.startswith("/docs")
@@ -69,6 +78,29 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
         authorization = request.headers.get("authorization", "")
         prefix = "Bearer "
         supplied = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
+        if (
+            self.molyte_token
+            and supplied
+            and hmac.compare_digest(supplied, self.molyte_token)
+        ):
+            scope = request.headers.get("x-literature-scope", "").strip()
+            if not scope:
+                request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": "LITERATURE_SCOPE_REQUIRED",
+                            "message": "The Molyte service request is missing its access scope.",
+                            "details": {},
+                            "request_id": request_id,
+                        }
+                    },
+                    status_code=403,
+                    headers={"X-Request-ID": request_id},
+                )
+            request.state.literature_scope = scope
+            request.state.molyte_service = True
+            return await call_next(request)
         if (
             (not supplied or not hmac.compare_digest(supplied, self.token))
             and not _has_valid_session(request.cookies.get(SESSION_COOKIE), self.token)
@@ -145,7 +177,12 @@ def create_app() -> FastAPI:
             {"name": "System", "description": "Service health and dependency readiness."},
         ],
     )
-    app.add_middleware(ApiAuthMiddleware, token=settings.api_auth_token, admin_token=settings.admin_api_token)
+    app.add_middleware(
+        ApiAuthMiddleware,
+        token=settings.api_auth_token,
+        admin_token=settings.admin_api_token,
+        molyte_token=settings.molyte_api_token,
+    )
     app.add_middleware(ApiMetricsMiddleware)
     app.add_middleware(
         CORSMiddleware,

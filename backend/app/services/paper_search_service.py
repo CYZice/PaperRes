@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.models.evidence_representation import EvidenceRepresentation
 from app.models.evidence_unit import EvidenceUnit
 from app.models.paper import Paper
+from app.services.paper_access_service import visible_paper_clause
 from app.models.paper_content import PaperContent
 from app.models.paper_identifier import PaperIdentifier
 from app.models.paper_search_document import PaperSearchDocument
@@ -174,10 +175,15 @@ class PaperSearchResult:
 
 class PaperSearchService:
     def __init__(
-        self, db: Session, settings: Settings, model_gateway: ModelGateway | None = None
+        self,
+        db: Session,
+        settings: Settings,
+        model_gateway: ModelGateway | None = None,
+        access_scope: str | None = None,
     ) -> None:
         self.db, self.settings = db, settings
         self.model_gateway = model_gateway
+        self.access_scope = access_scope
         self.metrics: dict[str, int | str | bool] = {}
 
     def search(self, request: PaperSearchRequest) -> tuple[list[PaperSearchResult], bool]:
@@ -268,6 +274,10 @@ class PaperSearchService:
         )
 
     def _filtered(self, statement, filters: PaperFilters):
+        if self.access_scope is not None:
+            statement = statement.where(
+                visible_paper_clause(Paper.paper_id, self.access_scope)
+            )
         if filters.year:
             if filters.year.gte is not None:
                 statement = statement.where(Paper.year >= filters.year.gte)

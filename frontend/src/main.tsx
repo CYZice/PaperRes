@@ -14,6 +14,7 @@ type Hit = Record<string, any> & { evidence_id: string; paper?: Paper; content?:
 type Call = { method: string; path: string; body?: unknown; response?: unknown; status?: number; latency: number; requestId?: string | null; error?: string; at: string };
 const K = { base: "lkb-base", debug: "lkb-debug", scope: "lkb-scope", custom: "lkb-custom", task: "lkb-task", tab: "lkb-tab", evidence: "lkb-evidence-id" };
 const DEFAULT_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? "/" : "http://127.0.0.1:8000");
+const RETIRED_LOCAL_BASES = new Set(["http://127.0.0.1:8012", "http://localhost:8012"]);
 let pdfjsPromise: Promise<typeof import("pdfjs-dist")> | undefined;
 function loadPdfjs() { pdfjsPromise ??= import("pdfjs-dist").then((pdfjs) => { pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString(); return pdfjs; }); return pdfjsPromise; }
 const AdminView = lazy(() => import("./views/AdminView"));
@@ -23,6 +24,7 @@ function App() {
   const [view, setView] = useState<View>("library");
   const [base, setBase] = useState(() => {
     const saved = read(K.base, DEFAULT_BASE);
+    if (import.meta.env.DEV && RETIRED_LOCAL_BASES.has(saved)) return DEFAULT_BASE;
     return import.meta.env.PROD && saved === "http://127.0.0.1:8000" ? "/" : saved;
   });
   const [token, setToken] = useState("");
